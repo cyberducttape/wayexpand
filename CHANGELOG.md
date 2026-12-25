@@ -10,6 +10,77 @@ All notable changes to WayExpand are documented here.
   character before it is never kept, so it expands only at the start of
   input), with the `max_buffer_chars` value that fixes each. Like other
   trigger risks, they make `wayexpand validate --deny-risks` fail.
+- The headless Chromium paste test waits until the page has focus and its
+  field is the focused, empty element before typing, and on failure records
+  a bounded history of the page's focus, key and input events (synthetic test
+  text only), so a failure shows which stage went wrong.
+- A trigger no longer matches when it starts partway through a grapheme
+  cluster, such as `💻` at the end of `👩‍💻`, a skin-tone modifier, half of
+  a flag pair, or a combining mark. Previously the normalized matching
+  path, taken after any decomposed accent, could erase the whole cluster
+  for such a match. A shorter trigger that starts on a cluster boundary
+  still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
+  so a cluster whose start the rolling buffer later evicts still counts as
+  one cluster, and independent characters on either side of an eviction
+  stay separate. Backspace deletes the cluster recorded while typing, so a
+  deleted half of a flag pair no longer stays behind to complete a trigger. Flags pair
+  by the parity of the whole run of regional indicators, counted as typed,
+  so a long run of flags is segmented correctly after the buffer evicts its
+  start.
+- A trigger that was already typed when the window's title changed can now
+  complete only if the window allowed it when it was typed, too. Before,
+  with `;sig` waiting for a word boundary and `;;sig` limited to an
+  "Inbox" title, a retitle to Inbox let `;;sig` take over on the next
+  Space. End of input follows the same rule.
+- Terminal preedit no longer holds back typing that could only become a
+  trigger limited to another application.
+- `wayexpand debug --trigger` and the control socket's explain request now
+  type the text into the real matching engine, over the same sanitized
+  configuration the onboarding check uses, in the focused window. Nothing
+  is run, rendered or read. They report the snippet that actually fires,
+  and a new `interrupted` check when another snippet fires before the text
+  is complete. Regex triggers are recognized by matching, and their pattern
+  is no longer compared as text. A longer trigger in a disabled group no
+  longer takes the diagnosis from the active snippet that expands. A
+  word-boundary trigger completed by punctuation is recognized. Text the
+  engine refuses is never reported as expanding: a failing `engine check`
+  says why (a letter or digit before a word-boundary trigger, or a trigger
+  starting inside a larger character). A trigger still waiting gets a
+  `result` warning saying so and is not reported as expanding: the result
+  line says it is waiting, and the JSON answer has `would_expand: false`,
+  a new `pending: true` field and `suppression_reason: "pending"`. The
+  alias that fired is named even when several characters follow it. An
+  immediate trigger followed by a space or punctuation counts as expanded,
+  not interrupted. The sanitized engine is built at most once per
+  configuration, never while holding the cache lock, and a diagnosis waits
+  for that lock only until its deadline. The time budget is checked while
+  tracing, and if the engine cannot be built the explanation says the
+  result is unknown, without trying to build it again.
+- `wayexpand sync` runs no Git hooks during its automatic commits,
+  fetches and rebases (`core.hooksPath=/dev/null`). Your identity,
+  credentials and remotes are still used.
+- The Action Broker refuses an action whose `client_forward_env` names a
+  variable that is also in `server_env`. Before, the client's value was
+  applied last and replaced the server-owned one. At run time, a client
+  value never replaces a server-owned name.
+
+- The IBus engine now applies a field's content type in the order IBus
+  sends it. IBus sets `ContentType` during FocusIn, before any key of the
+  new field, but zbus's built-in property handler applied it in a
+  separately spawned task. A key handled in order could therefore run
+  first, with the previous field's type, leaving capture on for the first
+  keystroke in a password field. Each engine object now has its own
+  in-order `org.freedesktop.DBus.Properties` handler that accepts only the
+  write-only `ContentType`.
+
+- Opening a Kubernetes snippet's form no longer runs
+  `kubectl config current-context`. That probe was not a configured
+  command, so `disable_commands`, safe mode and
+  `require_absolute_commands` never applied to it. It also contradicted
+  the documentation, and its result never reached the form (it looked
+  for a field named `context` instead of `field:context`). The form now
+  shows a static notice that the context is not verified.
+
 - A regex trigger must now be a valid pattern on its own. One such as
   `x)|(y` could close the group that anchors it to the end of what was
   typed and match in the middle of ordinary text, deleting from there to

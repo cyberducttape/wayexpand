@@ -45,6 +45,15 @@ pub enum OnboardingTriggerResult {
     Unavailable,
 }
 
+/// What the engine did with traced text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MatchTrace {
+    /// The character position and snippet index of each expansion, in order.
+    pub(crate) fired: Vec<(usize, Option<usize>)>,
+    /// The snippet still waiting when the text ended, if any.
+    pub(crate) pending: Option<usize>,
+}
+
 /// What verification needs to know about one snippet, without keeping a
 /// second copy of the library.
 struct SnippetFacts {
@@ -158,6 +167,47 @@ impl OnboardingMatcher {
         }
         self.engine.set_current_window(None);
         clean
+    }
+
+    /// Type `typed` into an empty field focused on `window`, as the daemon
+    /// would match it, and report what fired. Diagnostics use this to report
+    /// what really happens rather than reapplying the matching rules. `None`
+    /// when `deadline` passes first.
+    pub(crate) fn trace(
+        &mut self,
+        typed: &str,
+        window: Option<WindowContext>,
+        title_matching_disabled: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<MatchTrace> {
+        self.engine
+            .set_title_matching_disabled(title_matching_disabled);
+        self.engine.set_current_window(window);
+        self.engine.process(InputEvent::Reset);
+        let mut fired = Vec::new();
+        let mut finished = true;
+        for (position, character) in typed.chars().enumerate() {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                finished = false;
+                break;
+            }
+            for result in self.engine.process(InputEvent::TextChar(character)) {
+                fired.push((position, result.replacement_text().parse().ok()));
+            }
+        }
+        // What is still waiting (for a boundary or a continuation) is what
+        // the end of input would complete.
+        let pending = if finished {
+            self.engine
+                .process(InputEvent::EndOfInput)
+                .first()
+                .and_then(|result| result.replacement_text().parse().ok())
+        } else {
+            None
+        };
+        self.engine.process(InputEvent::Reset);
+        self.engine.set_current_window(None);
+        finished.then_some(MatchTrace { fired, pending })
     }
 
     fn verify_here(&mut self, trigger: &str, owner: usize) -> OnboardingTriggerResult {

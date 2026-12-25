@@ -32,6 +32,11 @@ pub struct Explanation {
     /// The configured trigger of the snippet the text resolves to, if any.
     pub snippet: Option<String>,
     pub checks: Vec<ExplainCheck>,
+    /// The trigger is recognized but has not expanded yet: it waits for a
+    /// space or punctuation, or for the next key in case a longer trigger
+    /// follows. Not a failure, but not an expansion either.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 impl Explanation {
@@ -50,8 +55,10 @@ impl Explanation {
             .find(|check| check.status == CheckStatus::Fail)
     }
 
+    /// Whether typing the text expands it, now: no check fails and the
+    /// trigger is not still waiting to be completed.
     pub fn would_expand(&self) -> bool {
-        self.suppressed_by().is_none()
+        self.suppressed_by().is_none() && !self.pending
     }
 
     /// A checklist for terminals: one line per check and a result line.
@@ -69,10 +76,32 @@ impl Explanation {
         text.push('\n');
         match self.suppressed_by() {
             Some(check) => text.push_str(&format!("Result: suppressed by {}.\n", check.name)),
+            None if self.pending => {
+                text.push_str("Result: not yet expanded; the trigger is waiting to be completed.\n")
+            }
             None => text.push_str("Result: would expand.\n"),
         }
         text
     }
+}
+
+const ENGINE_UNAVAILABLE: &str =
+    "the matching engine could not be built for this configuration, so whether the text expands \
+     is not known; the other checks are an approximation";
+
+/// What a trace says happened to the explained text.
+struct TraceVerdict {
+    /// The snippet that expanded as the result, followed by nothing but
+    /// spaces or punctuation.
+    fired: Option<usize>,
+    followed_by_text: bool,
+    /// An expansion that came first and cut the text short.
+    interruption: Option<String>,
+    /// The snippet still waiting at the end of the text.
+    pending: Option<usize>,
+    /// How many characters of the text the engine had seen when the result
+    /// expanded (the whole text while pending).
+    matched_chars: usize,
 }
 
 impl ExpansionEngine {
@@ -104,27 +133,60 @@ impl ExpansionEngine {
         render_replacement: bool,
         deadline: Option<Instant>,
     ) -> Explanation {
-        let typed = typed.trim_end().to_owned();
+        // What the engine really does with this text, typed into an empty
+        // field in the focused window, over a sanitized configuration (no
+        // commands, templates, clipboard or output). The text is traced as
+        // given: trailing whitespace or punctuation can complete a
+        // word-boundary trigger, or simply follow an immediate one.
+        let raw = typed;
+        let typed = raw.trim_end().to_owned();
+        let trace = match self.diagnostic_trace(raw, deadline) {
+            Ok(trace) => trace,
+            Err(()) => return diagnostic_budget_exceeded(&typed),
+        };
+        let verdict = trace.as_ref().map(|trace| self.trace_verdict(trace, raw));
+        let (fired, interruption, pending) = match &verdict {
+            Some(verdict) => (verdict.fired, verdict.interruption.clone(), verdict.pending),
+            None => (None, None, None),
+        };
         let mut explanation = Explanation {
             typed: typed.clone(),
             snippet: None,
             checks: Vec::new(),
+            pending: false,
         };
 
         // The snippet whose trigger, alias, or variant the text ends with;
         // the longest such trigger wins, as it would for the matcher.
-        let mut candidate: Option<(usize, String)> = None;
+        let engine_choice = fired.or(pending);
+        let matched_text = verdict.as_ref().map_or(raw, |verdict| {
+            raw.char_indices()
+                .nth(verdict.matched_chars)
+                .map_or(raw, |(end, _)| &raw[..end])
+        });
+        let mut candidate: Option<(usize, String)> =
+            engine_choice.map(|index| (index, self.fired_variant(index, matched_text)));
         for (index, expansion) in self.config.expansion.iter().enumerate() {
+            if engine_choice.is_some() {
+                break;
+            }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return diagnostic_budget_exceeded(&typed);
+            }
+            // A regex trigger's source is a pattern, not text to compare;
+            // one that matches is found by the trace above.
+            if expansion.is_regex() {
+                continue;
             }
             for variant in expansion.effective_triggers() {
                 if !typed.ends_with(&variant) {
                     continue;
                 }
-                // As the matcher does, a trigger the focused window allows
-                // wins over a longer one it does not.
+                // As the matcher does, an active trigger the focused window
+                // allows wins over a longer one in a disabled group or one
+                // it does not allow.
                 let key = (
+                    self.config.expansion_is_active(expansion),
                     expansion.is_keyboard_matchable(),
                     self.app_filter_allows(index, expansion),
                     expansion.enabled,
@@ -133,6 +195,7 @@ impl ExpansionEngine {
                 let replaces = candidate.as_ref().is_none_or(|(previous_index, previous)| {
                     let previous_expansion = &self.config.expansion[*previous_index];
                     key >= (
+                        self.config.expansion_is_active(previous_expansion),
                         previous_expansion.is_keyboard_matchable(),
                         self.app_filter_allows(*previous_index, previous_expansion),
                         previous_expansion.enabled,
@@ -157,11 +220,19 @@ impl ExpansionEngine {
                 self.no_match_hint(&typed)
             };
             explanation.push("trigger", CheckStatus::Fail, hint);
+            if let Some(interruption) = interruption {
+                explanation.push("interrupted", CheckStatus::Fail, interruption);
+            }
+            if trace.is_none() {
+                explanation.push("engine check", CheckStatus::Fail, ENGINE_UNAVAILABLE);
+            }
             return explanation;
         };
         let expansion = &self.config.expansion[index];
         explanation.snippet = Some(expansion.trigger.clone());
-        let how = if variant == expansion.trigger {
+        let how = if expansion.is_regex() {
+            " (regex trigger)".to_owned()
+        } else if variant == expansion.trigger {
             String::new()
         } else if expansion.aliases.contains(&variant) {
             format!(" (alias of {})", expansion.trigger)
@@ -176,6 +247,53 @@ impl ExpansionEngine {
             CheckStatus::Pass,
             format!("recognized as {variant}{how}"),
         );
+        if let Some(interruption) = interruption {
+            explanation.push("interrupted", CheckStatus::Fail, interruption);
+        }
+        match (&verdict, fired, pending) {
+            (None, ..) => {
+                explanation.push("engine check", CheckStatus::Fail, ENGINE_UNAVAILABLE);
+            }
+            (Some(verdict), Some(_), _) => {
+                if verdict.followed_by_text {
+                    explanation.push(
+                        "result",
+                        CheckStatus::Info,
+                        "expands when its last character is typed; what follows is typed after \
+                         the replacement",
+                    );
+                }
+            }
+            (Some(_), None, Some(_)) => {
+                explanation.pending = true;
+                explanation.push(
+                "result",
+                CheckStatus::Warn,
+                if expansion.match_mode == MatchMode::WordBoundary {
+                    "nothing has expanded yet: it is waiting for a space or punctuation"
+                } else {
+                    "nothing has expanded yet: a longer trigger could still follow, so it waits \
+                     for the next key"
+                },
+                );
+            }
+            // The engine did not expand the text. If nothing below explains
+            // why (the snippet is active and allowed here), say what the
+            // engine refused.
+            (Some(verdict), None, None)
+                if verdict.interruption.is_none()
+                    && self.config.expansion_is_active(expansion)
+                    && self.app_filter_allows(index, expansion)
+                    && expansion.delivery != crate::ExpansionDelivery::GenerateOnly =>
+            {
+                explanation.push(
+                    "engine check",
+                    CheckStatus::Fail,
+                    self.rejection_reason(index, &variant, &typed),
+                );
+            }
+            _ => {}
+        }
 
         if expansion.enabled {
             explanation.push("enabled", CheckStatus::Pass, "snippet is enabled");
@@ -225,7 +343,8 @@ impl ExpansionEngine {
                     // Only what the runtime matcher would wait for: active
                     // snippets the focused window allows.
                     .filter(|(other_index, other)| {
-                        self.config.expansion_is_active(other)
+                        !other.is_regex()
+                            && self.config.expansion_is_active(other)
                             && self.app_filter_allows(*other_index, other)
                     })
                     .find_map(|(_, other)| {
@@ -258,8 +377,7 @@ impl ExpansionEngine {
                  before the trigger must not be a letter or digit. Enter and Tab do not \
                  complete it: the application has already acted on them",
             ),
-            // Regex triggers are not in the literal trie, so the lookup
-            // above never selects one.
+            // Selected only when the trace saw the regex fire.
             MatchMode::Regex => explanation.push(
                 "match mode",
                 CheckStatus::Info,
@@ -437,6 +555,169 @@ impl ExpansionEngine {
         explanation_with_policy(self, explanation, expansion, backend)
     }
 
+    /// Trace `typed` with the cached sanitized engine for the current
+    /// configuration. `Ok(None)` when that engine cannot be built; `Err`
+    /// when the deadline passes.
+    fn diagnostic_trace(
+        &self,
+        typed: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::onboarding::MatchTrace>, ()> {
+        use super::DiagnosticCache;
+        // The cache lock is never held while the sanitized matcher is built,
+        // and is waited for only until the deadline, so a cold build or a
+        // concurrent diagnosis cannot hold a request past its budget.
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let lock = || -> Result<std::sync::MutexGuard<'_, DiagnosticCache>, ()> {
+            loop {
+                match self.diagnostic_matcher.try_lock() {
+                    Ok(guard) => return Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        return Ok(poisoned.into_inner())
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+                if expired() {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let ours = |validated: &std::sync::Arc<crate::ValidatedConfig>| {
+            std::sync::Arc::ptr_eq(validated, &self.validated)
+        };
+        let mut cache = lock()?;
+        match &*cache {
+            DiagnosticCache::Ready(cached) if ours(&cached.validated) => {}
+            DiagnosticCache::Failed(validated) if ours(validated) => return Ok(None),
+            _ => {
+                drop(cache);
+                #[cfg(test)]
+                self.diagnostic_builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let built = crate::OnboardingMatcher::new(&self.config);
+                // Kept even if the budget ran out while building, so a
+                // retry is fast.
+                cache = lock()?;
+                *cache = match built {
+                    Some(matcher) => DiagnosticCache::Ready(Box::new(super::DiagnosticMatcher {
+                        validated: std::sync::Arc::clone(&self.validated),
+                        matcher,
+                    })),
+                    None => DiagnosticCache::Failed(std::sync::Arc::clone(&self.validated)),
+                };
+            }
+        }
+        let DiagnosticCache::Ready(cached) = &mut *cache else {
+            return Ok(None);
+        };
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(());
+        }
+        cached
+            .matcher
+            .trace(
+                typed,
+                self.current_window.clone(),
+                self.runtime_policy.disable_title_matching,
+                deadline,
+            )
+            .map(Some)
+            .ok_or(())
+    }
+
+    /// Read a trace: an expansion counts as the result when only
+    /// non-alphanumeric text (a space, punctuation) follows it; any earlier
+    /// expansion, or one followed by more of a word, interrupted the text.
+    fn trace_verdict(&self, trace: &crate::onboarding::MatchTrace, typed: &str) -> TraceVerdict {
+        let known =
+            |index: Option<usize>| index.filter(|index| *index < self.config.expansion.len());
+        let characters: Vec<char> = typed.chars().collect();
+        let result = trace.fired.last().filter(|(position, _)| {
+            characters[position + 1..]
+                .iter()
+                .all(|character| !character.is_alphanumeric())
+        });
+        let interrupter = match result {
+            Some(_) if trace.fired.len() == 1 => None,
+            _ => trace.fired.first(),
+        };
+        let interruption = interrupter.map(|(position, index)| {
+            let first = known(*index).map_or_else(
+                || "another snippet".to_owned(),
+                |index| self.config.expansion[index].trigger.clone(),
+            );
+            format!(
+                "{first} expands first, after {} characters, so the rest is typed after its \
+                 replacement",
+                position + 1
+            )
+        });
+        TraceVerdict {
+            fired: result.and_then(|(_, index)| known(*index)),
+            followed_by_text: result.is_some_and(|(position, _)| position + 1 < characters.len()),
+            interruption,
+            pending: known(trace.pending),
+            matched_chars: result.map_or(characters.len(), |(position, _)| position + 1),
+        }
+    }
+
+    /// Why the engine refused `variant` of snippet `index` at the end of
+    /// `typed`, as far as can be told.
+    fn rejection_reason(&self, index: usize, variant: &str, typed: &str) -> String {
+        let expansion = &self.config.expansion[index];
+        if let Some(start) = typed.len().checked_sub(variant.len()) {
+            if typed.is_char_boundary(start) && typed[start..] == *variant {
+                let before = typed[..start].chars().next_back();
+                if expansion.match_mode == MatchMode::WordBoundary
+                    && before.is_some_and(char::is_alphanumeric)
+                {
+                    return "the character before the trigger is a letter or digit, so this \
+                            word-boundary trigger does not apply"
+                        .to_owned();
+                }
+                let on_boundary = start == 0
+                    || unicode_segmentation::GraphemeCursor::new(start, typed.len(), true)
+                        .is_boundary(typed, 0)
+                        .unwrap_or(false);
+                if !on_boundary {
+                    return "the trigger starts inside a larger character (a grapheme cluster \
+                            such as an emoji sequence or an accented letter), so it is not \
+                            replaced"
+                        .to_owned();
+                }
+            }
+        }
+        "the matching engine does not expand this text here".to_owned()
+    }
+
+    /// The trigger, alias or variant of snippet `index` that `typed` ends
+    /// with (before a word-boundary character, if one completed it), or the
+    /// configured trigger (a regex's pattern) when none does. `typed` is the
+    /// text up to where the engine expanded, so what was typed after the
+    /// expansion cannot hide the alias that fired.
+    fn fired_variant(&self, index: usize, typed: &str) -> String {
+        let expansion = &self.config.expansion[index];
+        if expansion.is_regex() {
+            return expansion.trigger.clone();
+        }
+        let before_last = typed
+            .char_indices()
+            .next_back()
+            .map_or("", |(start, _)| &typed[..start]);
+        let variants = expansion.effective_triggers();
+        [typed, before_last]
+            .into_iter()
+            .find_map(|text| {
+                variants
+                    .iter()
+                    .filter(|variant| text.ends_with(variant.as_str()))
+                    .max_by_key(|variant| variant.len())
+                    .cloned()
+            })
+            .unwrap_or_else(|| expansion.trigger.clone())
+    }
+
     fn explain_app_filter(&self, explanation: &mut Explanation, index: usize) {
         let expansion = &self.config.expansion[index];
         if expansion.app_filter.is_empty() {
@@ -486,7 +767,7 @@ impl ExpansionEngine {
 
     fn no_match_hint_until(&self, typed: &str, deadline: Option<Instant>) -> Option<String> {
         let lowered = typed.to_lowercase();
-        for expansion in &self.config.expansion {
+        for expansion in self.config.expansion.iter().filter(|e| !e.is_regex()) {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
@@ -500,7 +781,7 @@ impl ExpansionEngine {
             }
         }
         let mut prefix_of = None;
-        for expansion in &self.config.expansion {
+        for expansion in self.config.expansion.iter().filter(|e| !e.is_regex()) {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
@@ -525,6 +806,7 @@ fn diagnostic_budget_exceeded(typed: &str) -> Explanation {
         typed: typed.to_owned(),
         snippet: None,
         checks: Vec::new(),
+        pending: false,
     };
     explanation.push(
         "diagnostics",

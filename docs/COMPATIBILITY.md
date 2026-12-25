@@ -1024,16 +1024,19 @@ The file stores snippet IDs, counts, character totals, and dates only.
 configured snippet and whether current live checks would allow expansion. With
 a running daemon it sends the control line `explain <text>` (or
 `explain-json <text>`); text must be 1–256 characters without control
-characters. The JSON response always contains `matched`, `would_expand`, and
-a generic `suppression_reason` (`none`, `no_match`, `blocked`, or
-`unavailable`). By default it also contains `suppressed_by` (the first
+characters. The JSON response always contains `matched`, `would_expand`,
+`pending`, and a generic `suppression_reason` (`none`, `no_match`, `blocked`,
+`pending`, or `unavailable`). `would_expand` is true only when typing the text
+expands it; a recognized trigger that is still waiting for a space,
+punctuation, or the next key reports `would_expand: false`, `pending: true`,
+and `suppression_reason: "pending"`. By default it also contains `suppressed_by` (the first
 blocking check's name, or null), `typed`, `snippet` (the matched trigger), and
 `checks` (`{name, status, detail}`); the text form lists the same checks. The
 daemon never renders the replacement for this answer, so clipboard, command,
 and other dynamic values are described, not resolved.
 
 When the administrator policy sets `disable_control_socket_mutations = true`,
-the live answer is restricted to `matched`, `would_expand`, and
+the live answer is restricted to `matched`, `would_expand`, `pending`, and
 `suppression_reason`, with no typed text, trigger or alias names, check
 details, command paths/action IDs, or template-variable names: any same-user
 process can query the socket, and a read-only deployment may not want it to

@@ -8960,3 +8960,760 @@ app_filter = ["org.kde.kate"]
         Some("dr")
     );
 }
+
+fn explained_engine(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+fn check_status(explanation: &Explanation, name: &str) -> Option<CheckStatus> {
+    explanation
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .map(|check| check.status)
+}
+
+/// WE-AUDIT-005 A: a longer trigger in a disabled group does not take the
+/// diagnosis from the shorter active snippet the engine expands.
+#[test]
+fn diagnostics_prefer_what_expands_over_a_disabled_group() {
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";sig\"\nreplacement = \"personal\"\n\n\
+         [[expansion]]\ntrigger = \";;sig\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;sig", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some(";sig"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // Typed alone, the disabled snippet is still diagnosed as switched off.
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";;corp\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;corp", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";;corp"));
+    assert_eq!(check_status(&explanation, "group"), Some(CheckStatus::Fail));
+}
+
+/// WE-AUDIT-005 B: regex triggers are diagnosed by what they match, not by
+/// comparing their pattern as text.
+#[test]
+fn diagnostics_recognize_regex_triggers_by_matching() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    let explanation = engine.explain("ticket1", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some("ticket[0-9]+"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // The pattern's source text is not a trigger, nor the start of one.
+    let explanation = engine.explain("ticket[0-9]+", "libei");
+    assert_ne!(explanation.snippet.as_deref(), Some("ticket[0-9]+"));
+    assert!(!engine
+        .explain("ticket[", "libei")
+        .render_text()
+        .contains("only the start of"));
+}
+
+/// WE-AUDIT-005 C: a snippet that fires before the text is complete is
+/// reported, and the text is not shown as expanding.
+#[test]
+fn diagnostics_report_an_earlier_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"abc\"\nreplacement = \"first\"\n\n\
+         [[expansion]]\ntrigger = \"xabc123\"\nreplacement = \"second\"\n",
+    );
+    let explanation = engine.explain("xabc123", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some("xabc123"));
+    assert_eq!(
+        check_status(&explanation, "interrupted"),
+        Some(CheckStatus::Fail),
+        "{explanation:?}"
+    );
+    assert!(!explanation.would_expand());
+    assert!(explanation.suppressed_by().is_some_and(|check| check
+        .detail
+        .contains("abc expands first, after 4 characters")));
+}
+
+/// WE-AUDIT-005 D: the boundary character that completes a word-boundary
+/// trigger is kept, so punctuation after the trigger is diagnosed.
+#[test]
+fn diagnostics_keep_the_completing_boundary_character() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in [";sig.", ";sig ", ";sig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(
+            explanation.snippet.as_deref(),
+            Some(";sig"),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+}
+
+fn engine_for(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+/// The text each expansion typed while `text` was entered would replace.
+fn replaced_while_typing(engine: &mut ExpansionEngine, text: &str) -> Vec<String> {
+    let mut replaced = Vec::new();
+    for character in text.chars() {
+        for result in engine.process(InputEvent::TextChar(character)) {
+            replaced.push(result.matched_text.as_str().to_owned());
+        }
+    }
+    replaced
+}
+
+/// WE-AUDIT-001: composed and decomposed forms of an accented trigger both
+/// expand, replacing exactly what was typed.
+#[test]
+fn accented_triggers_expand_in_either_normal_form() {
+    let config = "[[expansion]]\ntrigger = \":caf\u{e9}\"\nreplacement = \"coffee\"\n";
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":caf\u{e9}"),
+        [":caf\u{e9}"]
+    );
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":cafe\u{301}"),
+        [":cafe\u{301}"]
+    );
+}
+
+/// WE-AUDIT-001: a trigger matching only the end of a larger grapheme
+/// cluster never fires, whichever matching path the earlier text selects,
+/// so no expansion erases part of a cluster or the text before it.
+#[test]
+fn triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        // Zero-width-joiner emoji, on the NFC path and, after a decomposed
+        // accent, the normalized path.
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        // A skin-tone modifier after its emoji.
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f3fd}", "e\u{301}\u{1f44d}\u{1f3fd}"),
+        // A regional-indicator pair straddling two flags: DE then FR.
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        // A Devanagari vowel sign after its consonant.
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{93f}", "e\u{301}\u{915}\u{93f}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "{trigger:?} matched inside {typed:?}"
+        );
+    }
+}
+
+/// WE-AUDIT-001: whole clusters still match, and a shorter trigger that
+/// starts on a boundary wins over a longer one that starts inside a cluster.
+#[test]
+fn grapheme_aligned_triggers_still_match() {
+    let mut engine =
+        engine_for("[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nreplacement = \"France\"\n");
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+
+    for prefix in ["", "e\u{301}"] {
+        let mut engine = engine_for(
+            "[[expansion]]\ntrigger = \"\u{1f4bb}ab\"\nreplacement = \"long\"\n\n\
+             [[expansion]]\ntrigger = \"ab\"\nreplacement = \"short\"\n",
+        );
+        assert_eq!(
+            typed_in(
+                &mut engine,
+                &format!("{prefix}\u{1f469}\u{200d}\u{1f4bb}ab")
+            ),
+            ["short"],
+            "after {prefix:?}"
+        );
+    }
+}
+
+const OVERLAPPING_SIGNATURES: &str = r#"[[expansion]]
+trigger = ";sig"
+replacement = "personal"
+match_mode = "word-boundary"
+
+[[expansion]]
+trigger = ";;sig"
+replacement = "corporate"
+app_filter = ["title_contains:inbox"]
+"#;
+
+/// WE-AUDIT-002: a retitle that allows a longer trigger does not let it
+/// take over from the shorter one that was pending when it was typed.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+    // Typed while allowed, the longer trigger expands as usual.
+    assert_eq!(typed_in(&mut engine, ";;sig"), ["corporate"]);
+}
+
+/// WE-AUDIT-002, through the deferred path the daemon uses.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix_when_deferred() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    let mut triggers = Vec::new();
+    for character in ";;sig".chars() {
+        assert!(engine.process_deferred_char(character).is_empty());
+    }
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    for pending in engine.process_deferred_char(' ') {
+        triggers.push(pending.trigger.to_string());
+    }
+    assert_eq!(triggers, [";sig"]);
+}
+
+/// WE-AUDIT-002: the protection lasts until the next typed character, and
+/// survives a Backspace (the remaining text was still typed before).
+#[test]
+fn retitle_protection_survives_backspace() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sigx").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+}
+
+/// WE-AUDIT-004: terminal preedit holds back only what could still become a
+/// trigger the focused window allows.
+#[test]
+fn held_prefix_ignores_triggers_the_window_does_not_allow() {
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"gitstatus\"\nreplacement = \"x\"\n\
+         app_filter = [\"org.mozilla.firefox\"]\n",
+    );
+    focus_window(&mut engine, "org.gnome.Ptyxis", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 0);
+
+    focus_window(&mut engine, "org.mozilla.firefox", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 3);
+}
+
+/// WE-PR-431-01: regex triggers never match inside a grapheme cluster
+/// either, on the same cases as literal triggers.
+#[test]
+fn regex_triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{301}", "e\u{301}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nmatch_mode = \"regex\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "regex {trigger:?} matched inside {typed:?}"
+        );
+    }
+    // A whole flag still matches.
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nmatch_mode = \"regex\"\nreplacement = \"France\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+}
+
+/// WE-PR-431-02: when eviction cuts a cluster, its retained tail is not a
+/// boundary; a cut between clusters still lets an exact-length trigger fire.
+#[test]
+fn eviction_inside_a_cluster_is_not_a_boundary() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 1\n\n\
+         [[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n",
+    );
+    assert!(replaced_while_typing(&mut engine, "\u{1f469}\u{200d}\u{1f4bb}").is_empty());
+    // After a space the same trigger fills the buffer and fires.
+    assert_eq!(
+        replaced_while_typing(&mut engine, " \u{1f4bb}"),
+        ["\u{1f4bb}"]
+    );
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";adr\"\nreplacement = \"address\"\n",
+    );
+    assert_eq!(replaced_while_typing(&mut engine, "hello ;adr"), [";adr"]);
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 2\n\n\
+         [[expansion]]\ntrigger = \"\u{2192}x\"\nreplacement = \"arrow\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "ab\u{2192}x"),
+        ["\u{2192}x"]
+    );
+}
+
+/// WE-PR-431-03: end of input honours the eligibility the text was typed
+/// under, as the next character does.
+#[test]
+fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
+    let end_of_input = |engine: &mut ExpansionEngine| -> Vec<String> {
+        engine
+            .process(InputEvent::EndOfInput)
+            .iter()
+            .map(|result| result.replacement_text().to_owned())
+            .collect()
+    };
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Mail signature\"\n\
+         app_filter = [\"title_contains:inbox\"]\n",
+    );
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert!(end_of_input(&mut engine).is_empty());
+
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(end_of_input(&mut engine), ["personal"]);
+}
+
+/// WE-PR-434-01: when the engine refuses the text, the diagnosis says so
+/// and does not report it as expanding.
+#[test]
+fn diagnostics_never_pass_text_the_engine_refuses() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"sig\"\nreplacement = \"Kind regards\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in ["designsig ", "designsig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert!(!explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert!(
+            explanation
+                .suppressed_by()
+                .is_some_and(|check| check.detail.contains("letter or digit")),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n");
+    let explanation = engine.explain("\u{1f469}\u{200d}\u{1f4bb}", "libei");
+    assert!(!explanation.would_expand(), "{explanation:?}");
+    assert!(
+        explanation
+            .suppressed_by()
+            .is_some_and(|check| check.detail.contains("inside a larger character")),
+        "{explanation:?}"
+    );
+    assert!(engine.explain("\u{1f4bb}", "libei").would_expand());
+}
+
+/// WE-PR-434-01: a trigger still waiting is reported as waiting, in words
+/// distinct from an expansion.
+#[test]
+fn diagnostics_describe_a_pending_trigger_as_waiting() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    let explanation = engine.explain(";sig", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";sig"));
+    assert_eq!(
+        check_status(&explanation, "result"),
+        Some(CheckStatus::Warn)
+    );
+    assert!(explanation
+        .render_text()
+        .contains("nothing has expanded yet"));
+}
+
+/// WE-PR-434-02: an immediate trigger followed by a space or punctuation
+/// expanded; it was not interrupted. Text that continues the word was.
+#[test]
+fn diagnostics_treat_trailing_punctuation_as_following_an_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello from Wayland!\"\n\n\
+         [[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    for typed in [";;hello", ";;hello ", ";;hello."] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(explanation.snippet.as_deref(), Some(";;hello"), "{typed:?}");
+        assert!(explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert_eq!(check_status(&explanation, "interrupted"), None, "{typed:?}");
+    }
+    let explanation = engine.explain("ticket123", "libei");
+    assert!(!explanation.would_expand());
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "interrupted"
+                && check.detail.contains("ticket[0-9]+ expands first, after 7")),
+        "{explanation:?}"
+    );
+}
+
+/// WE-PR-434-03: the sanitized engine is built once per configuration and
+/// reused, and repeated explanations agree.
+#[test]
+fn diagnostics_reuse_one_sanitized_engine() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let first = engine.explain_diagnostic(";;hello", "libei");
+    let built = ready_diagnostic_matcher(&engine);
+    assert!(built.is_some());
+    let second = engine.explain_diagnostic(";;hello", "libei");
+    let reused = ready_diagnostic_matcher(&engine);
+    assert_eq!(built, reused);
+    assert_eq!(first, second);
+    assert!(first.would_expand(), "{first:?}");
+}
+
+/// WE-435-02: a cluster whose start was evicted still counts as one cluster,
+/// for literal and regex triggers, with ZWJ sequences and flag pairs.
+#[test]
+fn eviction_preserves_grapheme_context() {
+    let cases: &[(usize, &str, &str)] = &[
+        (2, "\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        (3, "\u{200d}\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        // DE then FR: with two characters kept, `🇪🇫` straddles the flags.
+        (
+            2,
+            "\u{1f1ea}\u{1f1eb}",
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}",
+        ),
+        (2, "\u{1f3fd}", "x\u{1f44d}\u{1f3fd}"),
+    ];
+    for (buffer, trigger, typed) in cases {
+        for mode in ["", "match_mode = \"regex\"\n"] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {buffer}\n\n\
+                 [[expansion]]\ntrigger = \"{trigger}\"\n{mode}replacement = \"x\"\n"
+            ));
+            assert!(
+                replaced_while_typing(&mut engine, typed).is_empty(),
+                "{trigger:?} matched inside {typed:?} with a {buffer}-character buffer {mode}"
+            );
+        }
+    }
+}
+
+/// WE-435-03: independent non-ASCII characters on either side of an
+/// eviction stay separate clusters, so a trigger filling the buffer fires.
+#[test]
+fn eviction_between_independent_characters_keeps_triggers_working() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{e4}", "\u{fc}s"),
+        ("\u{e9}", "\u{f6}x"),
+        ("\u{65e5}", "\u{672c}\u{8a9e}"),
+        ("\u{416}", "\u{414}x"),
+        ("\u{1f469}", "\u{1f4bb}x"),
+    ];
+    for (previous, trigger) in cases {
+        let mut engine = engine_for(&format!(
+            "[settings]\nmax_buffer_chars = 2\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert_eq!(
+            replaced_while_typing(&mut engine, &format!("{previous}{trigger}")),
+            [*trigger],
+            "{trigger:?} after {previous:?}"
+        );
+    }
+}
+
+/// WE-435-04: a trigger still waiting to be completed is pending, not an
+/// expansion, in the result, the text and `would_expand`.
+#[test]
+fn diagnostics_report_a_waiting_trigger_as_pending() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"btw\"\nmatch_mode = \"word-boundary\"\nreplacement = \"by the way\"\n",
+    );
+    let waiting = engine.explain_diagnostic("btw", "libei");
+    assert!(waiting.pending, "{waiting:?}");
+    assert!(!waiting.would_expand(), "{waiting:?}");
+    assert!(waiting.suppressed_by().is_none(), "{waiting:?}");
+    let text = waiting.render_text();
+    assert!(text.contains("Result: not yet expanded"), "{text}");
+    assert!(!text.contains("would expand"), "{text}");
+
+    let completed = engine.explain_diagnostic("btw ", "libei");
+    assert!(!completed.pending, "{completed:?}");
+    assert!(completed.would_expand(), "{completed:?}");
+}
+
+/// WE-435-06: the alias that fired is reported even when several
+/// characters follow it.
+#[test]
+fn diagnostics_name_the_alias_that_fired_before_trailing_punctuation() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";;address\"\naliases = [\";;adr\"]\nreplacement = \"123 Example Street\"\n",
+    );
+    for typed in [";;adr", ";;adr.", ";;adr...", ";;adr !?"] {
+        let explanation = engine.explain_diagnostic(typed, "libei");
+        assert!(
+            explanation
+                .checks
+                .iter()
+                .any(|check| check.name == "trigger"
+                    && check
+                        .detail
+                        .contains("recognized as ;;adr (alias of ;;address)")),
+            "{typed}: {explanation:?}"
+        );
+    }
+}
+
+/// WE-NEW-001: Backspace removes exactly the scalars of the deleted cluster
+/// that are still buffered, judged against the whole document, even when the
+/// cluster's start was evicted. Re-segmenting only the retained text used to
+/// leave half a flag pair behind as a phantom character.
+#[test]
+fn backspace_follows_the_clusters_recorded_while_typing() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let cases: &[(usize, &str, usize)] = &[
+        (3, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}", 2),
+        (
+            2,
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}",
+            3,
+        ),
+        // WE-NEW-004: runs of flags longer than the buffer.
+        (4, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}", 4),
+        (6, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}\u{1f1f3}\u{1f1f1}", 5),
+        (3, "x\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}", 3),
+        (4, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 1),
+        (5, "x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+        (2, "ae\u{301}\u{302}", 2),
+        (3, "be\u{301}c", 3),
+        (8, "a\r\nb", 3),
+    ];
+    for &(max, typed, backspaces) in cases {
+        for deferred in [false, true] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {max}\n\n\
+                 [[expansion]]\ntrigger = \";;\"\nreplacement = \"x\"\n"
+            ));
+            for character in typed.chars() {
+                if deferred {
+                    engine.process_deferred(InputEvent::TextChar(character));
+                } else {
+                    engine.process(InputEvent::TextChar(character));
+                }
+            }
+            let clusters: Vec<&str> = typed.graphemes(true).collect();
+            let mut retained: Vec<char> = engine.buffer.iter().copied().collect();
+            for deleted in 1..=backspaces {
+                if deferred {
+                    engine.process_deferred(InputEvent::Backspace);
+                } else {
+                    engine.process(InputEvent::Backspace);
+                }
+                let removed = clusters[clusters.len() - deleted].chars().count();
+                retained.truncate(retained.len().saturating_sub(removed));
+                assert_eq!(
+                    engine.buffer.iter().copied().collect::<Vec<_>>(),
+                    retained,
+                    "{typed:?} with a {max}-character buffer after {deleted} Backspace(s), \
+                     deferred={deferred}"
+                );
+                assert_eq!(engine.grapheme_starts.len(), engine.buffer.len());
+            }
+        }
+    }
+}
+
+/// WE-NEW-001: a deleted regional indicator cannot complete a trigger.
+#[test]
+fn a_deleted_half_flag_does_not_complete_a_trigger() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1eb}x\"\nreplacement = \"wrong\"\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1ea}x\"\nreplacement = \"also wrong\"\n",
+    );
+    // The document is 🇩🇪🇫🇷; Backspace deletes 🇫🇷, leaving 🇩🇪.
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert!(replaced_while_typing(&mut engine, "x").is_empty());
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \";x\"\nreplacement = \"right\"\n",
+    );
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert_eq!(replaced_while_typing(&mut engine, ";x"), [";x"]);
+}
+
+/// WE-NEW-003: a diagnosis never waits past its budget for the matcher
+/// cache, and a matcher finished after the budget ran out is kept.
+#[test]
+fn diagnostics_do_not_wait_past_the_budget_for_the_cache() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let held = engine.diagnostic_matcher.lock().unwrap();
+    let started = std::time::Instant::now();
+    let explanation = engine.explain_diagnostic(";;hello", "libei");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "diagnostics"),
+        "{explanation:?}"
+    );
+    drop(held);
+    assert!(engine.explain_diagnostic(";;hello", "libei").would_expand());
+}
+
+/// Cold and warm diagnosis timings for large libraries. Run with
+/// `cargo test --release -p wayexpand-core -- --ignored diagnostics_timing --nocapture`.
+#[test]
+#[ignore = "timing report, not a pass/fail check"]
+fn diagnostics_timing() {
+    for count in [1_000usize, 10_000] {
+        let mut config = String::new();
+        for index in 0..count {
+            config.push_str(&format!(
+                "[[expansion]]\ntrigger = \";;s{index}\"\nreplacement = \"snippet {index}\"\n"
+            ));
+        }
+        let engine = explained_engine(&config);
+        let typed = format!(";;s{}", count / 2);
+        let started = std::time::Instant::now();
+        let cold = engine.explain_diagnostic(&typed, "libei");
+        let cold_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let warm = engine.explain_diagnostic(&typed, "libei");
+        let warm_time = started.elapsed();
+        println!(
+            "{count} snippets: cold {cold_time:?} (expands: {}), warm {warm_time:?} (expands: {})",
+            cold.would_expand(),
+            warm.would_expand()
+        );
+    }
+}
+
+/// WE-NEW-004: flag pairing follows the whole run of regional indicators,
+/// even after the buffer evicted its start.
+#[test]
+fn flags_pair_by_the_whole_run_after_eviction() {
+    let flags = "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}";
+    let spain = "\u{1f1ea}\u{1f1f8}";
+    let config = |trigger: &str| {
+        format!(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        )
+    };
+    // A trigger starting with a whole flag after three others expands.
+    let trigger = format!("{spain};");
+    for deferred in [false, true] {
+        let mut engine = engine_for(&config(&trigger));
+        let mut fired = 0;
+        for character in flags.chars().chain(trigger.chars()) {
+            fired += if deferred {
+                engine
+                    .process_deferred(InputEvent::TextChar(character))
+                    .len()
+            } else {
+                engine.process(InputEvent::TextChar(character)).len()
+            };
+        }
+        assert_eq!(fired, 1, "deferred={deferred}");
+    }
+    // One starting with the second half of a flag does not.
+    let mut engine = engine_for(&config("\u{1f1f8};"));
+    assert!(replaced_while_typing(&mut engine, &format!("{flags}{spain};")).is_empty());
+    // After Backspace deletes Spain, a trigger on the flag before it works.
+    let italy = "\u{1f1ee}\u{1f1f9}";
+    let mut engine = engine_for(&config(&format!("{italy};")));
+    replaced_while_typing(&mut engine, &format!("{flags}{spain}"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(engine.buffer.iter().collect::<String>(), italy);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ";"),
+        [format!("{italy};")]
+    );
+}
+
+/// The address of the ready diagnostics engine, if there is one.
+fn ready_diagnostic_matcher(engine: &ExpansionEngine) -> Option<usize> {
+    match &*engine.diagnostic_matcher.lock().unwrap() {
+        super::DiagnosticCache::Ready(cached) => Some(std::ptr::from_ref(&**cached) as usize),
+        _ => None,
+    }
+}
+
+/// WE-NEW-006: the diagnostics engine is built once per configuration
+/// generation, a failed build is not retried for the same generation, and a
+/// new generation never uses the old engine. (Diagnoses on one engine cannot
+/// run at the same time: `ExpansionEngine` is not `Sync`.)
+#[test]
+fn diagnoses_build_the_engine_once_per_generation() {
+    let builds = |engine: &ExpansionEngine| {
+        engine
+            .diagnostic_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    for _ in 0..10 {
+        assert!(engine.explain(";;hello", "libei").would_expand());
+    }
+    assert_eq!(builds(&engine), 1);
+    let first = ready_diagnostic_matcher(&engine);
+
+    engine
+        .apply_administrator_policy(&crate::OrganizationPolicy::default())
+        .unwrap();
+    assert!(engine.explain(";;hello", "libei").would_expand());
+    assert_eq!(builds(&engine), 2);
+    assert_ne!(ready_diagnostic_matcher(&engine), None);
+    assert!(first.is_some());
+
+    // A generation whose engine cannot be built is answered as unknown
+    // without building again.
+    *engine.diagnostic_matcher.lock().unwrap() =
+        super::DiagnosticCache::Failed(Arc::clone(&engine.validated));
+    for _ in 0..3 {
+        let explanation = engine.explain(";;hello", "libei");
+        assert!(
+            explanation
+                .checks
+                .iter()
+                .any(|check| check.name == "engine check"),
+            "{explanation:?}"
+        );
+    }
+    assert_eq!(builds(&engine), 2);
+}

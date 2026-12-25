@@ -1587,7 +1587,8 @@ pub(crate) fn explain_command(mut args: Args) -> Result<()> {
         println!(
             "{}",
             serde_json::json!({
-                "would_expand": suppressed_by.is_none(),
+                "would_expand": explanation.would_expand(),
+                "pending": explanation.pending,
                 "suppressed_by": suppressed_by,
                 "typed": explanation.typed,
                 "snippet": explanation.snippet,

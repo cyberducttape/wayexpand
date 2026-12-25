@@ -81,8 +81,10 @@ impl ExpansionEngine {
         (1..=longest)
             .rev()
             .find(|&length| {
-                self.matcher
-                    .is_trigger_prefix(self.buffer.iter().skip(self.buffer.len() - length).copied())
+                self.matcher.is_trigger_prefix_where(
+                    self.buffer.iter().skip(self.buffer.len() - length).copied(),
+                    self.eligible_triggers.as_ref(),
+                )
             })
             .unwrap_or(0)
     }
@@ -333,54 +335,65 @@ impl ExpansionEngine {
         // cluster (the input-method route derives its byte deletion from
         // surrounding text). Keep matcher state aligned with the document,
         // including decomposed accents and emoji sequences.
-        let mut trailing = self.buffer.iter().rev();
-        let scalar_count = match (trailing.next(), trailing.next()) {
-            (None, _) => 0,
-            // Two ASCII scalars form one cluster only as CR LF, so the common
-            // case needs no segmentation of the whole buffer.
-            (Some(last), previous)
-                if last.is_ascii()
-                    && previous.is_none_or(|previous| {
-                        previous.is_ascii() && !(*previous == '\r' && *last == '\n')
-                    }) =>
-            {
-                1
-            }
-            _ => self.trailing_grapheme_scalar_count(),
-        };
+        // The cluster starts at the last character recorded as starting one
+        // when it was typed. Segmenting the retained text again could split
+        // a cluster whose start was evicted (half a flag pair) and leave a
+        // deleted character behind. If no retained character starts a
+        // cluster, the whole buffer belongs to the deleted one.
+        let scalar_count = self
+            .grapheme_starts
+            .iter()
+            .rposition(|starts| *starts)
+            .map_or(self.buffer.len(), |start| self.buffer.len() - start);
         for _ in 0..scalar_count {
             self.pop_buffered_back();
         }
     }
 
-    /// Find the scalar count of the final extended grapheme cluster from a
-    /// bounded suffix. Fall back to the complete retained buffer only when the
-    /// grapheme cursor needs earlier context or the cluster crosses the suffix
-    /// boundary. This keeps ordinary Unicode backspaces independent of input
-    /// history length without guessing at RI, Indic, or emoji boundaries.
-    fn trailing_grapheme_scalar_count(&self) -> usize {
+    /// Whether the character just appended to the buffer begins an extended
+    /// grapheme cluster, given everything buffered before it. Two ASCII
+    /// scalars are separate clusters except CR LF; anything else is
+    /// segmented from a bounded suffix, then the whole buffer if the rules
+    /// need more. When the needed context was evicted or never seen (text
+    /// before a replacement or reset), the answer is unknown and counts as
+    /// no boundary, except that a first character after unknown text is
+    /// refused only if it can never start a cluster.
+    pub(super) fn last_buffered_starts_grapheme(&self) -> bool {
         let len = self.buffer.len();
-        if len == 0 {
-            return 0;
+        let Some(&current) = self.buffer.back() else {
+            return true;
+        };
+        if len == 1 {
+            return !self.buffer_truncated || starts_grapheme_after_unknown_text(current);
         }
-
+        let previous = self.buffer[len - 2];
+        if previous.is_ascii() && current.is_ascii() {
+            return !(previous == '\r' && current == '\n');
+        }
+        // Between two regional indicators the boundary depends on the parity
+        // of the whole run, which may extend into evicted text: use the
+        // count kept as they were typed (still the run before `current`).
+        if super::is_regional_indicator(previous) && super::is_regional_indicator(current) {
+            return self.regional_indicator_run.is_some_and(|run| run % 2 == 0);
+        }
+        // Text before the buffer exists but is unknown once it was evicted:
+        // place the buffer after a gap so that a rule needing it asks for
+        // more context instead of treating the front as the start of text.
+        let gap = if self.buffer_truncated { 4 } else { 0 };
+        let total = self.buffered_bytes + gap;
+        let offset = total - current.len_utf8();
         let chunk_start = len.saturating_sub(GRAPHEME_CHUNK_CHARS);
-        let chunk_start_byte = self.buffered_bytes - self.buffer_range_byte_len(chunk_start, len);
+        let chunk_start_byte = total - self.buffer_range_byte_len(chunk_start, len);
         let chunk = Zeroizing::new(self.buffer_range_string(chunk_start, len));
-        let mut cursor = GraphemeCursor::new(self.buffered_bytes, self.buffered_bytes, true);
-        if let Ok(Some(boundary)) = cursor.prev_boundary(&chunk, chunk_start_byte) {
-            if boundary >= chunk_start_byte {
-                return self.buffered_scalars_after_byte(boundary);
-            }
+        match GraphemeCursor::new(offset, total, true).is_boundary(&chunk, chunk_start_byte) {
+            Ok(boundary) => return boundary,
+            Err(_) if chunk_start == 0 => return false,
+            Err(_) => {}
         }
-        // Any request for context or a preceding chunk means the suffix alone
-        // is insufficient. This uncommon path favors exact deletion over a
-        // guessed scalar or grapheme boundary.
-        let buffered = Zeroizing::new(self.buffer.iter().collect::<String>());
-        buffered
-            .graphemes(true)
-            .next_back()
-            .map_or(0, |grapheme| grapheme.chars().count())
+        let whole = Zeroizing::new(self.buffer.iter().collect::<String>());
+        GraphemeCursor::new(offset, total, true)
+            .is_boundary(&whole, gap)
+            .unwrap_or(false)
     }
 
     fn buffer_range_string(&self, start: usize, end: usize) -> String {
@@ -395,19 +408,6 @@ impl ExpansionEngine {
         (start..end)
             .map(|index| self.buffer[index].len_utf8())
             .sum()
-    }
-
-    fn buffered_scalars_after_byte(&self, byte_offset: usize) -> usize {
-        let mut bytes = self.buffered_bytes;
-        let mut scalars = 0;
-        for character in self.buffer.iter().rev() {
-            if bytes <= byte_offset {
-                break;
-            }
-            bytes -= character.len_utf8();
-            scalars += 1;
-        }
-        scalars
     }
 
     pub(super) fn on_reset(&mut self) {
@@ -440,12 +440,11 @@ impl ExpansionEngine {
     /// case: `:a` matches only once the next character rules out `:address`.
     /// Returns the configured expansion and the matched suffix length.
     fn match_completed_by(&mut self, character: char) -> Option<(usize, usize)> {
-        if std::mem::take(&mut self.rejected_trigger_pending) {
-            // What ends the buffer was refused for this window when typed.
-            return None;
-        }
+        // A trigger completed before eligibility last changed must have been
+        // allowed when it was typed, too.
+        let typed_under = self.eligibility_when_typed.take();
         let suffix = self
-            .find_match_suffix()
+            .find_match_suffix_typed_under(typed_under.as_ref())
             .filter(|suffix| !self.suffix_is_restored_reservation(suffix.raw_length))?;
         let config_index = self
             .validated
@@ -524,7 +523,15 @@ impl ExpansionEngine {
             // have begun earlier, in evicted text: fail closed, as
             // word-boundary triggers do.
             let may_begin_in_evicted_text = start == 0 && self.buffer_truncated;
-            !may_begin_in_evicted_text
+            // As for literal triggers, a match must not begin inside a
+            // grapheme cluster (`💻` at the end of `👩‍💻`).
+            let on_boundary = self
+                .grapheme_starts
+                .get(text[..start].chars().count())
+                .copied()
+                .unwrap_or(false);
+            on_boundary
+                && !may_begin_in_evicted_text
                 && !self.suffix_is_restored_reservation(length)
                 && self.match_allowed(config_index, length)
         })?;
@@ -535,28 +542,15 @@ impl ExpansionEngine {
 
     /// Whether the buffer, with `character` already appended, now ends in a
     /// complete literal trigger that nothing can extend. Only triggers the
-    /// focused window allows are considered; text typed while one was not
-    /// allowed cannot complete it later, because a change in what the window
-    /// allows clears the buffer (see `refresh_trigger_eligibility`).
+    /// focused window allows are considered. One it does not allow leaves the
+    /// buffer alone, so a global trigger this text begins (";he" of
+    /// ";hello") still matches, and cannot complete on a later keystroke if
+    /// the window comes to allow it (see `eligibility_when_typed`).
     fn settled_literal_match(&mut self) -> SettledMatch {
-        if let Some(suffix) = self.find_match_suffix() {
-            return self.settle_suffix(suffix);
+        match self.find_match_suffix() {
+            Some(suffix) => self.settle_suffix(suffix),
+            None => SettledMatch::Continue,
         }
-        if self.eligible_triggers.is_some() {
-            // No trigger the window allows ends here. If one it does not
-            // allow does, remember that: should the window come to allow it
-            // before the next keystroke (a retitle, or window context
-            // restored after a reload), that keystroke must not complete it.
-            // The buffer is kept, so a global trigger this text begins (";he"
-            // of ";hello") still matches.
-            let eligible = self.eligible_triggers.take();
-            let ineligible_ends_here = self.find_match_suffix().is_some();
-            self.eligible_triggers = eligible;
-            if ineligible_ends_here {
-                self.rejected_trigger_pending = true;
-            }
-        }
-        SettledMatch::Continue
     }
 
     fn settle_suffix(&mut self, suffix: MatchSuffix) -> SettledMatch {
@@ -609,7 +603,28 @@ impl ExpansionEngine {
     /// raw scalar length. NFC input takes the allocation-free trie path; other
     /// buffers need a normalized view of the trailing graphemes and a map
     /// back to their source positions.
+    ///
+    /// A match must start on a grapheme boundary: a trigger matching the
+    /// end of a larger cluster (`💻` in `👩‍💻`, or a combining mark) is
+    /// refused, since replacing it would either split the cluster or erase
+    /// the part before it. A shorter trigger that starts on a boundary still
+    /// matches.
     fn find_match_suffix(&mut self) -> Option<MatchSuffix> {
+        self.find_match_suffix_typed_under(None)
+    }
+
+    /// [`Self::find_match_suffix`], also requiring the trigger to be allowed
+    /// by `typed_under`, the eligibility the buffered text was typed under
+    /// (`Some(None)` allows every trigger).
+    fn find_match_suffix_typed_under(
+        &mut self,
+        typed_under: Option<&Option<crate::EligibleTriggers>>,
+    ) -> Option<MatchSuffix> {
+        let allowed_when_typed = |index: usize| {
+            typed_under
+                .and_then(Option::as_ref)
+                .is_none_or(|eligible| eligible.allows(index))
+        };
         self.match_scratch.clear();
         // The quick check proves almost all text is NFC without composing
         // it. `No` and `Maybe` take the bounded normalized path below, which
@@ -618,9 +633,11 @@ impl ExpansionEngine {
             || unicode_normalization::is_nfc_quick(self.buffer.iter().copied())
                 == unicode_normalization::IsNormalized::Yes
         {
-            let (index, length) = self.matcher.find_suffix_where(
+            let starts = &self.grapheme_starts;
+            let (index, length) = self.matcher.find_suffix_accepting(
                 self.buffer.iter().rev().copied(),
                 self.eligible_triggers.as_ref(),
+                |index, length| allowed_when_typed(index) && starts[starts.len() - length],
             )?;
             return Some(MatchSuffix {
                 index,
@@ -654,9 +671,22 @@ impl ExpansionEngine {
         }
         self.match_scratch.normalized.reverse();
         self.match_scratch.source_starts.reverse();
-        let (index, length) = self.matcher.find_suffix_where(
+        // Each normalized scalar maps to the start of its source grapheme,
+        // so a match starting inside a cluster shares that start with the
+        // scalar before it. Segmenting only the retained text can split a
+        // cluster whose start was evicted, so the source position must also
+        // have begun a cluster when it was typed.
+        let typed_starts = &self.grapheme_starts;
+        let starts = &self.match_scratch.source_starts;
+        let (index, length) = self.matcher.find_suffix_accepting(
             self.match_scratch.normalized.iter().rev().copied(),
             self.eligible_triggers.as_ref(),
+            |index, length| {
+                let start = starts.len() - length;
+                let on_boundary = (start == 0 || starts[start - 1] != starts[start])
+                    && typed_starts[starts[start]];
+                allowed_when_typed(index) && on_boundary
+            },
         )?;
         let normalized_start = self.match_scratch.normalized.len().checked_sub(length)?;
         let raw_start = *self.match_scratch.source_starts.get(normalized_start)?;
@@ -690,6 +720,21 @@ impl ExpansionEngine {
         self.set_window_context(window);
         self.clear_buffer();
     }
+}
+
+/// Whether `current` begins a grapheme cluster after some unknown text:
+/// refused only for a scalar that never starts a cluster on its own (a
+/// combining mark, a joiner, a spacing mark).
+fn starts_grapheme_after_unknown_text(current: char) -> bool {
+    if current.is_ascii() {
+        return true;
+    }
+    let mut pair = String::with_capacity(1 + current.len_utf8());
+    pair.push('a');
+    pair.push(current);
+    GraphemeCursor::new(1, pair.len(), true)
+        .is_boundary(&pair, 0)
+        .unwrap_or(false)
 }
 
 /// Whether two focus snapshots certainly name the same target: both "no
@@ -776,8 +821,9 @@ impl ExpansionEngine {
             }
             InputEvent::EndOfInput => {
                 self.bump_generation();
+                let typed_under = self.eligibility_when_typed.take();
                 let result = self
-                    .find_match_suffix()
+                    .find_match_suffix_typed_under(typed_under.as_ref())
                     .filter(|suffix| !self.suffix_is_restored_reservation(suffix.raw_length))
                     .and_then(|suffix| {
                         self.validated
