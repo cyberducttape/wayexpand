@@ -269,11 +269,15 @@ cargo bench --locked -p wayexpand-backend-ibus --bench surrounding-text
 ```
 
 The harness applies an IBus-style cursor update and processes the next key on
-an adapter using a multilingual text buffer. The adapter retains only the 129
-Unicode scalars before the cursor: the maximum 128-scalar trigger plus a
-boundary character. This bounds the per-context model without changing the
-IBus scalar-offset contract. Unit coverage includes Unicode cursor offsets,
-selections, invalid positions, and local delete/commit updates.
+an adapter using a multilingual text buffer. The adapter retains only the
+Unicode scalars before the cursor that a match could need: the larger of
+`max_buffer_chars` and the 128-scalar trigger limit, plus a boundary
+character (129 at the default buffer, at most 4,097). The model reserves
+exactly that many `char`s (4 bytes each: 516 B at the default buffer, about
+16 KiB at the maximum). This bounds the per-context model without changing
+the IBus scalar-offset contract. The measurements below used the default
+buffer. Unit coverage includes Unicode cursor offsets, selections, invalid
+positions, and local delete/commit updates.
 
 On AMD Ryzen 7 7735U / Linux 7.0.0-42-generic / Rust 1.96.0, one 30-sample
 run before the bounded window and one after measured:
@@ -334,6 +338,26 @@ The large-document scan remains linear, but this run's 2 MiB p95 was about
 rewrite by itself; keep the benchmark as a regression signal and measure on
 actual large-document clients before changing cursor-location logic. Results
 are machine-specific and do not include D-Bus or application response time.
+
+### Window reservation: 2026-12-25
+
+The model used to reserve twice its window. It never holds more than the
+window (local edits drop old text before appending), so it now reserves the
+window only. Same harness, before and after, on an Intel Core i7-7820HQ /
+Linux 7.3.9 / Rust 1.96.0 at the default buffer:
+
+| Input document | p50 before | p50 after | Allocated bytes before | Allocated bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| ASCII / 128 B | 561 ns | 538 ns | 1,257 B | 741 B |
+| ASCII / 100 KiB | 84.04 µs | 84.04 µs | 1,257 B | 741 B |
+| ASCII / 2 MiB | 1.83 ms | 1.81 ms | 1,257 B | 741 B |
+| Mixed UTF-8 / 128 B | 519 ns | 516 ns | 1,257 B | 741 B |
+| Mixed UTF-8 / 100 KiB | 74.16 µs | 76.20 µs | 1,257 B | 741 B |
+| Mixed UTF-8 / 2 MiB | 1.59 ms | 1.67 ms | 1,257 B | 741 B |
+
+Allocation per update falls by exactly the 129 unused `char`s (516 B);
+timings are unchanged within run-to-run noise. Both runs are single runs
+on one machine.
 
 ### Same-day repeat on the current worktree
 

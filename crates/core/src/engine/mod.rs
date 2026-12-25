@@ -656,6 +656,11 @@ impl ExpansionEngine {
         self.reinsert_terminators = enabled;
     }
 
+    /// The configured rolling-buffer size: no match is longer than this.
+    pub fn max_buffer_chars(&self) -> usize {
+        self.max_buffer_chars
+    }
+
     pub fn reinserts_terminators(&self) -> bool {
         self.reinsert_terminators
     }

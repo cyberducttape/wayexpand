@@ -4,6 +4,27 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus setup no longer fails and rolls back because of the window it was
+  run from. Right after activating WayExpand, setup judged the focused field,
+  which is the terminal or settings window you typed the command in; when
+  that window does not report its text to IBus, setup stopped with
+  "Replacement context observed" even though expansions worked in real text
+  fields. The checks about recent fields (keys received, surrounding text,
+  last replacement result) no longer decide whether setup succeeded; the
+  first-run test still checks a real text field.
+
+- `wayexpand validate` prints a `trigger note` (and `--json` lists
+  `trigger_notes`) for a word-boundary trigger exactly one character
+  shorter than `max_buffer_chars`: it expands normally, but not right after
+  an apostrophe, which needs one more character of context. Notes do not
+  fail `--deny-risks`.
+- IBus can confirm matches longer than 128 characters. It kept only the
+  129 characters before the cursor, so with a larger `max_buffer_chars` a
+  regex trigger such as `a{150}x` matched but its replacement was always
+  refused. IBus now keeps as much as the configured buffer allows (plus one
+  boundary character, at most 4,097), and a configuration reload applies
+  the new size at once, without waiting for the application to report its
+  text again. Each input context also reserves half the memory it did.
 - Regex triggers no longer match in IBus terminal-preedit fields
   (`ibus_terminal_preedit`). They were meant to be refused there, but the
   check relied on the held text confirming the match, which a
