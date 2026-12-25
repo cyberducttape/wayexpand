@@ -292,7 +292,7 @@ boundaries:
 | Broker IPC | bounded/invalid frame tests and `ipc_concurrent_start_allows_only_one_owner` |
 | Sensitive fields | input-method and IBus password/unknown-purpose tests, including an in-flight transition to a password field |
 | Clipboard | bounded command environment, single worker, deadline, and disconnected-worker tests |
-| Environment forwarding | broker tests prove an empty allowlist does not inherit client variables and client values cannot override server-owned values |
+| Environment forwarding | broker tests prove an empty allowlist does not inherit client variables and client values cannot override server-owned values (a name in both `server_env` and `client_forward_env` is refused at validation, and skipped at run time) |
 | Configuration saves | parent ownership/mode and symlink tests; `config_lock_rejects_hard_linked_lock_files`; concurrent-writer tests |
 | Process cancellation | delegated cgroup v2 `setsid()` descendant cleanup, inherited-stdout, and cancellation tests in command runtime and broker |
 | Audit logs | private/single-link file, symlink-safe rotation, bounded required-audit backpressure, and rollback-failure tests |

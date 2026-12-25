@@ -318,6 +318,18 @@ impl ActionConfig {
         if self.server_env.len() > 64 || self.client_forward_env.len() > 64 {
             return Err("environment allowlist is too large".to_string());
         }
+        // A server-owned value must not be replaceable by the client.
+        if self
+            .client_forward_env
+            .iter()
+            .any(|name| self.server_env.contains(name))
+        {
+            return Err(
+                "a name in client_forward_env is also in server_env; server-owned values cannot \
+                 be forwarded from the client"
+                    .to_string(),
+            );
+        }
         for (label, names) in [
             ("server_env", &self.server_env),
             ("client_forward_env", &self.client_forward_env),
@@ -725,6 +737,19 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("explicit sandbox.read_paths"));
+    }
+
+    #[test]
+    fn a_name_cannot_be_both_server_owned_and_client_forwarded() {
+        let mut action = config_with_timeout(1_000);
+        action.server_env.push("KUBECONFIG".into());
+        action.client_forward_env.push("KUBECONFIG".into());
+        assert!(action
+            .validate()
+            .unwrap_err()
+            .contains("also in server_env"));
+        action.client_forward_env = vec!["LANG".into()];
+        assert!(action.validate().is_ok());
     }
 
     #[test]

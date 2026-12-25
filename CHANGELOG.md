@@ -24,6 +24,31 @@ All notable changes to WayExpand are documented here.
   Space. End of input follows the same rule.
 - Terminal preedit no longer holds back typing that could only become a
   trigger limited to another application.
+- `wayexpand sync` runs no Git hooks during its automatic commits,
+  fetches and rebases (`core.hooksPath=/dev/null`). Your identity,
+  credentials and remotes are still used.
+- The Action Broker refuses an action whose `client_forward_env` names a
+  variable that is also in `server_env`. Before, the client's value was
+  applied last and replaced the server-owned one. At run time, a client
+  value never replaces a server-owned name.
+
+- The IBus engine now applies a field's content type in the order IBus
+  sends it. IBus sets `ContentType` during FocusIn, before any key of the
+  new field, but zbus's built-in property handler applied it in a
+  separately spawned task. A key handled in order could therefore run
+  first, with the previous field's type, leaving capture on for the first
+  keystroke in a password field. Each engine object now has its own
+  in-order `org.freedesktop.DBus.Properties` handler that accepts only the
+  write-only `ContentType`.
+
+- Opening a Kubernetes snippet's form no longer runs
+  `kubectl config current-context`. That probe was not a configured
+  command, so `disable_commands`, safe mode and
+  `require_absolute_commands` never applied to it. It also contradicted
+  the documentation, and its result never reached the form (it looked
+  for a field named `context` instead of `field:context`). The form now
+  shows a static notice that the context is not verified.
+
 - A regex trigger must now be a valid pattern on its own. One such as
   `x)|(y` could close the group that anchors it to the end of what was
   typed and match in the middle of ordinary text, deleting from there to
