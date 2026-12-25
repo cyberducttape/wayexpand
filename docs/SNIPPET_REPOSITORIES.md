@@ -67,7 +67,8 @@ scripts/check-snippet-repo.sh --signers allowed_signers packs/
 Exit status is 0 when every check passed, 1 when any failed, and 2 for usage
 errors. The same risk review is available for a single file with
 `wayexpand validate --json [--deny-risks] FILE`, whose report includes
-`trigger_risks` and `command_count`.
+`trigger_risks`, informational `trigger_notes` (which `--deny-risks` ignores)
+and `command_count`.
 
 `wayexpand validate` refuses configuration files that other users can read,
 as every checkout is. The script therefore validates a private copy of the

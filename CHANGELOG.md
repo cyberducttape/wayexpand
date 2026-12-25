@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand validate` prints a `trigger note` (and `--json` lists
+  `trigger_notes`) for a word-boundary trigger exactly one character
+  shorter than `max_buffer_chars`: it expands normally, but not right after
+  an apostrophe, which needs one more character of context. Notes do not
+  fail `--deny-risks`.
+
 ## [1.3.8] - 2026-12-24
 
 ### Highlights
