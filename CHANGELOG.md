@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The headless Chromium paste test waits until the page has focus and its
+  field is the focused, empty element before typing, and on failure records
+  a bounded history of the page's focus, key and input events (synthetic test
+  text only), so a failure shows which stage went wrong.
 - A trigger no longer matches when it starts partway through a grapheme
   cluster, such as `💻` at the end of `👩‍💻`, a skin-tone modifier, half of
   a flag pair, or a combining mark. Previously the normalized matching
