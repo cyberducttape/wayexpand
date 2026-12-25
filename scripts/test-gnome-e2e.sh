@@ -167,6 +167,25 @@ cat >"$work/probe-component/wayexpand-terminal-probe.xml" <<PROBE
 PROBE
 chmod 0700 "$work/component" "$work/probe-component"
 
+# GNOME Shell starts ibus-daemon from PATH with no cache option. In its
+# default ("auto") mode ibus-daemon prefers the system registry cache
+# (/var/cache/ibus/bus/registry) whenever that cache's directories are
+# unchanged, and then never reads IBUS_COMPONENT_PATH: on a machine with
+# WayExpand installed system-wide, the session would run the installed
+# engine instead of the build under test. Shell finds this wrapper first;
+# it makes the daemon rescan the private component path.
+real_ibus_daemon=$(command -v ibus-daemon || true)
+if [ -z "$real_ibus_daemon" ]; then
+    printf '%s\n' "error: ibus-daemon is required" >&2
+    exit 2
+fi
+mkdir -p "$work/ibus-bin"
+cat >"$work/ibus-bin/ibus-daemon" <<WRAPPER
+#!/bin/sh
+exec $real_ibus_daemon --cache=refresh "\$@"
+WRAPPER
+chmod 0755 "$work/ibus-bin/ibus-daemon"
+
 cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -590,15 +609,19 @@ log "pass extension-active"
 # component. Checking after Shell starts avoids racing its session startup.
 tries=200
 while :; do
+    # The probe engine exists only in the private component path, so seeing
+    # it proves the daemon read that path rather than a system cache that
+    # would register an installed WayExpand instead of this build.
     if ibus list-engine --name-only >"$E2E_WORK/ibus-engines.txt" 2>&1 \
-        && grep -Fx wayexpand "$E2E_WORK/ibus-engines.txt" >/dev/null; then
+        && grep -Fx wayexpand "$E2E_WORK/ibus-engines.txt" >/dev/null \
+        && grep -Fx wxprobe-commit "$E2E_WORK/ibus-engines.txt" >/dev/null; then
         log "pass ibus-engine-registered"
         break
     fi
     tries=$((tries - 1))
     if [ "$tries" -le 0 ] || ! kill -0 "$shell_pid" 2>/dev/null; then
         diagnose_ibus_session "$E2E_WORK/ibus-registration-diagnostics.txt"
-        log "fail ibus-engine-registered GNOME's session IBus registry did not load WayExpand"
+        log "fail ibus-engine-registered GNOME's session IBus registry did not load the private WayExpand and probe components"
         cat "$E2E_WORK/ibus-engines.txt"
         cat "$E2E_WORK/ibus-registration-diagnostics.txt"
         exit 1
@@ -1796,7 +1819,7 @@ status=0
 # engines GNOME needs for the configured xkb sources.
 env -i \
     HOME="$work/home" \
-    PATH="$bin_dir:$PATH" \
+    PATH="$work/ibus-bin:$bin_dir:$PATH" \
     XDG_CONFIG_HOME="$work/config" \
     XDG_CACHE_HOME="$work/cache" \
     XDG_DATA_HOME="$work/home/.local/share" \

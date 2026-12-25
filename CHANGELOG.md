@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `scripts/test-gnome-e2e.sh` now tests the WayExpand build it was given
+  even when WayExpand is installed system-wide. GNOME Shell starts
+  ibus-daemon without a cache option, and ibus-daemon then prefers the
+  system registry cache and never reads the test's private component path,
+  so the session silently ran the installed IBus engine (and could not load
+  the VTE probe engine). The test now puts an `ibus-daemon` wrapper with
+  `--cache=refresh` first on GNOME Shell's `PATH`, and its registration
+  check requires the test-only probe engine as proof the private path was
+  read.
+
 - IBus can confirm matches longer than 128 characters. It kept only the
   129 characters before the cursor, so with a larger `max_buffer_chars` a
   regex trigger such as `a{150}x` matched but its replacement was always
