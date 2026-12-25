@@ -156,11 +156,14 @@ pub struct ExpansionEngine {
     /// What `eligible_triggers` was computed from, to skip recomputing it
     /// for window updates no filter reads (a retitle with no title filter).
     eligibility_inputs: Option<EligibilityInputs>,
-    /// A trigger the focused window did not allow ended the buffer on the
-    /// last keystroke. The next keystroke must not complete it, even if the
-    /// window allows it by then. Cleared by that keystroke or any buffer
-    /// change.
-    rejected_trigger_pending: bool,
+    /// The trigger eligibility the buffered text was typed under, kept when
+    /// eligibility changes between keystrokes (a retitle, or window context
+    /// restored after a reload) until the next character is buffered. A
+    /// trigger already complete when the change came may then only complete
+    /// if it was allowed both when typed and now: a change cannot revive a
+    /// refused trigger, nor promote a longer one over the shorter one that
+    /// was pending. The inner `None` means every trigger was eligible.
+    eligibility_when_typed: Option<Option<crate::EligibleTriggers>>,
     /// Reused temporary storage for NFC normalization and raw-offset mapping
     /// of decomposed input suffixes.
     match_scratch: MatchScratch,
@@ -184,6 +187,18 @@ pub struct ExpansionEngine {
     /// character existed but was evicted" -- the two cases an empty
     /// `rev().nth(length)` cannot tell apart on its own.
     buffer_truncated: bool,
+    /// For each buffered character, whether it begins an extended grapheme
+    /// cluster, decided when it was typed. Boundary rules look only at a
+    /// character and what precedes it, and at that moment up to
+    /// `max_buffer_chars` of preceding text is still buffered, so eviction
+    /// cannot later hide context a boundary depended on (`👩` before `‍💻`, or
+    /// regional-indicator parity).
+    grapheme_starts: VecDeque<bool>,
+    /// How many regional indicators directly precede the cursor in the
+    /// document, counted as typed so the count outlives eviction; `None`
+    /// when the run began in unknown text. Flag pairing depends on the
+    /// parity of the whole run, which the retained text alone may not show.
+    regional_indicator_run: Option<usize>,
     /// User-initiated pause state. Independent from sensitive field detection.
     user_paused: bool,
     /// Compositor/backend signal that focused field is sensitive (password,
@@ -434,7 +449,7 @@ impl ExpansionEngine {
             matcher,
             eligible_triggers: None,
             eligibility_inputs: None,
-            rejected_trigger_pending: false,
+            eligibility_when_typed: None,
             match_scratch: MatchScratch::default(),
             regex_captures: Default::default(),
             buffer: VecDeque::new(),
@@ -442,6 +457,8 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
+            grapheme_starts: VecDeque::new(),
+            regional_indicator_run: Some(0),
             user_paused: false,
             sensitive_focus: false,
             composition_active: false,
@@ -486,7 +503,7 @@ impl ExpansionEngine {
     /// filters actually read (application ID, and the title only if some
     /// filter reads it) are unchanged; `force` after a policy or snippet
     /// change. A trigger typed while it was not allowed cannot complete
-    /// once it is: see `rejected_trigger_pending`.
+    /// once it is: see `eligibility_when_typed`.
     pub(super) fn refresh_trigger_eligibility(&mut self, force: bool) {
         let active_filtered = || {
             self.config.expansion.iter().filter(|expansion| {
@@ -494,7 +511,7 @@ impl ExpansionEngine {
             })
         };
         if active_filtered().next().is_none() {
-            self.eligible_triggers = None;
+            self.remember_eligibility_when_typed(None);
             self.eligibility_inputs = None;
             return;
         }
@@ -542,8 +559,18 @@ impl ExpansionEngine {
                 .get(index)
                 .is_some_and(|(config_index, _)| allowed[*config_index])
         });
-        self.eligible_triggers = Some(eligible);
+        self.remember_eligibility_when_typed(Some(eligible));
         self.eligibility_inputs = Some(inputs);
+    }
+
+    /// Install `eligible`, keeping what the buffered text was typed under
+    /// (see `eligibility_when_typed`) if this is the first change since the
+    /// last buffered character.
+    fn remember_eligibility_when_typed(&mut self, eligible: Option<crate::EligibleTriggers>) {
+        let previous = std::mem::replace(&mut self.eligible_triggers, eligible);
+        if self.eligibility_when_typed.is_none() && !self.buffer.is_empty() {
+            self.eligibility_when_typed = Some(previous);
+        }
     }
 
     /// Replace the library portion of template context without rebuilding the
@@ -1249,15 +1276,33 @@ impl ExpansionEngine {
     /// Append one character while maintaining the configured rolling-buffer
     /// bound and its word-boundary truncation metadata.
     fn push_buffered(&mut self, character: char) {
+        self.eligibility_when_typed = None;
         self.restored_reservation_chars = 0;
         self.buffered_bytes = self.buffered_bytes.saturating_add(character.len_utf8());
         if !character.is_ascii() {
             self.non_ascii_buffer_chars += 1;
         }
         self.buffer.push_back(character);
+        // Decided before eviction, while the preceding context is present.
+        let starts = self.last_buffered_starts_grapheme();
+        self.grapheme_starts.push_back(starts);
+        self.regional_indicator_run = if !is_regional_indicator(character) {
+            Some(0)
+        } else if self.buffer.len() >= 2 {
+            if is_regional_indicator(self.buffer[self.buffer.len() - 2]) {
+                self.regional_indicator_run.map(|run| run + 1)
+            } else {
+                Some(1)
+            }
+        } else if self.buffer_truncated {
+            None
+        } else {
+            Some(1)
+        };
         while self.buffer.len() > self.max_buffer_chars {
             let mut evicted =
                 pop_front_zeroized(&mut self.buffer).expect("buffer length exceeded its cap");
+            self.grapheme_starts.pop_front();
             if !evicted.is_ascii() {
                 self.non_ascii_buffer_chars -= 1;
             }
@@ -1268,9 +1313,21 @@ impl ExpansionEngine {
     }
 
     fn pop_buffered_back(&mut self) {
-        self.rejected_trigger_pending = false;
         let mut removed = pop_back_zeroized(&mut self.buffer)
             .expect("grapheme cleanup exceeded the buffer length");
+        self.grapheme_starts.pop_back();
+        self.regional_indicator_run = if is_regional_indicator(removed) {
+            self.regional_indicator_run.map(|run| run.saturating_sub(1))
+        } else {
+            // The run now ends at the new last character; count it.
+            let run = self
+                .buffer
+                .iter()
+                .rev()
+                .take_while(|character| is_regional_indicator(**character))
+                .count();
+            (run < self.buffer.len() || !self.buffer_truncated).then_some(run)
+        };
         if !removed.is_ascii() {
             self.non_ascii_buffer_chars -= 1;
         }
@@ -1654,7 +1711,7 @@ impl ExpansionEngine {
     /// `buffer_truncated`, since a fresh boundary means whatever preceded it
     /// is no longer relevant to word-boundary checks.
     fn clear_buffer(&mut self) {
-        self.rejected_trigger_pending = false;
+        self.eligibility_when_typed = None;
         self.zeroize_buffer_contents();
         self.buffer.clear();
         self.match_scratch.clear();
@@ -1662,6 +1719,8 @@ impl ExpansionEngine {
         self.restored_reservation_chars = 0;
         self.non_ascii_buffer_chars = 0;
         self.buffer_truncated = false;
+        self.grapheme_starts.clear();
+        self.regional_indicator_run = Some(0);
         self.clipboard_prefetch_armed = false;
     }
 
@@ -1749,3 +1808,8 @@ fn pop_back_zeroized(buffer: &mut VecDeque<char>) -> Option<char> {
 
 #[cfg(test)]
 mod tests;
+
+/// A regional indicator symbol: two in a row form one flag.
+pub(super) fn is_regional_indicator(character: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&character)
+}

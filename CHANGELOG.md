@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A trigger no longer matches when it starts partway through a grapheme
+  cluster, such as `💻` at the end of `👩‍💻`, a skin-tone modifier, half of
+  a flag pair, or a combining mark. Previously the normalized matching
+  path, taken after any decomposed accent, could erase the whole cluster
+  for such a match. A shorter trigger that starts on a cluster boundary
+  still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
+  so a cluster whose start the rolling buffer later evicts still counts as
+  one cluster, and independent characters on either side of an eviction
+  stay separate. Backspace deletes the cluster recorded while typing, so a
+  deleted half of a flag pair no longer stays behind to complete a trigger. Flags pair
+  by the parity of the whole run of regional indicators, counted as typed,
+  so a long run of flags is segmented correctly after the buffer evicts its
+  start.
+- A trigger that was already typed when the window's title changed can now
+  complete only if the window allowed it when it was typed, too. Before,
+  with `;sig` waiting for a word boundary and `;;sig` limited to an
+  "Inbox" title, a retitle to Inbox let `;;sig` take over on the next
+  Space. End of input follows the same rule.
+- Terminal preedit no longer holds back typing that could only become a
+  trigger limited to another application.
 - `wayexpand sync` runs no Git hooks during its automatic commits,
   fetches and rebases (`core.hooksPath=/dev/null`). Your identity,
   credentials and remotes are still used.

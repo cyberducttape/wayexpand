@@ -8960,3 +8960,427 @@ app_filter = ["org.kde.kate"]
         Some("dr")
     );
 }
+
+fn engine_for(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+/// The text each expansion typed while `text` was entered would replace.
+fn replaced_while_typing(engine: &mut ExpansionEngine, text: &str) -> Vec<String> {
+    let mut replaced = Vec::new();
+    for character in text.chars() {
+        for result in engine.process(InputEvent::TextChar(character)) {
+            replaced.push(result.matched_text.as_str().to_owned());
+        }
+    }
+    replaced
+}
+
+/// WE-AUDIT-001: composed and decomposed forms of an accented trigger both
+/// expand, replacing exactly what was typed.
+#[test]
+fn accented_triggers_expand_in_either_normal_form() {
+    let config = "[[expansion]]\ntrigger = \":caf\u{e9}\"\nreplacement = \"coffee\"\n";
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":caf\u{e9}"),
+        [":caf\u{e9}"]
+    );
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":cafe\u{301}"),
+        [":cafe\u{301}"]
+    );
+}
+
+/// WE-AUDIT-001: a trigger matching only the end of a larger grapheme
+/// cluster never fires, whichever matching path the earlier text selects,
+/// so no expansion erases part of a cluster or the text before it.
+#[test]
+fn triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        // Zero-width-joiner emoji, on the NFC path and, after a decomposed
+        // accent, the normalized path.
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        // A skin-tone modifier after its emoji.
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f3fd}", "e\u{301}\u{1f44d}\u{1f3fd}"),
+        // A regional-indicator pair straddling two flags: DE then FR.
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        // A Devanagari vowel sign after its consonant.
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{93f}", "e\u{301}\u{915}\u{93f}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "{trigger:?} matched inside {typed:?}"
+        );
+    }
+}
+
+/// WE-AUDIT-001: whole clusters still match, and a shorter trigger that
+/// starts on a boundary wins over a longer one that starts inside a cluster.
+#[test]
+fn grapheme_aligned_triggers_still_match() {
+    let mut engine =
+        engine_for("[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nreplacement = \"France\"\n");
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+
+    for prefix in ["", "e\u{301}"] {
+        let mut engine = engine_for(
+            "[[expansion]]\ntrigger = \"\u{1f4bb}ab\"\nreplacement = \"long\"\n\n\
+             [[expansion]]\ntrigger = \"ab\"\nreplacement = \"short\"\n",
+        );
+        assert_eq!(
+            typed_in(
+                &mut engine,
+                &format!("{prefix}\u{1f469}\u{200d}\u{1f4bb}ab")
+            ),
+            ["short"],
+            "after {prefix:?}"
+        );
+    }
+}
+
+const OVERLAPPING_SIGNATURES: &str = r#"[[expansion]]
+trigger = ";sig"
+replacement = "personal"
+match_mode = "word-boundary"
+
+[[expansion]]
+trigger = ";;sig"
+replacement = "corporate"
+app_filter = ["title_contains:inbox"]
+"#;
+
+/// WE-AUDIT-002: a retitle that allows a longer trigger does not let it
+/// take over from the shorter one that was pending when it was typed.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+    // Typed while allowed, the longer trigger expands as usual.
+    assert_eq!(typed_in(&mut engine, ";;sig"), ["corporate"]);
+}
+
+/// WE-AUDIT-002, through the deferred path the daemon uses.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix_when_deferred() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    let mut triggers = Vec::new();
+    for character in ";;sig".chars() {
+        assert!(engine.process_deferred_char(character).is_empty());
+    }
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    for pending in engine.process_deferred_char(' ') {
+        triggers.push(pending.trigger.to_string());
+    }
+    assert_eq!(triggers, [";sig"]);
+}
+
+/// WE-AUDIT-002: the protection lasts until the next typed character, and
+/// survives a Backspace (the remaining text was still typed before).
+#[test]
+fn retitle_protection_survives_backspace() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sigx").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+}
+
+/// WE-AUDIT-004: terminal preedit holds back only what could still become a
+/// trigger the focused window allows.
+#[test]
+fn held_prefix_ignores_triggers_the_window_does_not_allow() {
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"gitstatus\"\nreplacement = \"x\"\n\
+         app_filter = [\"org.mozilla.firefox\"]\n",
+    );
+    focus_window(&mut engine, "org.gnome.Ptyxis", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 0);
+
+    focus_window(&mut engine, "org.mozilla.firefox", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 3);
+}
+
+/// WE-PR-431-01: regex triggers never match inside a grapheme cluster
+/// either, on the same cases as literal triggers.
+#[test]
+fn regex_triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{301}", "e\u{301}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nmatch_mode = \"regex\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "regex {trigger:?} matched inside {typed:?}"
+        );
+    }
+    // A whole flag still matches.
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nmatch_mode = \"regex\"\nreplacement = \"France\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+}
+
+/// WE-PR-431-02: when eviction cuts a cluster, its retained tail is not a
+/// boundary; a cut between clusters still lets an exact-length trigger fire.
+#[test]
+fn eviction_inside_a_cluster_is_not_a_boundary() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 1\n\n\
+         [[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n",
+    );
+    assert!(replaced_while_typing(&mut engine, "\u{1f469}\u{200d}\u{1f4bb}").is_empty());
+    // After a space the same trigger fills the buffer and fires.
+    assert_eq!(
+        replaced_while_typing(&mut engine, " \u{1f4bb}"),
+        ["\u{1f4bb}"]
+    );
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";adr\"\nreplacement = \"address\"\n",
+    );
+    assert_eq!(replaced_while_typing(&mut engine, "hello ;adr"), [";adr"]);
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 2\n\n\
+         [[expansion]]\ntrigger = \"\u{2192}x\"\nreplacement = \"arrow\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "ab\u{2192}x"),
+        ["\u{2192}x"]
+    );
+}
+
+/// WE-PR-431-03: end of input honours the eligibility the text was typed
+/// under, as the next character does.
+#[test]
+fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
+    let end_of_input = |engine: &mut ExpansionEngine| -> Vec<String> {
+        engine
+            .process(InputEvent::EndOfInput)
+            .iter()
+            .map(|result| result.replacement_text().to_owned())
+            .collect()
+    };
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Mail signature\"\n\
+         app_filter = [\"title_contains:inbox\"]\n",
+    );
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert!(end_of_input(&mut engine).is_empty());
+
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(end_of_input(&mut engine), ["personal"]);
+}
+
+/// WE-435-02: a cluster whose start was evicted still counts as one cluster,
+/// for literal and regex triggers, with ZWJ sequences and flag pairs.
+#[test]
+fn eviction_preserves_grapheme_context() {
+    let cases: &[(usize, &str, &str)] = &[
+        (2, "\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        (3, "\u{200d}\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        // DE then FR: with two characters kept, `🇪🇫` straddles the flags.
+        (
+            2,
+            "\u{1f1ea}\u{1f1eb}",
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}",
+        ),
+        (2, "\u{1f3fd}", "x\u{1f44d}\u{1f3fd}"),
+    ];
+    for (buffer, trigger, typed) in cases {
+        for mode in ["", "match_mode = \"regex\"\n"] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {buffer}\n\n\
+                 [[expansion]]\ntrigger = \"{trigger}\"\n{mode}replacement = \"x\"\n"
+            ));
+            assert!(
+                replaced_while_typing(&mut engine, typed).is_empty(),
+                "{trigger:?} matched inside {typed:?} with a {buffer}-character buffer {mode}"
+            );
+        }
+    }
+}
+
+/// WE-435-03: independent non-ASCII characters on either side of an
+/// eviction stay separate clusters, so a trigger filling the buffer fires.
+#[test]
+fn eviction_between_independent_characters_keeps_triggers_working() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{e4}", "\u{fc}s"),
+        ("\u{e9}", "\u{f6}x"),
+        ("\u{65e5}", "\u{672c}\u{8a9e}"),
+        ("\u{416}", "\u{414}x"),
+        ("\u{1f469}", "\u{1f4bb}x"),
+    ];
+    for (previous, trigger) in cases {
+        let mut engine = engine_for(&format!(
+            "[settings]\nmax_buffer_chars = 2\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert_eq!(
+            replaced_while_typing(&mut engine, &format!("{previous}{trigger}")),
+            [*trigger],
+            "{trigger:?} after {previous:?}"
+        );
+    }
+}
+
+/// WE-NEW-001: Backspace removes exactly the scalars of the deleted cluster
+/// that are still buffered, judged against the whole document, even when the
+/// cluster's start was evicted. Re-segmenting only the retained text used to
+/// leave half a flag pair behind as a phantom character.
+#[test]
+fn backspace_follows_the_clusters_recorded_while_typing() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let cases: &[(usize, &str, usize)] = &[
+        (3, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}", 2),
+        (
+            2,
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}",
+            3,
+        ),
+        // WE-NEW-004: runs of flags longer than the buffer.
+        (4, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}", 4),
+        (6, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}\u{1f1f3}\u{1f1f1}", 5),
+        (3, "x\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}", 3),
+        (4, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 1),
+        (5, "x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+        (2, "ae\u{301}\u{302}", 2),
+        (3, "be\u{301}c", 3),
+        (8, "a\r\nb", 3),
+    ];
+    for &(max, typed, backspaces) in cases {
+        for deferred in [false, true] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {max}\n\n\
+                 [[expansion]]\ntrigger = \";;\"\nreplacement = \"x\"\n"
+            ));
+            for character in typed.chars() {
+                if deferred {
+                    engine.process_deferred(InputEvent::TextChar(character));
+                } else {
+                    engine.process(InputEvent::TextChar(character));
+                }
+            }
+            let clusters: Vec<&str> = typed.graphemes(true).collect();
+            let mut retained: Vec<char> = engine.buffer.iter().copied().collect();
+            for deleted in 1..=backspaces {
+                if deferred {
+                    engine.process_deferred(InputEvent::Backspace);
+                } else {
+                    engine.process(InputEvent::Backspace);
+                }
+                let removed = clusters[clusters.len() - deleted].chars().count();
+                retained.truncate(retained.len().saturating_sub(removed));
+                assert_eq!(
+                    engine.buffer.iter().copied().collect::<Vec<_>>(),
+                    retained,
+                    "{typed:?} with a {max}-character buffer after {deleted} Backspace(s), \
+                     deferred={deferred}"
+                );
+                assert_eq!(engine.grapheme_starts.len(), engine.buffer.len());
+            }
+        }
+    }
+}
+
+/// WE-NEW-001: a deleted regional indicator cannot complete a trigger.
+#[test]
+fn a_deleted_half_flag_does_not_complete_a_trigger() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1eb}x\"\nreplacement = \"wrong\"\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1ea}x\"\nreplacement = \"also wrong\"\n",
+    );
+    // The document is 🇩🇪🇫🇷; Backspace deletes 🇫🇷, leaving 🇩🇪.
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert!(replaced_while_typing(&mut engine, "x").is_empty());
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \";x\"\nreplacement = \"right\"\n",
+    );
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert_eq!(replaced_while_typing(&mut engine, ";x"), [";x"]);
+}
+
+/// WE-NEW-004: flag pairing follows the whole run of regional indicators,
+/// even after the buffer evicted its start.
+#[test]
+fn flags_pair_by_the_whole_run_after_eviction() {
+    let flags = "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}";
+    let spain = "\u{1f1ea}\u{1f1f8}";
+    let config = |trigger: &str| {
+        format!(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        )
+    };
+    // A trigger starting with a whole flag after three others expands.
+    let trigger = format!("{spain};");
+    for deferred in [false, true] {
+        let mut engine = engine_for(&config(&trigger));
+        let mut fired = 0;
+        for character in flags.chars().chain(trigger.chars()) {
+            fired += if deferred {
+                engine
+                    .process_deferred(InputEvent::TextChar(character))
+                    .len()
+            } else {
+                engine.process(InputEvent::TextChar(character)).len()
+            };
+        }
+        assert_eq!(fired, 1, "deferred={deferred}");
+    }
+    // One starting with the second half of a flag does not.
+    let mut engine = engine_for(&config("\u{1f1f8};"));
+    assert!(replaced_while_typing(&mut engine, &format!("{flags}{spain};")).is_empty());
+    // After Backspace deletes Spain, a trigger on the flag before it works.
+    let italy = "\u{1f1ee}\u{1f1f9}";
+    let mut engine = engine_for(&config(&format!("{italy};")));
+    replaced_while_typing(&mut engine, &format!("{flags}{spain}"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(engine.buffer.iter().collect::<String>(), italy);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ";"),
+        [format!("{italy};")]
+    );
+}
