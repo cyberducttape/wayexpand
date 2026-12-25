@@ -9719,6 +9719,24 @@ fn diagnoses_build_the_engine_once_per_generation() {
 }
 
 #[test]
+fn literal_triggers_only_turns_regex_matching_off() {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = '[0-9]kg'\nmatch_mode = \"regex\"\nreplacement = \"weight\"\n\n[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\n",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    engine.set_literal_triggers_only(true);
+    assert!(engine.process(InputEvent::Text("5kg".into())).is_empty());
+    let fired = engine.process(InputEvent::Text(" ;sig".into()));
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].insert.as_str(), "signature");
+    engine.set_literal_triggers_only(false);
+    let fired = engine.process(InputEvent::Text(" 5kg".into()));
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].insert.as_str(), "weight");
+}
+
+#[test]
 fn delivered_enter_and_tab_are_hard_matching_boundaries() {
     let config = Config::parse(
         r#"[[expansion]]
