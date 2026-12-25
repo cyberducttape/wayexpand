@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand validate` prints a `trigger note` (and `--json` lists
+  `trigger_notes`) for a word-boundary trigger exactly one character
+  shorter than `max_buffer_chars`: it expands normally, but not right after
+  an apostrophe, which needs one more character of context. Notes do not
+  fail `--deny-risks`.
 - IBus can confirm matches longer than 128 characters. It kept only the
   129 characters before the cursor, so with a larger `max_buffer_chars` a
   regex trigger such as `a{150}x` matched but its replacement was always
