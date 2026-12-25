@@ -460,10 +460,16 @@ impl IbusEngineAdapter {
         self.surrounding = if self.client_capabilities & IBUS_CAP_SURROUNDING_TEXT != 0
             && !self.engine.is_sensitive_focus()
         {
-            SurroundingText::new(text, cursor, anchor)
+            SurroundingText::new(text, cursor, anchor, self.surrounding_window())
         } else {
             None
         };
+    }
+
+    /// Text kept before the cursor: enough to confirm any match the engine
+    /// can make with the configured `max_buffer_chars`.
+    fn surrounding_window(&self) -> usize {
+        text::surrounding_window_chars(self.engine.max_buffer_chars())
     }
 
     /// Forget the surrounding-text model; replacements are refused until the
@@ -1035,7 +1041,7 @@ impl IbusEngineAdapter {
                 return;
             }
         }
-        self.surrounding = SurroundingText::new("", 0, 0);
+        self.surrounding = SurroundingText::new("", 0, 0, self.surrounding_window());
     }
 
     pub(crate) fn expire_cached_command_output(&mut self) {
@@ -1943,6 +1949,31 @@ replacement = "sigtext"
     }
 
     #[test]
+    fn matches_longer_than_a_literal_trigger_are_confirmed_with_a_larger_buffer() {
+        // The engine can match 151 characters with a 512-character buffer;
+        // the surrounding-text window must keep that much to confirm it.
+        let config: Config = toml::from_str(
+            r#"[settings]
+compatibility_mode = "tracked-focus"
+max_buffer_chars = 512
+
+[[expansion]]
+trigger = 'a{150}x'
+match_mode = "regex"
+replacement = "Expanded"
+"#,
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        let typed = format!("{}x", "a".repeat(150));
+        client.type_text(&mut adapter, &format!("start {typed}"));
+        assert_eq!(client.text(), "start Expanded");
+    }
+
+    #[test]
     fn default_policy_refuses_non_atomic_replacement() {
         let config: Config =
             toml::from_str("[[expansion]]\ntrigger = \":sig\"\nreplacement = \"sigtext\"\n")
@@ -2541,7 +2572,7 @@ replacement = "世界 🌍"
         assert!(adapter.surrounding.is_none());
         adapter.set_surrounding_text("hunter2", 7, 7);
         assert!(adapter.surrounding.is_none());
-        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7)).contains("hunter"));
+        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7, 129)).contains("hunter"));
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub(super) struct SurroundingText {
     text: Vec<char>,
     cursor: usize,
     anchor: usize,
+    /// Characters kept before the cursor (see [`surrounding_window_chars`]).
+    window: usize,
 }
 
 impl std::fmt::Debug for SurroundingText {
@@ -38,17 +40,22 @@ impl Drop for SurroundingText {
 }
 
 /// A buffer that holds the whole window without reallocating.
-fn window_buffer() -> Vec<char> {
-    Vec::with_capacity(SURROUNDING_WINDOW_CHARS * 2)
+fn window_buffer(window: usize) -> Vec<char> {
+    Vec::with_capacity(window * 2)
 }
 
-// The longest possible delivered text is a 128-scalar trigger plus one
-// boundary character. Keeping this tail is sufficient for every replacement
-// precondition and local edit while bounding memory per IBus context.
-const SURROUNDING_WINDOW_CHARS: usize = MAX_TRIGGER_CHARS + 1;
+/// How much text before the cursor to keep. The longest delivered text is a
+/// match plus one boundary character, and a match (a regex one included)
+/// is never longer than the matching buffer, so this tail is enough for
+/// every replacement precondition and local edit. It is at least one
+/// longest literal trigger plus a boundary, and at most `max_buffer_chars`
+/// (4,096) plus one, which bounds memory per IBus context.
+pub(super) fn surrounding_window_chars(max_buffer_chars: usize) -> usize {
+    max_buffer_chars.max(MAX_TRIGGER_CHARS) + 1
+}
 
 impl SurroundingText {
-    pub(super) fn new(text: &str, cursor: usize, anchor: usize) -> Option<Self> {
+    pub(super) fn new(text: &str, cursor: usize, anchor: usize, window: usize) -> Option<Self> {
         if anchor != cursor {
             // A selection is never a valid replacement target. Do not retain
             // document text just to remember that it must be refused.
@@ -56,13 +63,14 @@ impl SurroundingText {
                 text: Vec::new(),
                 cursor: 0,
                 anchor: 1,
+                window,
             });
         }
         // IBus positions count Unicode scalar values, while Rust strings use
         // UTF-8 byte offsets. Small contexts use one simple pass; large ones
         // locate the cursor byte and collect only the bounded Unicode tail.
-        let mut preceding = window_buffer();
-        if cursor <= SURROUNDING_WINDOW_CHARS {
+        let mut preceding = window_buffer(window);
+        if cursor <= window {
             preceding.extend(text.chars().take(cursor));
             if preceding.len() != cursor {
                 preceding.zeroize();
@@ -81,12 +89,7 @@ impl SurroundingText {
             if scalar_cursor != cursor {
                 return None;
             }
-            preceding.extend(
-                text[..byte_cursor]
-                    .chars()
-                    .rev()
-                    .take(SURROUNDING_WINDOW_CHARS),
-            );
+            preceding.extend(text[..byte_cursor].chars().rev().take(window));
             preceding.reverse();
         }
         let cursor = preceding.len();
@@ -94,6 +97,7 @@ impl SurroundingText {
             text: preceding,
             cursor,
             anchor: cursor,
+            window,
         })
     }
 
@@ -125,10 +129,9 @@ impl SurroundingText {
             // Preedit is not part of the document.
             IbusAction::UpdatePreedit(_) => {}
             IbusAction::CommitText(text) => {
-                let mut inserted: Vec<char> =
-                    text.chars().rev().take(SURROUNDING_WINDOW_CHARS).collect();
+                let mut inserted: Vec<char> = text.chars().rev().take(self.window).collect();
                 inserted.reverse();
-                let keep = SURROUNDING_WINDOW_CHARS.saturating_sub(inserted.len());
+                let keep = self.window.saturating_sub(inserted.len());
                 let discard = self.cursor.saturating_sub(keep);
                 self.text[self.cursor..].zeroize();
                 self.text.truncate(self.cursor);
@@ -198,29 +201,45 @@ pub(super) fn keysym_to_char(keysym: u32) -> Option<char> {
 
 #[cfg(test)]
 mod surrounding_text_tests {
-    use super::{SurroundingText, SURROUNDING_WINDOW_CHARS};
+    use super::{surrounding_window_chars, SurroundingText};
+    use wayexpand_core::limits::MAX_TRIGGER_CHARS;
+
+    const SURROUNDING_WINDOW_CHARS: usize = MAX_TRIGGER_CHARS + 1;
     use crate::IbusAction;
     use wayexpand_core::SensitiveText;
 
     #[test]
+    fn the_window_covers_the_matching_buffer_and_a_boundary() {
+        assert_eq!(surrounding_window_chars(8), MAX_TRIGGER_CHARS + 1);
+        assert_eq!(surrounding_window_chars(128), 129);
+        assert_eq!(surrounding_window_chars(512), 513);
+        assert_eq!(surrounding_window_chars(4096), 4097);
+        let document = "b".repeat(600);
+        let surrounding = SurroundingText::new(&document, 600, 600, 513).unwrap();
+        assert!(surrounding.ends_with_at_cursor(&"b".repeat(513)));
+        assert!(!surrounding.ends_with_at_cursor(&"b".repeat(514)));
+    }
+
+    #[test]
     fn cursor_offsets_remain_unicode_scalar_based() {
-        let text = SurroundingText::new("🌍a漢b", 3, 3).unwrap();
+        let text = SurroundingText::new("🌍a漢b", 3, 3, SURROUNDING_WINDOW_CHARS).unwrap();
         assert!(text.ends_with_at_cursor("a漢"));
         assert!(!text.ends_with_at_cursor("漢b"));
     }
 
     #[test]
     fn selection_and_out_of_range_cursor_fail_closed() {
-        let selected = SurroundingText::new("sample", 4, 2).unwrap();
+        let selected = SurroundingText::new("sample", 4, 2, SURROUNDING_WINDOW_CHARS).unwrap();
         assert!(!selected.ends_with_at_cursor("samp"));
-        assert!(SurroundingText::new("sample", 7, 7).is_none());
+        assert!(SurroundingText::new("sample", 7, 7, SURROUNDING_WINDOW_CHARS).is_none());
     }
 
     #[test]
     fn large_documents_retain_only_a_unicode_safe_trigger_window() {
         let document = "漢🙂é".repeat(20_000);
         let cursor = document.chars().count();
-        let mut surrounding = SurroundingText::new(&document, cursor, cursor).unwrap();
+        let mut surrounding =
+            SurroundingText::new(&document, cursor, cursor, SURROUNDING_WINDOW_CHARS).unwrap();
         assert_eq!(surrounding.text.len(), SURROUNDING_WINDOW_CHARS);
         assert!(surrounding.ends_with_at_cursor("漢🙂é"));
         assert!(!surrounding.ends_with_at_cursor(&"x".repeat(SURROUNDING_WINDOW_CHARS + 1)));

@@ -269,10 +269,12 @@ cargo bench --locked -p wayexpand-backend-ibus --bench surrounding-text
 ```
 
 The harness applies an IBus-style cursor update and processes the next key on
-an adapter using a multilingual text buffer. The adapter retains only the 129
-Unicode scalars before the cursor: the maximum 128-scalar trigger plus a
-boundary character. This bounds the per-context model without changing the
-IBus scalar-offset contract. Unit coverage includes Unicode cursor offsets,
+an adapter using a multilingual text buffer. The adapter retains only the
+Unicode scalars before the cursor that a match could need: the larger of
+`max_buffer_chars` and the 128-scalar trigger limit, plus a boundary
+character (129 at the default buffer, at most 4,097). This bounds the
+per-context model without changing the IBus scalar-offset contract. The
+measurements below used the default buffer. Unit coverage includes Unicode cursor offsets,
 selections, invalid positions, and local delete/commit updates.
 
 On AMD Ryzen 7 7735U / Linux 7.0.0-42-generic / Rust 1.96.0, one 30-sample
