@@ -485,7 +485,9 @@ impl ExpansionEngine {
                 .iter()
                 .rev()
                 .nth(length + 1)
-                .is_none_or(|before| !is_word_character(*before)),
+                // Nothing before the apostrophe is a boundary only at a
+                // known start of input; evicted text may have been a word.
+                .map_or(!self.buffer_truncated, |before| !is_word_character(*before)),
             Some(_) => true,
             None => !self.buffer_truncated,
         }
