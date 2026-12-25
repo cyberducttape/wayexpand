@@ -9735,3 +9735,142 @@ fn literal_triggers_only_turns_regex_matching_off() {
     assert_eq!(fired.len(), 1);
     assert_eq!(fired[0].insert.as_str(), "weight");
 }
+
+#[test]
+fn delivered_enter_and_tab_are_hard_matching_boundaries() {
+    let config = Config::parse(
+        r#"[[expansion]]
+trigger = 'hello\sworld'
+match_mode = "regex"
+replacement = "Hello World"
+
+[[expansion]]
+trigger = ";ab"
+replacement = "alphabet"
+
+[[expansion]]
+trigger = ":sig"
+replacement = "signature"
+match_mode = "word-boundary"
+"#,
+    )
+    .unwrap();
+    for key in ['\n', '\r', '\t'] {
+        for deferred in [false, true] {
+            let run = |engine: &mut ExpansionEngine, event: InputEvent| {
+                if deferred {
+                    engine
+                        .process_deferred(event)
+                        .into_iter()
+                        .map(|result| result.template_text.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                } else {
+                    engine
+                        .process(event)
+                        .into_iter()
+                        .map(|result| result.insert.as_str().to_owned())
+                        .collect()
+                }
+            };
+            let label = format!("{key:?} deferred={deferred}");
+            // A regex cannot span the delivered key: the line before it may
+            // already have been submitted.
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(run(&mut engine, InputEvent::Text("hello".into())).is_empty());
+            assert!(run(&mut engine, InputEvent::Delimiter(key)).is_empty());
+            assert!(
+                run(&mut engine, InputEvent::Text("world".into())).is_empty(),
+                "{label}: regex matched across the delivered key"
+            );
+            // Nor when the key arrives inside one text event.
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(
+                run(&mut engine, InputEvent::Text(format!("hello{key}world"))).is_empty(),
+                "{label}: regex matched across the key in one event"
+            );
+            // Backspace after the key cannot bring the earlier text back:
+            // the application kept the key's effect.
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(run(&mut engine, InputEvent::Text(";a".into())).is_empty());
+            assert!(run(&mut engine, InputEvent::Delimiter(key)).is_empty());
+            assert!(run(&mut engine, InputEvent::Backspace).is_empty());
+            assert!(
+                run(&mut engine, InputEvent::Text("b".into())).is_empty(),
+                "{label}: Backspace restored text from before the key"
+            );
+            // Triggers typed right after the key work normally, including a
+            // word-boundary trigger, since the key is a known boundary.
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(run(&mut engine, InputEvent::Text("x".into())).is_empty());
+            assert!(run(&mut engine, InputEvent::Delimiter(key)).is_empty());
+            let fired = run(&mut engine, InputEvent::Text(";ab".into()));
+            assert_eq!(fired.len(), 1, "{label}");
+            assert_eq!(fired[0], "alphabet");
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(run(&mut engine, InputEvent::Text("word".into())).is_empty());
+            assert!(run(&mut engine, InputEvent::Delimiter(key)).is_empty());
+            let fired = run(&mut engine, InputEvent::Text(":sig ".into()));
+            assert_eq!(fired.len(), 1, "{label}");
+            assert_eq!(fired[0], "signature");
+            let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+            assert!(run(&mut engine, InputEvent::Delimiter(key)).is_empty());
+            let fired = run(&mut engine, InputEvent::Text("hello world".into()));
+            assert_eq!(fired.len(), 1, "{label}");
+            assert_eq!(fired[0], "Hello World");
+        }
+    }
+    // Control: the same regex matches across the key when the source
+    // withholds it, so the refusals above come from the boundary.
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    engine.set_reinsert_terminators(false);
+    let fired = engine.process(InputEvent::Text("hello\nworld".into()));
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].insert, "Hello World");
+}
+
+#[test]
+fn an_apostrophe_after_evicted_text_is_not_a_word_boundary() {
+    let config = |buffer: usize| {
+        Config::parse(&format!(
+            "[settings]\nmax_buffer_chars = {buffer}\n\n[[expansion]]\ntrigger = \"bar\"\nmatch_mode = \"word-boundary\"\nreplacement = \"Expanded\"\n"
+        ))
+        .unwrap()
+    };
+    for deferred in [false, true] {
+        let run = |engine: &mut ExpansionEngine, text: &str| {
+            let event = InputEvent::Text(text.into());
+            if deferred {
+                engine
+                    .process_deferred(event)
+                    .into_iter()
+                    .map(|result| result.template_text.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            } else {
+                engine
+                    .process(event)
+                    .into_iter()
+                    .map(|result| result.insert.as_str().to_owned())
+                    .collect()
+            }
+        };
+        // The `o` before the apostrophe was evicted, so `'bar` may be part
+        // of `foo'bar`: no match.
+        let mut engine = ExpansionEngine::new(config(4)).unwrap();
+        assert!(
+            run(&mut engine, "foo'bar ").is_empty(),
+            "deferred={deferred}: matched after an evicted word character"
+        );
+        // A known start of input before the apostrophe is a boundary.
+        let mut engine = ExpansionEngine::new(config(4)).unwrap();
+        let fired = run(&mut engine, "'bar ");
+        assert_eq!(fired.len(), 1, "deferred={deferred}");
+        assert_eq!(fired[0], "Expanded");
+        // With room for the character before the apostrophe, a word still
+        // blocks the match and a space allows it.
+        let mut engine = ExpansionEngine::new(config(8)).unwrap();
+        assert!(run(&mut engine, "foo'bar ").is_empty());
+        let mut engine = ExpansionEngine::new(config(8)).unwrap();
+        let fired = run(&mut engine, "xy 'bar ");
+        assert_eq!(fired.len(), 1, "deferred={deferred}");
+    }
+}
