@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand sync` runs no Git hooks during its automatic commits,
+  fetches and rebases (`core.hooksPath=/dev/null`). Your identity,
+  credentials and remotes are still used.
+- The Action Broker refuses an action whose `client_forward_env` names a
+  variable that is also in `server_env`. Before, the client's value was
+  applied last and replaced the server-owned one. At run time, a client
+  value never replaces a server-owned name.
+
 - The IBus engine now applies a field's content type in the order IBus
   sends it. IBus sets `ContentType` during FocusIn, before any key of the
   new field, but zbus's built-in property handler applied it in a
