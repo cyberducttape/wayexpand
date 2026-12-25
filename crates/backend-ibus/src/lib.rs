@@ -460,10 +460,16 @@ impl IbusEngineAdapter {
         self.surrounding = if self.client_capabilities & IBUS_CAP_SURROUNDING_TEXT != 0
             && !self.engine.is_sensitive_focus()
         {
-            SurroundingText::new(text, cursor, anchor)
+            SurroundingText::new(text, cursor, anchor, self.surrounding_window())
         } else {
             None
         };
+    }
+
+    /// Text kept before the cursor: enough to confirm any match the engine
+    /// can make with the configured `max_buffer_chars`.
+    fn surrounding_window(&self) -> usize {
+        text::surrounding_window_chars(self.engine.max_buffer_chars())
     }
 
     /// Forget the surrounding-text model; replacements are refused until the
@@ -656,6 +662,7 @@ impl IbusEngineAdapter {
         }
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
+        self.refresh_surrounding_window();
         Ok(())
     }
 
@@ -674,6 +681,17 @@ impl IbusEngineAdapter {
             );
         }
         self.engine = engine;
+        self.refresh_surrounding_window();
+    }
+
+    /// A reload can change `max_buffer_chars`; the surrounding-text model
+    /// adopts the new window at once, since a client may not report its
+    /// text again before the next key.
+    fn refresh_surrounding_window(&mut self) {
+        let window = self.surrounding_window();
+        if let Some(surrounding) = self.surrounding.as_mut() {
+            surrounding.resize_window(window);
+        }
     }
 
     /// A context gained focus. This is the only lifecycle event that clears
@@ -1035,7 +1053,7 @@ impl IbusEngineAdapter {
                 return;
             }
         }
-        self.surrounding = SurroundingText::new("", 0, 0);
+        self.surrounding = SurroundingText::new("", 0, 0, self.surrounding_window());
     }
 
     pub(crate) fn expire_cached_command_output(&mut self) {
@@ -1086,6 +1104,9 @@ impl IbusEngineAdapter {
         // through untouched instead of consuming characters and only
         // discovering the missing contract when a trigger matches.
         let hold = self.terminal_preedit_active();
+        // Held text confirms only literal triggers; regex triggers do not
+        // match in a terminal-preedit field.
+        self.engine.set_literal_triggers_only(hold);
         if !hold && !self.advertises_surrounding_text() {
             self.engine.process(InputEvent::Reset);
             return IbusKeyResult::default();
@@ -1182,6 +1203,19 @@ impl IbusEngineAdapter {
             if hold && has_command {
                 // Command output completes later, after this key; terminal
                 // preedit has nothing to delete it with.
+                self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+                self.engine
+                    .restore_deferred_match(&pending_result.matched_text);
+                policy_blocked = true;
+                continue;
+            }
+
+            if hold && self.engine.pending_is_regex(&pending_result) {
+                // Terminal preedit holds back only literal trigger
+                // prefixes, so it cannot confirm what a regex matched.
+                // Regex triggers never expand there, even when what the
+                // regex matched happens to be held (or, for a single
+                // character, there is nothing to confirm at all).
                 self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
                 self.engine
                     .restore_deferred_match(&pending_result.matched_text);
@@ -1863,7 +1897,7 @@ replacement = "Incident {{field:hostname}}"
     /// every key press, inserts keys the engine does not handle, and applies
     /// the engine's delete/commit actions to its own document.
     #[derive(Default)]
-    struct Client {
+    pub(crate) struct Client {
         text: Vec<char>,
         cursor: usize,
     }
@@ -1896,7 +1930,11 @@ replacement = "Incident {{field:hostname}}"
             result
         }
 
-        fn type_text(&mut self, adapter: &mut IbusEngineAdapter, text: &str) -> Vec<IbusAction> {
+        pub(crate) fn type_text(
+            &mut self,
+            adapter: &mut IbusEngineAdapter,
+            text: &str,
+        ) -> Vec<IbusAction> {
             text.chars()
                 .flat_map(|character| self.key(adapter, character as u32, 0).actions)
                 .collect()
@@ -1921,7 +1959,7 @@ replacement = "Incident {{field:hostname}}"
             }
         }
 
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             self.text.iter().collect()
         }
     }
@@ -1940,6 +1978,114 @@ replacement = "sigtext"
         focused(IbusEngineAdapter::new(
             ExpansionEngine::new(config).unwrap(),
         ))
+    }
+
+    #[test]
+    fn matches_longer_than_a_literal_trigger_are_confirmed_with_a_larger_buffer() {
+        // The engine can match 151 characters with a 512-character buffer;
+        // the surrounding-text window must keep that much to confirm it.
+        let config: Config = toml::from_str(
+            r#"[settings]
+compatibility_mode = "tracked-focus"
+max_buffer_chars = 512
+
+[[expansion]]
+trigger = 'a{150}x'
+match_mode = "regex"
+replacement = "Expanded"
+"#,
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        let typed = format!("{}x", "a".repeat(150));
+        client.type_text(&mut adapter, &format!("start {typed}"));
+        assert_eq!(client.text(), "start Expanded");
+    }
+
+    #[test]
+    fn regex_triggers_expand_in_fields_with_surrounding_text() {
+        let config: Config = toml::from_str(
+            r#"[settings]
+compatibility_mode = "tracked-focus"
+ibus_terminal_preedit = true
+
+[[expansion]]
+trigger = '[0-9]'
+match_mode = "regex"
+replacement = "NUMBER"
+"#,
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+        let mut client = Client::default();
+        client.type_text(&mut adapter, "a5");
+        assert_eq!(client.text(), "aNUMBER");
+    }
+
+    #[test]
+    fn a_reload_resizes_the_surrounding_text_window_without_a_new_report() {
+        let toml = |buffer: usize| {
+            format!(
+                "[settings]\ncompatibility_mode = \"tracked-focus\"\nmax_buffer_chars = {buffer}\n\n[[expansion]]\ntrigger = 'a{{150}}x'\nmatch_mode = \"regex\"\nreplacement = \"Expanded\"\n"
+            )
+        };
+        for path in ["replace_config", "replace_validated_config"] {
+            let reload = |adapter: &mut IbusEngineAdapter, buffer: usize| {
+                let config = Config::parse(&toml(buffer)).unwrap();
+                if path == "replace_config" {
+                    adapter.replace_config(config).unwrap();
+                } else {
+                    adapter.replace_validated_config(Arc::new(config.validate_snapshot().unwrap()));
+                }
+            };
+            // 128 -> 512: the client reports its text once, before the
+            // reload, and never again; the adapter tracks its own commits.
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(Config::parse(&toml(128)).unwrap()).unwrap(),
+            ));
+            adapter.set_surrounding_text("start ", 6, 6);
+            reload(&mut adapter, 512);
+            let mut document = String::from("start ");
+            for character in format!("{}x", "a".repeat(150)).chars() {
+                let result = adapter.process_key_event(character as u32, 0, 0);
+                assert!(result.handled, "{path}");
+                for action in &result.actions {
+                    match action {
+                        IbusAction::DeleteSurroundingText { nchars } => {
+                            for _ in 0..*nchars {
+                                document.pop();
+                            }
+                        }
+                        IbusAction::CommitText(text) => document.push_str(text.as_str()),
+                        IbusAction::UpdatePreedit(_) => {}
+                    }
+                }
+                adapter.output_succeeded();
+            }
+            assert_eq!(document, "start Expanded", "{path}: 128 -> 512");
+
+            // 512 -> 128: retention shrinks at once.
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(Config::parse(&toml(512)).unwrap()).unwrap(),
+            ));
+            let text = "b".repeat(600);
+            adapter.set_surrounding_text(&text, 600, 600);
+            let surrounding = adapter.surrounding.as_ref().unwrap();
+            assert!(surrounding.ends_with_at_cursor(&"b".repeat(513)), "{path}");
+            reload(&mut adapter, 128);
+            let surrounding = adapter.surrounding.as_ref().unwrap();
+            assert!(surrounding.ends_with_at_cursor(&"b".repeat(129)), "{path}");
+            assert!(
+                !surrounding.ends_with_at_cursor(&"b".repeat(130)),
+                "{path}: 512 -> 128 kept the larger window"
+            );
+        }
     }
 
     #[test]
@@ -2541,7 +2687,7 @@ replacement = "世界 🌍"
         assert!(adapter.surrounding.is_none());
         adapter.set_surrounding_text("hunter2", 7, 7);
         assert!(adapter.surrounding.is_none());
-        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7)).contains("hunter"));
+        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7, 129)).contains("hunter"));
     }
 
     #[test]
@@ -3481,6 +3627,85 @@ replacement = "Hello there"
         terminal.type_text(&mut adapter, "g");
         assert_eq!(terminal.sent, "12kg");
         assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn single_character_regex_triggers_do_not_expand_in_terminals() {
+        for (pattern, typed) in [("[0-9]", "5"), (".", "x")] {
+            let mut adapter = terminal_adapter(
+                &format!(
+                    "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = '{pattern}'\nmatch_mode = \"regex\"\nreplacement = \"NUMBER\"\n"
+                ),
+                GNOME_TERMINAL_CAPS,
+            );
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, typed);
+            terminal.reset(&mut adapter);
+            assert_eq!(terminal.sent, typed, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_regex_matching_held_literal_text_does_not_expand_in_terminals() {
+        // `;1` is held as the start of the literal `;123`, and the regex
+        // `;12` matches it plus the key being typed: the held text confirms
+        // the regex's match, which must still not expand in a terminal.
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \";123\"\nreplacement = \"literal\"\n[[expansion]]\ntrigger = ';12'\nmatch_mode = \"regex\"\nreplacement = \"REGEX\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ";1");
+        assert_eq!(terminal.preedit, ";1", "the literal prefix is held");
+        terminal.type_text(&mut adapter, "2");
+        terminal.reset(&mut adapter);
+        assert_eq!(terminal.sent, ";12");
+        // Literal triggers still expand.
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, " ;123");
+        terminal.reset(&mut adapter);
+        assert_eq!(terminal.sent, " literal");
+    }
+
+    #[test]
+    fn regex_matching_follows_the_focused_field_across_focus_changes_and_reloads() {
+        const TOML: &str = "[settings]\ncompatibility_mode = \"tracked-focus\"\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = '[0-9]kg'\nmatch_mode = \"regex\"\nreplacement = \"weight\"\n";
+        let config = || Config::parse(TOML).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config()).unwrap());
+        let terminal_field = |adapter: &mut IbusEngineAdapter| {
+            adapter.focus_out();
+            adapter.focus_in();
+            adapter.set_capabilities(GNOME_TERMINAL_CAPS);
+            adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+            let mut terminal = Terminal::default();
+            terminal.type_text(adapter, "5kg");
+            terminal.reset(adapter);
+            terminal.sent
+        };
+        let text_field = |adapter: &mut IbusEngineAdapter| {
+            adapter.focus_out();
+            adapter.focus_in();
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = crate::tests::Client::default();
+            client.type_text(adapter, "5kg");
+            client.text()
+        };
+        for round in ["initial", "replace_config", "replace_validated_config"] {
+            match round {
+                "replace_config" => adapter.replace_config(config()).unwrap(),
+                "replace_validated_config" => adapter
+                    .replace_validated_config(Arc::new(config().validate_snapshot().unwrap())),
+                _ => {}
+            }
+            assert_eq!(terminal_field(&mut adapter), "5kg", "{round}: terminal");
+            assert_eq!(text_field(&mut adapter), "weight", "{round}: text field");
+            assert_eq!(
+                terminal_field(&mut adapter),
+                "5kg",
+                "{round}: terminal again"
+            );
+        }
     }
 
     #[test]

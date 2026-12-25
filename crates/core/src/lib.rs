@@ -163,8 +163,8 @@ pub use template::{
     FormValueError, FormValues, SnippetLibrary, TemplateContext, TemplateError,
 };
 pub use usage::{
-    latest_usage_event_sequence, trigger_risks, usage_stats_path, SnippetUsage, TriggerRisk,
-    UsageEvent, UsageLine, UsageReport, UsageStats,
+    latest_usage_event_sequence, trigger_notes, trigger_risks, usage_stats_path, SnippetUsage,
+    TriggerRisk, UsageEvent, UsageLine, UsageReport, UsageStats,
 };
 pub use wayexpand_broker_client::ActionError;
 pub use wayland_seat::{select_wayland_seat, WaylandSeatCandidate, WaylandSeatSelectionError};

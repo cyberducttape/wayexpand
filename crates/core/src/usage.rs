@@ -715,6 +715,41 @@ struct TriggerAppScope {
     filters: Vec<AppFilter>,
 }
 
+/// Informational notes about triggers: behavior worth knowing that is not a
+/// risk, so `validate --deny-risks` ignores them.
+///
+/// A word-boundary trigger needs the character before it, and after an
+/// apostrophe (`don't`, `l'été`) also the character before that, to tell a
+/// boundary from a word that continues. When `max_buffer_chars` is exactly
+/// one longer than the trigger, the trigger expands normally but not right
+/// after an apostrophe.
+pub fn trigger_notes(config: &Config) -> Vec<TriggerRisk> {
+    let buffer = config.settings.max_buffer_chars;
+    let mut notes = Vec::new();
+    for expansion in config.expansion.iter().filter(|expansion| {
+        expansion.is_keyboard_matchable() && expansion.match_mode == MatchMode::WordBoundary
+    }) {
+        let mut seen = std::collections::HashSet::new();
+        for spelling in expansion.effective_triggers() {
+            let normalized: String = spelling.nfc().collect();
+            let length = normalized.chars().count();
+            if length + 1 != buffer || !seen.insert(normalized.clone()) {
+                continue;
+            }
+            notes.push(TriggerRisk {
+                reason: format!(
+                    "word-boundary matching after an apostrophe needs one more character of \
+                     buffer; this trigger does not expand right after one unless \
+                     max_buffer_chars is at least {}",
+                    length + 2
+                ),
+                trigger: normalized,
+            });
+        }
+    }
+    notes
+}
+
 /// Triggers likely to expand by accident or to shadow each other.
 pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     let enabled: Vec<_> = config
@@ -939,6 +974,32 @@ mod tests {
             "{:?}",
             trigger_risks(&fixed)
         );
+    }
+
+    /// WE-1225-05: a buffer exactly one longer than a word-boundary trigger
+    /// gets a note (not a risk) about apostrophes.
+    #[test]
+    fn apostrophe_context_is_an_informational_note() {
+        let config = |buffer: usize, mode: &str| {
+            Config::parse(&format!(
+                "[settings]\nmax_buffer_chars = {buffer}\n\n\
+                 [[expansion]]\ntrigger = 'bar'\nmatch_mode = '{mode}'\nreplacement = 'x'\n"
+            ))
+            .unwrap()
+        };
+        let notes = trigger_notes(&config(4, "word-boundary"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].trigger, "bar");
+        assert!(notes[0].reason.contains("at least 5"), "{notes:?}");
+        assert!(
+            !trigger_risks(&config(4, "word-boundary"))
+                .iter()
+                .any(|risk| risk.reason.contains("apostrophe")),
+            "the note is not a risk"
+        );
+        assert!(trigger_notes(&config(5, "word-boundary")).is_empty());
+        assert!(trigger_notes(&config(3, "word-boundary")).is_empty());
+        assert!(trigger_notes(&config(4, "immediate")).is_empty());
     }
 
     #[test]

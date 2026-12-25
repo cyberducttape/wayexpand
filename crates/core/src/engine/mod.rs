@@ -281,6 +281,9 @@ pub struct ExpansionEngine {
     /// application by the time it matches (the input method commits each
     /// typed character; evdev is non-exclusive), so hosts keep this enabled.
     reinsert_terminators: bool,
+    /// Set by a host that can confirm only literal trigger text (IBus
+    /// terminal preedit): regex triggers do not match while it is set.
+    literal_triggers_only: bool,
     /// Environment and include values for templates, built once per config.
     template_base: crate::TemplateContext,
     /// Supplied by the host when it can read the clipboard.
@@ -512,6 +515,7 @@ impl ExpansionEngine {
             expansion_metrics: Arc::new(CommandMetricsState::new()),
             hotkey_metrics: Arc::new(CommandMetricsState::new()),
             reinsert_terminators: true,
+            literal_triggers_only: false,
             template_base,
             clipboard: None,
             clipboard_prefetch: None,
@@ -652,8 +656,22 @@ impl ExpansionEngine {
         self.reinsert_terminators = enabled;
     }
 
+    /// The configured rolling-buffer size: no match is longer than this.
+    pub fn max_buffer_chars(&self) -> usize {
+        self.max_buffer_chars
+    }
+
     pub fn reinserts_terminators(&self) -> bool {
         self.reinsert_terminators
+    }
+
+    /// Match only literal triggers while `enabled`. A host that confirms a
+    /// replacement against text it held back itself (IBus terminal preedit
+    /// holds only literal trigger prefixes) cannot confirm what a regex
+    /// matched, so a regex trigger there must not match at all, rather
+    /// than match, be refused, and discard a literal trigger in progress.
+    pub fn set_literal_triggers_only(&mut self, enabled: bool) {
+        self.literal_triggers_only = enabled;
     }
 
     /// Supply the clipboard reader for `{{clipboard}}`. It is used only when
@@ -1178,6 +1196,17 @@ impl ExpansionEngine {
     /// its command runs on the expansion worker.
     pub fn has_deferred_reservations(&self) -> bool {
         !self.deferred_matches.is_empty()
+    }
+
+    /// Whether a deferred result came from a regex trigger. Call it while
+    /// handling the event that produced the result, before the configuration
+    /// can change. A result this engine cannot place counts as regex, so a
+    /// host that refuses regex matches fails closed.
+    pub fn pending_is_regex(&self, pending: &PendingExpansionResult) -> bool {
+        self.config
+            .expansion
+            .get(pending.config_index)
+            .is_none_or(|expansion| expansion.is_regex())
     }
 
     /// Restore a deferred trigger when its result will not be injected. The

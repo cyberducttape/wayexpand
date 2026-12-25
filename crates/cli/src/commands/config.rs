@@ -515,6 +515,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         }
     }
     let risks = wayexpand_core::trigger_risks(&config);
+    let notes = wayexpand_core::trigger_notes(&config);
     let command_count = config
         .expansion
         .iter()
@@ -532,6 +533,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
                 "max_buffer_chars": config.settings.max_buffer_chars,
                 "policy_violations": policy_violations,
                 "trigger_risks": risks,
+                "trigger_notes": notes,
                 "command_count": command_count,
             })
         );
@@ -544,6 +546,9 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         );
         for risk in &risks {
             println!("trigger risk: {} {}", risk.trigger, risk.reason);
+        }
+        for note in &notes {
+            println!("trigger note: {} {}", note.trigger, note.reason);
         }
     }
     if deny_risks && !risks.is_empty() {
