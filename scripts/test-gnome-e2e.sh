@@ -186,6 +186,17 @@ exec $real_ibus_daemon --cache=refresh "\$@"
 WRAPPER
 chmod 0755 "$work/ibus-bin/ibus-daemon"
 
+# The system components IBus needs (its config and panel programs), minus
+# an installed WayExpand: a second component registering the `wayexpand`
+# engine would race the build under test, and after a Shell restart the
+# installed one can win.
+mkdir -p "$work/system-component"
+for component in /usr/share/ibus/component/*.xml; do
+    [ -e "$component" ] || continue
+    [ "$(basename "$component")" = wayexpand.xml ] && continue
+    ln -s "$component" "$work/system-component/"
+done
+
 cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -793,6 +804,7 @@ resolve_xwayland_connection() {
     # display number may be reused while its authorization file changes, so
     # resolve a readable auth file for the current XWayland process each time.
     xwayland_auth=
+    xwayland_pid=
     xwayland_tries=100
     while [ "$xwayland_tries" -gt 0 ]; do
         # Do not walk every process and launch tr/awk for each entry on every
@@ -815,6 +827,7 @@ resolve_xwayland_connection() {
                 XAUTHORITY="$candidate_auth" timeout 2 xdpyinfo -display "$x11_display" \
                     >/dev/null 2>&1; then
                 xwayland_auth=$candidate_auth
+                xwayland_pid=$process_pid
                 return 0
             fi
         done
@@ -822,6 +835,37 @@ resolve_xwayland_connection() {
         sleep 0.1
     done
     return 1
+}
+
+# Start time of a process in clock ticks since boot (field 22 of its stat
+# file; the command name in field 2 may contain spaces).
+process_start_ticks() {
+    stat_line=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    printf '%s\n' "${stat_line##*) }" | awk '{ print $20 }'
+}
+
+# GNOME Shell replaces ibus-daemon when XWayland starts, which Mutter defers
+# until the first X client (resolve_xwayland_connection's probe, after a
+# Shell restart). A client started in between finds no IBus address and
+# never reaches WayExpand. Wait for a daemon no older than XWayland with
+# WayExpand selected again; if GNOME keeps the old daemon, the bounded wait
+# ends with it still serving WayExpand.
+wait_for_ibus_after_xwayland() {
+    xwayland_start=$(process_start_ticks "$xwayland_pid") || return 1
+    settle_tries=100
+    while [ "$settle_tries" -gt 0 ]; do
+        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+            "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
+        if [ -n "$daemon_pid" ] \
+            && daemon_start=$(process_start_ticks "$daemon_pid") \
+            && [ "$daemon_start" -ge "$xwayland_start" ] \
+            && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
+            return 0
+        fi
+        settle_tries=$((settle_tries - 1))
+        sleep 0.1
+    done
+    ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null
 }
 
 if ! resolve_xwayland_connection "$E2E_WORK/gnome-shell.log"; then
@@ -1642,6 +1686,15 @@ if [ "$tries" -gt 0 ]; then
             ;;
     esac
 
+    # The restarted Shell starts a new ibus-daemon, which rescans every
+    # component; activating before it has registered WayExpand fails.
+    ibus_tries=200
+    until ibus list-engine --name-only 2>/dev/null | grep -Fx wayexpand >/dev/null; do
+        ibus_tries=$((ibus_tries - 1))
+        [ "$ibus_tries" -gt 0 ] || break
+        sleep 0.1
+    done
+
     login_source_ok=0
     if "$E2E_BIN_DIR/wayexpand" repair --gnome-input-source --json \
         >"$E2E_WORK/ibus-source-activation-after-login.json" \
@@ -1671,6 +1724,9 @@ PY
     if [ "$login_source_ok" -eq 1 ]; then
         if ! resolve_xwayland_connection "$E2E_WORK/gnome-shell-after-login.log"; then
             log "fail gnome-x11-after-login the reloaded session's XWayland display or authorization file could not be resolved"
+            status=1
+        elif ! wait_for_ibus_after_xwayland; then
+            log "fail gnome-gtk-after-login IBus did not serve WayExpand again after XWayland started"
             status=1
         else
             run_gtk_ibus_case after-login ';e2e' expanded false 3
@@ -1826,7 +1882,7 @@ env -i \
     XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
     XDG_RUNTIME_DIR="$runtime" \
     WAYLAND_DISPLAY=wayexpand-gnome-e2e \
-    IBUS_COMPONENT_PATH="$work/probe-component:${E2E_IBUS_COMPONENT_PATH:-$work/component:/usr/share/ibus/component}" \
+    IBUS_COMPONENT_PATH="$work/probe-component:${E2E_IBUS_COMPONENT_PATH:-$work/component:$work/system-component}" \
     GTK_IM_MODULE=ibus \
     GDK_BACKEND=wayland \
     XDG_CURRENT_DESKTOP=GNOME \

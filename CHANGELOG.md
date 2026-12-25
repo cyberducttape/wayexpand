@@ -12,7 +12,12 @@ All notable changes to WayExpand are documented here.
   the VTE probe engine). The test now puts an `ibus-daemon` wrapper with
   `--cache=refresh` first on GNOME Shell's `PATH`, and its registration
   check requires the test-only probe engine as proof the private path was
-  read.
+  read. An installed `wayexpand.xml` is also left out of the IBus component
+  path, so it cannot register a second `wayexpand` engine. After the
+  simulated logout and login, the test waits for the IBus daemon to come
+  back before it activates WayExpand. It also waits for the daemon GNOME
+  starts in place of the old one when XWayland starts, before it types into
+  GTK, so the GTK client no longer starts while IBus is down.
 
 - IBus can confirm matches longer than 128 characters. It kept only the
   129 characters before the cursor, so with a larger `max_buffer_chars` a
