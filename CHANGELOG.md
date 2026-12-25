@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus can confirm matches longer than 128 characters. It kept only the
+  129 characters before the cursor, so with a larger `max_buffer_chars` a
+  regex trigger such as `a{150}x` matched but its replacement was always
+  refused. IBus now keeps as much as the configured buffer allows (plus one
+  boundary character, at most 4,097), and a configuration reload applies
+  the new size at once, without waiting for the application to report its
+  text again. Each input context also reserves half the memory it did.
 - Regex triggers no longer match in IBus terminal-preedit fields
   (`ibus_terminal_preedit`). They were meant to be refused there, but the
   check relied on the held text confirming the match, which a

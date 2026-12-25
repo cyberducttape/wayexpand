@@ -460,10 +460,16 @@ impl IbusEngineAdapter {
         self.surrounding = if self.client_capabilities & IBUS_CAP_SURROUNDING_TEXT != 0
             && !self.engine.is_sensitive_focus()
         {
-            SurroundingText::new(text, cursor, anchor)
+            SurroundingText::new(text, cursor, anchor, self.surrounding_window())
         } else {
             None
         };
+    }
+
+    /// Text kept before the cursor: enough to confirm any match the engine
+    /// can make with the configured `max_buffer_chars`.
+    fn surrounding_window(&self) -> usize {
+        text::surrounding_window_chars(self.engine.max_buffer_chars())
     }
 
     /// Forget the surrounding-text model; replacements are refused until the
@@ -656,6 +662,7 @@ impl IbusEngineAdapter {
         }
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
+        self.refresh_surrounding_window();
         Ok(())
     }
 
@@ -674,6 +681,17 @@ impl IbusEngineAdapter {
             );
         }
         self.engine = engine;
+        self.refresh_surrounding_window();
+    }
+
+    /// A reload can change `max_buffer_chars`; the surrounding-text model
+    /// adopts the new window at once, since a client may not report its
+    /// text again before the next key.
+    fn refresh_surrounding_window(&mut self) {
+        let window = self.surrounding_window();
+        if let Some(surrounding) = self.surrounding.as_mut() {
+            surrounding.resize_window(window);
+        }
     }
 
     /// A context gained focus. This is the only lifecycle event that clears
@@ -1035,7 +1053,7 @@ impl IbusEngineAdapter {
                 return;
             }
         }
-        self.surrounding = SurroundingText::new("", 0, 0);
+        self.surrounding = SurroundingText::new("", 0, 0, self.surrounding_window());
     }
 
     pub(crate) fn expire_cached_command_output(&mut self) {
@@ -1963,6 +1981,31 @@ replacement = "sigtext"
     }
 
     #[test]
+    fn matches_longer_than_a_literal_trigger_are_confirmed_with_a_larger_buffer() {
+        // The engine can match 151 characters with a 512-character buffer;
+        // the surrounding-text window must keep that much to confirm it.
+        let config: Config = toml::from_str(
+            r#"[settings]
+compatibility_mode = "tracked-focus"
+max_buffer_chars = 512
+
+[[expansion]]
+trigger = 'a{150}x'
+match_mode = "regex"
+replacement = "Expanded"
+"#,
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        let typed = format!("{}x", "a".repeat(150));
+        client.type_text(&mut adapter, &format!("start {typed}"));
+        assert_eq!(client.text(), "start Expanded");
+    }
+
+    #[test]
     fn regex_triggers_expand_in_fields_with_surrounding_text() {
         let config: Config = toml::from_str(
             r#"[settings]
@@ -1983,6 +2026,66 @@ replacement = "NUMBER"
         let mut client = Client::default();
         client.type_text(&mut adapter, "a5");
         assert_eq!(client.text(), "aNUMBER");
+    }
+
+    #[test]
+    fn a_reload_resizes_the_surrounding_text_window_without_a_new_report() {
+        let toml = |buffer: usize| {
+            format!(
+                "[settings]\ncompatibility_mode = \"tracked-focus\"\nmax_buffer_chars = {buffer}\n\n[[expansion]]\ntrigger = 'a{{150}}x'\nmatch_mode = \"regex\"\nreplacement = \"Expanded\"\n"
+            )
+        };
+        for path in ["replace_config", "replace_validated_config"] {
+            let reload = |adapter: &mut IbusEngineAdapter, buffer: usize| {
+                let config = Config::parse(&toml(buffer)).unwrap();
+                if path == "replace_config" {
+                    adapter.replace_config(config).unwrap();
+                } else {
+                    adapter.replace_validated_config(Arc::new(config.validate_snapshot().unwrap()));
+                }
+            };
+            // 128 -> 512: the client reports its text once, before the
+            // reload, and never again; the adapter tracks its own commits.
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(Config::parse(&toml(128)).unwrap()).unwrap(),
+            ));
+            adapter.set_surrounding_text("start ", 6, 6);
+            reload(&mut adapter, 512);
+            let mut document = String::from("start ");
+            for character in format!("{}x", "a".repeat(150)).chars() {
+                let result = adapter.process_key_event(character as u32, 0, 0);
+                assert!(result.handled, "{path}");
+                for action in &result.actions {
+                    match action {
+                        IbusAction::DeleteSurroundingText { nchars } => {
+                            for _ in 0..*nchars {
+                                document.pop();
+                            }
+                        }
+                        IbusAction::CommitText(text) => document.push_str(text.as_str()),
+                        IbusAction::UpdatePreedit(_) => {}
+                    }
+                }
+                adapter.output_succeeded();
+            }
+            assert_eq!(document, "start Expanded", "{path}: 128 -> 512");
+
+            // 512 -> 128: retention shrinks at once.
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(Config::parse(&toml(512)).unwrap()).unwrap(),
+            ));
+            let text = "b".repeat(600);
+            adapter.set_surrounding_text(&text, 600, 600);
+            let surrounding = adapter.surrounding.as_ref().unwrap();
+            assert!(surrounding.ends_with_at_cursor(&"b".repeat(513)), "{path}");
+            reload(&mut adapter, 128);
+            let surrounding = adapter.surrounding.as_ref().unwrap();
+            assert!(surrounding.ends_with_at_cursor(&"b".repeat(129)), "{path}");
+            assert!(
+                !surrounding.ends_with_at_cursor(&"b".repeat(130)),
+                "{path}: 512 -> 128 kept the larger window"
+            );
+        }
     }
 
     #[test]
@@ -2584,7 +2687,7 @@ replacement = "世界 🌍"
         assert!(adapter.surrounding.is_none());
         adapter.set_surrounding_text("hunter2", 7, 7);
         assert!(adapter.surrounding.is_none());
-        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7)).contains("hunter"));
+        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7, 129)).contains("hunter"));
     }
 
     #[test]
