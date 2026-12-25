@@ -515,6 +515,9 @@ impl ExpansionEngine {
     /// fire here; none if several do. Its named groups are left in
     /// `regex_captures` for the replacement to read.
     fn regex_match(&mut self) -> Option<(usize, usize)> {
+        if self.literal_triggers_only {
+            return None;
+        }
         let triggers = std::sync::Arc::clone(self.validated.regex_triggers.as_ref()?);
         let text = Zeroizing::new(self.buffer.iter().collect::<String>());
         let found = triggers.find(&text, |config_index, start| {

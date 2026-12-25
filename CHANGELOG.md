@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Regex triggers no longer match in IBus terminal-preedit fields
+  (`ibus_terminal_preedit`). They were meant to be refused there, but the
+  check relied on the held text confirming the match, which a
+  single-character regex such as `[0-9]` (nothing to confirm) or a regex
+  matching text held for a literal trigger passed. Literal triggers that
+  a regex would have matched first now expand in terminals as intended.
+
 ## [1.3.8] - 2026-12-24
 
 ### Highlights
