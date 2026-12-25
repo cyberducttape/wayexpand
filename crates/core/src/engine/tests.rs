@@ -8961,6 +8961,105 @@ app_filter = ["org.kde.kate"]
     );
 }
 
+fn explained_engine(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+fn check_status(explanation: &Explanation, name: &str) -> Option<CheckStatus> {
+    explanation
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .map(|check| check.status)
+}
+
+/// WE-AUDIT-005 A: a longer trigger in a disabled group does not take the
+/// diagnosis from the shorter active snippet the engine expands.
+#[test]
+fn diagnostics_prefer_what_expands_over_a_disabled_group() {
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";sig\"\nreplacement = \"personal\"\n\n\
+         [[expansion]]\ntrigger = \";;sig\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;sig", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some(";sig"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // Typed alone, the disabled snippet is still diagnosed as switched off.
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";;corp\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;corp", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";;corp"));
+    assert_eq!(check_status(&explanation, "group"), Some(CheckStatus::Fail));
+}
+
+/// WE-AUDIT-005 B: regex triggers are diagnosed by what they match, not by
+/// comparing their pattern as text.
+#[test]
+fn diagnostics_recognize_regex_triggers_by_matching() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    let explanation = engine.explain("ticket1", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some("ticket[0-9]+"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // The pattern's source text is not a trigger, nor the start of one.
+    let explanation = engine.explain("ticket[0-9]+", "libei");
+    assert_ne!(explanation.snippet.as_deref(), Some("ticket[0-9]+"));
+    assert!(!engine
+        .explain("ticket[", "libei")
+        .render_text()
+        .contains("only the start of"));
+}
+
+/// WE-AUDIT-005 C: a snippet that fires before the text is complete is
+/// reported, and the text is not shown as expanding.
+#[test]
+fn diagnostics_report_an_earlier_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"abc\"\nreplacement = \"first\"\n\n\
+         [[expansion]]\ntrigger = \"xabc123\"\nreplacement = \"second\"\n",
+    );
+    let explanation = engine.explain("xabc123", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some("xabc123"));
+    assert_eq!(
+        check_status(&explanation, "interrupted"),
+        Some(CheckStatus::Fail),
+        "{explanation:?}"
+    );
+    assert!(!explanation.would_expand());
+    assert!(explanation.suppressed_by().is_some_and(|check| check
+        .detail
+        .contains("abc expands first, after 4 characters")));
+}
+
+/// WE-AUDIT-005 D: the boundary character that completes a word-boundary
+/// trigger is kept, so punctuation after the trigger is diagnosed.
+#[test]
+fn diagnostics_keep_the_completing_boundary_character() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in [";sig.", ";sig ", ";sig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(
+            explanation.snippet.as_deref(),
+            Some(";sig"),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+}
+
 fn engine_for(config: &str) -> ExpansionEngine {
     ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
 }
@@ -9208,6 +9307,97 @@ fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
     assert_eq!(end_of_input(&mut engine), ["personal"]);
 }
 
+/// WE-PR-434-01: when the engine refuses the text, the diagnosis says so
+/// and does not report it as expanding.
+#[test]
+fn diagnostics_never_pass_text_the_engine_refuses() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"sig\"\nreplacement = \"Kind regards\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in ["designsig ", "designsig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert!(!explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert!(
+            explanation
+                .suppressed_by()
+                .is_some_and(|check| check.detail.contains("letter or digit")),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n");
+    let explanation = engine.explain("\u{1f469}\u{200d}\u{1f4bb}", "libei");
+    assert!(!explanation.would_expand(), "{explanation:?}");
+    assert!(
+        explanation
+            .suppressed_by()
+            .is_some_and(|check| check.detail.contains("inside a larger character")),
+        "{explanation:?}"
+    );
+    assert!(engine.explain("\u{1f4bb}", "libei").would_expand());
+}
+
+/// WE-PR-434-01: a trigger still waiting is reported as waiting, in words
+/// distinct from an expansion.
+#[test]
+fn diagnostics_describe_a_pending_trigger_as_waiting() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    let explanation = engine.explain(";sig", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";sig"));
+    assert_eq!(
+        check_status(&explanation, "result"),
+        Some(CheckStatus::Warn)
+    );
+    assert!(explanation
+        .render_text()
+        .contains("nothing has expanded yet"));
+}
+
+/// WE-PR-434-02: an immediate trigger followed by a space or punctuation
+/// expanded; it was not interrupted. Text that continues the word was.
+#[test]
+fn diagnostics_treat_trailing_punctuation_as_following_an_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello from Wayland!\"\n\n\
+         [[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    for typed in [";;hello", ";;hello ", ";;hello."] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(explanation.snippet.as_deref(), Some(";;hello"), "{typed:?}");
+        assert!(explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert_eq!(check_status(&explanation, "interrupted"), None, "{typed:?}");
+    }
+    let explanation = engine.explain("ticket123", "libei");
+    assert!(!explanation.would_expand());
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "interrupted"
+                && check.detail.contains("ticket[0-9]+ expands first, after 7")),
+        "{explanation:?}"
+    );
+}
+
+/// WE-PR-434-03: the sanitized engine is built once per configuration and
+/// reused, and repeated explanations agree.
+#[test]
+fn diagnostics_reuse_one_sanitized_engine() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let first = engine.explain_diagnostic(";;hello", "libei");
+    let built = ready_diagnostic_matcher(&engine);
+    assert!(built.is_some());
+    let second = engine.explain_diagnostic(";;hello", "libei");
+    let reused = ready_diagnostic_matcher(&engine);
+    assert_eq!(built, reused);
+    assert_eq!(first, second);
+    assert!(first.would_expand(), "{first:?}");
+}
+
 /// WE-435-02: a cluster whose start was evicted still counts as one cluster,
 /// for literal and regex triggers, with ZWJ sequences and flag pairs.
 #[test]
@@ -9257,6 +9447,48 @@ fn eviction_between_independent_characters_keeps_triggers_working() {
             replaced_while_typing(&mut engine, &format!("{previous}{trigger}")),
             [*trigger],
             "{trigger:?} after {previous:?}"
+        );
+    }
+}
+
+/// WE-435-04: a trigger still waiting to be completed is pending, not an
+/// expansion, in the result, the text and `would_expand`.
+#[test]
+fn diagnostics_report_a_waiting_trigger_as_pending() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"btw\"\nmatch_mode = \"word-boundary\"\nreplacement = \"by the way\"\n",
+    );
+    let waiting = engine.explain_diagnostic("btw", "libei");
+    assert!(waiting.pending, "{waiting:?}");
+    assert!(!waiting.would_expand(), "{waiting:?}");
+    assert!(waiting.suppressed_by().is_none(), "{waiting:?}");
+    let text = waiting.render_text();
+    assert!(text.contains("Result: not yet expanded"), "{text}");
+    assert!(!text.contains("would expand"), "{text}");
+
+    let completed = engine.explain_diagnostic("btw ", "libei");
+    assert!(!completed.pending, "{completed:?}");
+    assert!(completed.would_expand(), "{completed:?}");
+}
+
+/// WE-435-06: the alias that fired is reported even when several
+/// characters follow it.
+#[test]
+fn diagnostics_name_the_alias_that_fired_before_trailing_punctuation() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";;address\"\naliases = [\";;adr\"]\nreplacement = \"123 Example Street\"\n",
+    );
+    for typed in [";;adr", ";;adr.", ";;adr...", ";;adr !?"] {
+        let explanation = engine.explain_diagnostic(typed, "libei");
+        assert!(
+            explanation
+                .checks
+                .iter()
+                .any(|check| check.name == "trigger"
+                    && check
+                        .detail
+                        .contains("recognized as ;;adr (alias of ;;address)")),
+            "{typed}: {explanation:?}"
         );
     }
 }
@@ -9342,6 +9574,55 @@ fn a_deleted_half_flag_does_not_complete_a_trigger() {
     assert_eq!(replaced_while_typing(&mut engine, ";x"), [";x"]);
 }
 
+/// WE-NEW-003: a diagnosis never waits past its budget for the matcher
+/// cache, and a matcher finished after the budget ran out is kept.
+#[test]
+fn diagnostics_do_not_wait_past_the_budget_for_the_cache() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let held = engine.diagnostic_matcher.lock().unwrap();
+    let started = std::time::Instant::now();
+    let explanation = engine.explain_diagnostic(";;hello", "libei");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "diagnostics"),
+        "{explanation:?}"
+    );
+    drop(held);
+    assert!(engine.explain_diagnostic(";;hello", "libei").would_expand());
+}
+
+/// Cold and warm diagnosis timings for large libraries. Run with
+/// `cargo test --release -p wayexpand-core -- --ignored diagnostics_timing --nocapture`.
+#[test]
+#[ignore = "timing report, not a pass/fail check"]
+fn diagnostics_timing() {
+    for count in [1_000usize, 10_000] {
+        let mut config = String::new();
+        for index in 0..count {
+            config.push_str(&format!(
+                "[[expansion]]\ntrigger = \";;s{index}\"\nreplacement = \"snippet {index}\"\n"
+            ));
+        }
+        let engine = explained_engine(&config);
+        let typed = format!(";;s{}", count / 2);
+        let started = std::time::Instant::now();
+        let cold = engine.explain_diagnostic(&typed, "libei");
+        let cold_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let warm = engine.explain_diagnostic(&typed, "libei");
+        let warm_time = started.elapsed();
+        println!(
+            "{count} snippets: cold {cold_time:?} (expands: {}), warm {warm_time:?} (expands: {})",
+            cold.would_expand(),
+            warm.would_expand()
+        );
+    }
+}
+
 /// WE-NEW-004: flag pairing follows the whole run of regional indicators,
 /// even after the buffer evicted its start.
 #[test]
@@ -9383,4 +9664,56 @@ fn flags_pair_by_the_whole_run_after_eviction() {
         replaced_while_typing(&mut engine, ";"),
         [format!("{italy};")]
     );
+}
+
+/// The address of the ready diagnostics engine, if there is one.
+fn ready_diagnostic_matcher(engine: &ExpansionEngine) -> Option<usize> {
+    match &*engine.diagnostic_matcher.lock().unwrap() {
+        super::DiagnosticCache::Ready(cached) => Some(std::ptr::from_ref(&**cached) as usize),
+        _ => None,
+    }
+}
+
+/// WE-NEW-006: the diagnostics engine is built once per configuration
+/// generation, a failed build is not retried for the same generation, and a
+/// new generation never uses the old engine. (Diagnoses on one engine cannot
+/// run at the same time: `ExpansionEngine` is not `Sync`.)
+#[test]
+fn diagnoses_build_the_engine_once_per_generation() {
+    let builds = |engine: &ExpansionEngine| {
+        engine
+            .diagnostic_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    for _ in 0..10 {
+        assert!(engine.explain(";;hello", "libei").would_expand());
+    }
+    assert_eq!(builds(&engine), 1);
+    let first = ready_diagnostic_matcher(&engine);
+
+    engine
+        .apply_administrator_policy(&crate::OrganizationPolicy::default())
+        .unwrap();
+    assert!(engine.explain(";;hello", "libei").would_expand());
+    assert_eq!(builds(&engine), 2);
+    assert_ne!(ready_diagnostic_matcher(&engine), None);
+    assert!(first.is_some());
+
+    // A generation whose engine cannot be built is answered as unknown
+    // without building again.
+    *engine.diagnostic_matcher.lock().unwrap() =
+        super::DiagnosticCache::Failed(Arc::clone(&engine.validated));
+    for _ in 0..3 {
+        let explanation = engine.explain(";;hello", "libei");
+        assert!(
+            explanation
+                .checks
+                .iter()
+                .any(|check| check.name == "engine check"),
+            "{explanation:?}"
+        );
+    }
+    assert_eq!(builds(&engine), 2);
 }

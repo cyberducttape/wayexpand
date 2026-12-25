@@ -121,6 +121,25 @@ struct DeferredMatchReservation {
 /// Maximum accepted size for opaque backend-provided toplevel identities.
 pub const MAX_WINDOW_INSTANCE_ID_BYTES: usize = 192;
 
+/// A cached [`crate::OnboardingMatcher`] and the configuration generation
+/// it was built for.
+pub(crate) struct DiagnosticMatcher {
+    pub(crate) validated: Arc<crate::ValidatedConfig>,
+    pub(crate) matcher: crate::OnboardingMatcher,
+}
+
+/// The sanitized diagnostics engine for one configuration generation (the
+/// validated snapshot it belongs to), built at most once per generation.
+/// `ExpansionEngine` is not `Sync`, so diagnoses on one engine never run
+/// at the same time (the daemon runs them on one worker thread) and
+/// cannot build it twice.
+pub(crate) enum DiagnosticCache {
+    Empty,
+    Ready(Box<DiagnosticMatcher>),
+    /// The engine cannot be built for this configuration.
+    Failed(Arc<crate::ValidatedConfig>),
+}
+
 pub struct ExpansionEngine {
     config: Arc<Config>,
     /// The validated source snapshot remains alive for this engine's entire
@@ -187,6 +206,12 @@ pub struct ExpansionEngine {
     /// character existed but was evicted" -- the two cases an empty
     /// `rev().nth(length)` cannot tell apart on its own.
     buffer_truncated: bool,
+    /// The sanitized engine diagnostics trace text with, built on first use
+    /// for the current validated configuration and rebuilt when it changes.
+    diagnostic_matcher: std::sync::Mutex<DiagnosticCache>,
+    /// How many times the diagnostics engine was built, for tests.
+    #[cfg(test)]
+    diagnostic_builds: std::sync::atomic::AtomicUsize,
     /// For each buffered character, whether it begins an extended grapheme
     /// cluster, decided when it was typed. Boundary rules look only at a
     /// character and what precedes it, and at that moment up to
@@ -457,6 +482,9 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
+            diagnostic_matcher: std::sync::Mutex::new(DiagnosticCache::Empty),
+            #[cfg(test)]
+            diagnostic_builds: std::sync::atomic::AtomicUsize::new(0),
             grapheme_starts: VecDeque::new(),
             regional_indicator_run: Some(0),
             user_paused: false,
