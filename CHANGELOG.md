@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Trigger risk checks name an alias or case variant longer than
+  `max_buffer_chars` while another spelling of the snippet fits (it never
+  expands), and a word-boundary trigger exactly as long as the buffer (the
+  character before it is never kept, so it expands only at the start of
+  input), with the `max_buffer_chars` value that fixes each. Like other
+  trigger risks, they make `wayexpand validate --deny-risks` fail.
 - The headless Chromium paste test waits until the page has focus and its
   field is the focused, empty element before typing, and on failure records
   a bounded history of the page's focus, key and input events (synthetic test
