@@ -515,6 +515,9 @@ impl ExpansionEngine {
     /// fire here; none if several do. Its named groups are left in
     /// `regex_captures` for the replacement to read.
     fn regex_match(&mut self) -> Option<(usize, usize)> {
+        if self.literal_triggers_only {
+            return None;
+        }
         let triggers = std::sync::Arc::clone(self.validated.regex_triggers.as_ref()?);
         let text = Zeroizing::new(self.buffer.iter().collect::<String>());
         let found = triggers.find(&text, |config_index, start| {
@@ -893,9 +896,12 @@ impl ExpansionEngine {
                 // ran the line, a chat sent the message, Tab completed a
                 // word or moved focus. Erasing now would act on whatever
                 // that left, so nothing matches on it in any match mode
-                // (literal or regex). It stays in the buffer as the
-                // boundary it is.
-                self.push_buffered(character);
+                // (literal or regex). The text before it may now be a
+                // submitted line or another field, so nothing after it may
+                // match across it either, and Backspace cannot bring it
+                // back. A cleared buffer is a known start of input, so a
+                // word-boundary trigger typed next still matches.
+                self.clear_buffer();
                 continue;
             }
             if let Some((config_index, length)) = self.match_completed_by(character) {

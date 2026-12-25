@@ -9,6 +9,24 @@ All notable changes to WayExpand are documented here.
   regex trigger such as `a{150}x` matched but its replacement was always
   refused. IBus now keeps as much as the configured buffer allows (plus one
   boundary character, at most 4,097).
+- Regex triggers no longer match in IBus terminal-preedit fields
+  (`ibus_terminal_preedit`). They were meant to be refused there, but the
+  check relied on the held text confirming the match, which a
+  single-character regex such as `[0-9]` (nothing to confirm) or a regex
+  matching text held for a literal trigger passed. Literal triggers that
+  a regex would have matched first now expand in terminals as intended.
+- Enter, Tab and carriage return now end what the engine matches against.
+  Since 1.3.8 they complete no trigger, but they stayed in the matching
+  buffer, so a regex such as `hello\sworld` could match `hello`, Enter,
+  `world` across a line the application had already run or sent, and
+  Backspace after Enter could bring the earlier text back into a trigger.
+  Triggers typed right after the key, word-boundary ones included, still
+  expand.
+- A word-boundary trigger after an apostrophe no longer expands when the
+  character before the apostrophe was evicted from the rolling buffer: with
+  a small `max_buffer_chars`, `foo'bar` could expand `bar` because only
+  `'bar` was left. An apostrophe at the real start of input still counts as
+  a boundary.
 
 ## [1.3.8] - 2026-12-24
 
