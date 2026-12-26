@@ -30,7 +30,7 @@ use xkbcommon_rs::{xkb_state::KeyDirection, Keymap, State};
 
 use crate::{
     connect,
-    layout::{compile_snapshot, keycode_of},
+    layout::{compile_snapshot, keycode_of, CapsLockMismatch},
     X11Error, X11LayoutSnapshot,
 };
 
@@ -654,6 +654,17 @@ fn build_layout(
             if keycode > 255 {
                 continue;
             }
+            // The server would type another character with this keystroke
+            // under Caps Lock; such characters go through a spare keycode.
+            if caps_lock
+                && snapshot.caps_lock_mismatches.contains(&CapsLockMismatch {
+                    keycode: keycode as u8,
+                    shift: with_shift,
+                    level3: with_level3,
+                })
+            {
+                continue;
+            }
             for sym in state.key_get_syms(keycode) {
                 let Some(ch) = sym.key_char() else {
                     continue;
@@ -815,8 +826,48 @@ mod tests {
             layout: Some("us".into()),
             variant: Some(String::new()),
             options: None,
+            caps_lock_mismatches: Vec::new(),
         };
         Some((compile_snapshot(&snapshot)?, snapshot))
+    }
+
+    /// A keystroke the server resolves differently under Caps Lock (French
+    /// AltGr+s, WX-1226B-02) is never planned while Caps Lock is on, so its
+    /// characters go through a spare keycode; without Caps Lock it is used.
+    #[test]
+    fn caps_lock_mismatches_are_not_planned_under_caps_lock() {
+        let mut snapshot = X11LayoutSnapshot {
+            generation: 1,
+            layout: Some("fr".into()),
+            variant: Some(String::new()),
+            rules: Some("evdev".into()),
+            model: Some("pc105".into()),
+            ..X11LayoutSnapshot::default()
+        };
+        let Some(keymap) = compile_snapshot(&snapshot) else {
+            return;
+        };
+        snapshot.caps_lock_mismatches = vec![CapsLockMismatch {
+            keycode: 39,
+            shift: false,
+            level3: true,
+        }];
+        let unlocked = build_layout(&keymap, &snapshot, false).unwrap();
+        let sharp_s = unlocked.chars[&'ß'];
+        assert_eq!(
+            (sharp_s.keycode, sharp_s.shift, sharp_s.level3),
+            (39, false, true)
+        );
+        let locked = build_layout(&keymap, &snapshot, true).unwrap();
+        assert!(
+            locked
+                .chars
+                .values()
+                .all(|stroke| !(stroke.keycode == 39 && !stroke.shift && stroke.level3)),
+            "the mismatched keystroke is not used under Caps Lock"
+        );
+        // Letters on the same key keep their own keystrokes.
+        assert_eq!(locked.chars[&'s'].keycode, 39);
     }
 
     #[test]

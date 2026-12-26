@@ -47,6 +47,19 @@ pub struct X11LayoutSnapshot {
     pub layout: Option<String>,
     pub variant: Option<String>,
     pub options: Option<String>,
+    /// Keystrokes the X server resolves to a different character than the
+    /// compiled keymap, but only while Caps Lock is on (for example French
+    /// AltGr+s: `ß` compiled, `ẞ` on the server, whose automatic key type
+    /// differs). Output must not use them under Caps Lock.
+    pub caps_lock_mismatches: Vec<CapsLockMismatch>,
+}
+
+/// A key and level modifiers whose character differs under Caps Lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapsLockMismatch {
+    pub keycode: u8,
+    pub shift: bool,
+    pub level3: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,30 +183,35 @@ fn run(mut watcher: Watcher, shared: &Shared, stopping: &AtomicBool, mut generat
 }
 
 /// Verification results for one set of layout names, per XKB group.
-#[derive(Default)]
-struct VerifiedGroups(Option<(Names, std::collections::BTreeMap<u32, bool>)>);
+struct VerifiedGroups<T>(Option<(Names, std::collections::BTreeMap<u32, T>)>);
 
-impl VerifiedGroups {
+impl<T> Default for VerifiedGroups<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Clone> VerifiedGroups<T> {
     /// The cached verdict for `names` in `group`, or `verify`'s result,
     /// which is then cached. New names discard every cached group.
     fn verdict(
         &mut self,
         names: &Names,
         group: u32,
-        verify: impl FnOnce() -> Result<bool, X11Error>,
-    ) -> Result<bool, X11Error> {
+        verify: impl FnOnce() -> Result<T, X11Error>,
+    ) -> Result<T, X11Error> {
         if self.0.as_ref().is_none_or(|(cached, _)| cached != names) {
             self.0 = Some((names.clone(), std::collections::BTreeMap::new()));
         }
         let Some((_, groups)) = self.0.as_mut() else {
             unreachable!("set above");
         };
-        if let Some(&ok) = groups.get(&group) {
-            return Ok(ok);
+        if let Some(verdict) = groups.get(&group) {
+            return Ok(verdict.clone());
         }
-        let ok = verify()?;
-        groups.insert(group, ok);
-        Ok(ok)
+        let verdict = verify()?;
+        groups.insert(group, verdict.clone());
+        Ok(verdict)
     }
 }
 
@@ -205,7 +223,8 @@ struct Watcher {
     /// result for each group checked so far. Key types are verified per
     /// group, so a group switch must not reuse another group's verdict;
     /// switching back to a checked group does not recompile.
-    verified: VerifiedGroups,
+    /// `None` for a group that does not verify.
+    verified: VerifiedGroups<Option<Vec<CapsLockMismatch>>>,
 }
 
 impl Watcher {
@@ -310,17 +329,22 @@ impl Watcher {
         ));
         let mut cache = std::mem::take(&mut self.verified);
         let verified = cache.verdict(&names, group, || {
-            let ok = self.names_match_server(&names, group)?;
-            if !ok {
-                tracing::info!(group, "the X server's keymap does not match its layout names for this group; evdev matching is unavailable until they agree");
+            let verdict = self.names_match_server(&names, group)?;
+            match &verdict {
+                None => tracing::info!(group, "the X server's keymap does not match its layout names for this group; evdev matching is unavailable until they agree"),
+                Some(mismatches) if !mismatches.is_empty() => tracing::info!(
+                    group,
+                    keystrokes = mismatches.len(),
+                    "some keystrokes give a different character on the X server under Caps Lock; XTEST output avoids them while Caps Lock is on"
+                ),
+                Some(_) => {}
             }
-            Ok(ok)
+            Ok(verdict)
         });
         self.verified = cache;
-        let verified = verified?;
-        if !verified {
+        let Some(caps_lock_mismatches) = verified? else {
             return Ok(None);
-        }
+        };
         Ok(Some(X11LayoutSnapshot {
             generation: 0,
             group,
@@ -329,15 +353,22 @@ impl Watcher {
             layout: names.layout,
             variant: names.variant,
             options: names.options,
+            caps_lock_mismatches,
         }))
     }
 
-    fn names_match_server(&self, names: &Names, group: u32) -> Result<bool, X11Error> {
+    /// `Some` with the keystrokes that differ only under Caps Lock when
+    /// `names` describe the server's keymap for `group`, `None` otherwise.
+    fn names_match_server(
+        &self,
+        names: &Names,
+        group: u32,
+    ) -> Result<Option<Vec<CapsLockMismatch>>, X11Error> {
         let Some(keymap) = compile(names) else {
-            return Ok(false);
+            return Ok(None);
         };
         if group as usize >= keymap.num_layouts() {
-            return Ok(false);
+            return Ok(None);
         }
         let actual = self
             .conn
@@ -369,38 +400,41 @@ impl Watcher {
             )?
             .reply()?;
         let Some(server_symbols) = actual.map.syms_rtrn.as_deref() else {
-            return Ok(false);
+            return Ok(None);
         };
         let (Some(modmap), Some(vmodmap), Some(vmods)) = (
             actual.map.modmap_rtrn.as_deref(),
             actual.map.vmodmap_rtrn.as_deref(),
             actual.map.vmods_rtrn.as_deref(),
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(types) = actual.map.types_rtrn.as_deref() else {
-            return Ok(false);
+            return Ok(None);
         };
-        let virtual_to_real = VirtualToReal {
-            present: u16::from(actual.virtual_mods),
-            real: vmods,
+        // The reply lists real masks only for the virtual modifiers present
+        // in `virtual_mods`; every lookup resolves through this one table.
+        let modifiers = ServerModifiers {
+            real: modmap,
+            virtual_map: vmodmap,
+            virtual_to_real: VirtualToReal {
+                present: u16::from(actual.virtual_mods),
+                real: vmods,
+            },
         };
-        Ok(
-            xkb_symbols_match(&keymap, actual.first_key_sym, server_symbols)
-                && modifier_maps_match(&keymap, modmap, vmodmap, vmods)
-                && key_types_match(
-                    &keymap,
-                    group as usize,
-                    actual.first_key_sym,
-                    server_symbols,
-                    types,
-                    &ServerModifiers {
-                        real: modmap,
-                        virtual_map: vmodmap,
-                        virtual_to_real,
-                    },
-                ),
-        )
+        if !xkb_symbols_match(&keymap, actual.first_key_sym, server_symbols)
+            || !modifier_maps_match(&keymap, &modifiers)
+        {
+            return Ok(None);
+        }
+        Ok(key_types_match(
+            &keymap,
+            group as usize,
+            actual.first_key_sym,
+            server_symbols,
+            types,
+            &modifiers,
+        ))
     }
 }
 
@@ -624,6 +658,13 @@ fn server_keysym(
 /// active group. Matching symbols per level is not enough: two keymaps with
 /// the same symbols can differ in which modifiers select each level, and the
 /// injector would then type a different character than it planned.
+///
+/// `None` when a keystroke differs without Caps Lock, or the injector's
+/// modifier keys are unusable. Otherwise the keystrokes that differ only
+/// under Caps Lock: automatic key types for letters with a third and fourth
+/// level (French `ß`/`ẞ`) differ between xkbcomp and libxkbcommon, and
+/// refusing the whole layout for them would stop X11 output for everyone
+/// using it.
 fn key_types_match(
     keymap: &Keymap,
     group: usize,
@@ -631,15 +672,14 @@ fn key_types_match(
     server: &[xkb::KeySymMap],
     types: &[xkb::KeyType],
     modifiers: &ServerModifiers<'_>,
-) -> bool {
-    let Some(shift) = keycode_of(keymap, group, 0xffe1) else {
-        return false;
-    };
+) -> Option<Vec<CapsLockMismatch>> {
+    let shift = keycode_of(keymap, group, 0xffe1)?;
     let level3 = keycode_of(keymap, group, 0xfe03);
     let level3_mask = level3.map(|keycode| modifiers.real_mask_of(keycode));
     if level3_mask == Some(0) {
-        return false;
+        return None;
     }
+    let mut caps_lock_mismatches = Vec::new();
     let min = u32::from(first);
     for caps_lock in [false, true] {
         for (with_shift, with_level3) in
@@ -674,23 +714,28 @@ fn key_types_match(
                 if expected != actual
                     && (produces_character(expected) || produces_character(actual))
                 {
-                    return false;
+                    if !caps_lock {
+                        return None;
+                    }
+                    let mismatch = CapsLockMismatch {
+                        keycode: keycode as u8,
+                        shift: with_shift,
+                        level3: with_level3,
+                    };
+                    if !caps_lock_mismatches.contains(&mismatch) {
+                        caps_lock_mismatches.push(mismatch);
+                    }
                 }
             }
         }
     }
-    true
+    Some(caps_lock_mismatches)
 }
 
 /// Verify that the modifier keycodes used by the injector are actually
 /// attached to server modifiers. Matching symbol levels alone is not enough
 /// if Shift or ISO_Level3_Shift was removed from the XKB modifier maps.
-fn modifier_maps_match(
-    keymap: &Keymap,
-    real: &[xkb::KeyModMap],
-    virtual_map: &[xkb::KeyVModMap],
-    virtual_to_real: &[ModMask],
-) -> bool {
+fn modifier_maps_match(keymap: &Keymap, modifiers: &ServerModifiers<'_>) -> bool {
     let keycode_for = |wanted: u32| {
         keymap
             .iter_keycodes()
@@ -714,7 +759,8 @@ fn modifier_maps_match(
         return false;
     };
     let shift_mask = u16::from(ModMask::SHIFT);
-    if !real
+    if !modifiers
+        .real
         .iter()
         .any(|mapping| mapping.keycode == shift && u16::from(mapping.mods) & shift_mask != 0)
     {
@@ -725,16 +771,9 @@ fn modifier_maps_match(
         // Layouts without a Level3 key need only the verified Shift mapping.
         return true;
     };
-    real.iter()
-        .any(|mapping| mapping.keycode == level3 && u16::from(mapping.mods) != 0)
-        || virtual_map.iter().any(|mapping| {
-            if mapping.keycode != level3 {
-                return false;
-            }
-            let bits = u16::from(mapping.vmods);
-            (0..virtual_to_real.len().min(16))
-                .any(|index| bits & (1 << index) != 0 && u16::from(virtual_to_real[index]) != 0)
-        })
+    // Real modifiers directly or through virtual ones; the reply's virtual
+    // table is compact, so it is never indexed by virtual modifier bit.
+    modifiers.real_mask_of(level3) != 0
 }
 
 fn compile(names: &Names) -> Option<Keymap> {
@@ -1104,6 +1143,7 @@ mod tests {
             })
     }
 
+    /// Whether the server's key types agree in every Caps Lock state.
     fn types_verify(
         keymap: &Keymap,
         maps: &[xkb::KeySymMap],
@@ -1120,6 +1160,17 @@ mod tests {
         types: &[xkb::KeyType],
         modmap: &[xkb::KeyModMap],
     ) -> bool {
+        group_type_mismatches(keymap, group, maps, types, modmap)
+            .is_some_and(|mismatches| mismatches.is_empty())
+    }
+
+    fn group_type_mismatches(
+        keymap: &Keymap,
+        group: usize,
+        maps: &[xkb::KeySymMap],
+        types: &[xkb::KeyType],
+        modmap: &[xkb::KeyModMap],
+    ) -> Option<Vec<CapsLockMismatch>> {
         key_types_match(
             keymap,
             group,
@@ -1171,16 +1222,17 @@ mod tests {
     fn layout_verdicts_are_cached_per_group() {
         let us_de = parse_rules_names(b"evdev\0pc105\0us,de\0\0\0").unwrap();
         let de_us = parse_rules_names(b"evdev\0pc105\0de,us\0\0\0").unwrap();
-        let mut cache = VerifiedGroups::default();
+        let mut cache = VerifiedGroups::<bool>::default();
         let mut checks = Vec::new();
-        let mut verdict = |cache: &mut VerifiedGroups, names: &Names, group: u32, ok: bool| {
-            cache
-                .verdict(names, group, || {
-                    checks.push(group);
-                    Ok(ok)
-                })
-                .unwrap()
-        };
+        let mut verdict =
+            |cache: &mut VerifiedGroups<bool>, names: &Names, group: u32, ok: bool| {
+                cache
+                    .verdict(names, group, || {
+                        checks.push(group);
+                        Ok(ok)
+                    })
+                    .unwrap()
+            };
         // Group 0 is valid, group 1 deliberately broken.
         assert!(verdict(&mut cache, &us_de, 0, true));
         assert!(!verdict(&mut cache, &us_de, 1, false));
@@ -1195,7 +1247,7 @@ mod tests {
         assert_eq!(checks, [0, 1, 1, 0]);
 
         // A failed check is not cached.
-        let mut cache = VerifiedGroups::default();
+        let mut cache = VerifiedGroups::<bool>::default();
         assert!(cache
             .verdict(&us_de, 0, || Err(X11Error::Protocol("gone".into())))
             .is_err());
@@ -1287,6 +1339,8 @@ mod tests {
         for layout in [
             &b"evdev\0pc105\0us\0\0\0"[..],
             &b"evdev\0pc105\0de\0\0\0"[..],
+            &b"evdev\0pc105\0fr\0\0\0"[..],
+            &b"evdev\0pc105\0us\0intl\0\0"[..],
         ] {
             let names = parse_rules_names(layout).unwrap();
             let Some(keymap) = compile(&names) else {
@@ -1305,12 +1359,14 @@ mod tests {
                     .map
                     .retain(|entry| u16::from(entry.mods_mask) != REAL_SHIFT);
             });
-            assert!(
-                !types_verify(&keymap, &changed, &changed_types, &modmap),
-                "Shift selection"
+            assert_eq!(
+                group_type_mismatches(&keymap, 0, &changed, &changed_types, &modmap),
+                None,
+                "Shift selection fails the layout"
             );
 
-            // Caps Lock no longer selects `A` for <AC01>.
+            // Caps Lock no longer selects `A` for <AC01>: not a failure,
+            // but that keystroke is listed for avoidance under Caps Lock.
             let (mut changed, mut changed_types) = (maps.clone(), types.clone());
             retype(&mut changed, &mut changed_types, 38, |key_type| {
                 key_type
@@ -1321,6 +1377,14 @@ mod tests {
                 !types_verify(&keymap, &changed, &changed_types, &modmap),
                 "Lock selection"
             );
+            let mismatches = group_type_mismatches(&keymap, 0, &changed, &changed_types, &modmap)
+                .expect("a Caps Lock-only difference keeps the layout usable");
+            assert!(mismatches.contains(&CapsLockMismatch {
+                keycode: 38,
+                shift: false,
+                level3: false,
+            }));
+            assert!(mismatches.iter().all(|mismatch| mismatch.keycode == 38));
 
             // F1 types no character on any level: its type may differ.
             let (mut changed, mut changed_types) = (maps.clone(), types.clone());
@@ -1453,8 +1517,11 @@ mod tests {
                 mods: ModMask::M5,
             });
         }
-        assert!(modifier_maps_match(&us, &us_modifiers, &[], &[]));
-        assert!(!modifier_maps_match(&us, &[], &[], &[]));
+        assert!(modifier_maps_match(
+            &us,
+            &modifiers(&us_modifiers, &[], 0, &[])
+        ));
+        assert!(!modifier_maps_match(&us, &modifiers(&[], &[], 0, &[])));
 
         let Some(de) = compile(&parse_rules_names(b"evdev\0pc105\0de\0\0\0").unwrap()) else {
             return;
@@ -1475,11 +1542,101 @@ mod tests {
         }];
         assert!(modifier_maps_match(
             &de,
-            &shift_map,
-            &level3_map,
-            &[ModMask::M5]
+            &modifiers(&shift_map, &level3_map, 0b1, &[ModMask::M5])
         ));
-        assert!(!modifier_maps_match(&de, &shift_map, &[], &[]));
+        assert!(!modifier_maps_match(
+            &de,
+            &modifiers(&shift_map, &[], 0, &[])
+        ));
+
+        // The reply's virtual table is compact: with virtual modifiers 0
+        // and 3 present it has two entries, and virtual modifier 3 (here
+        // AltGr's LevelThree) is the second, not index 3 (WX-1226B-02).
+        let sparse = |vmods: xkb::VMod, table: &[ModMask]| {
+            let map = [xkb::KeyVModMap {
+                keycode: level3 as u8,
+                vmods,
+            }];
+            let present = 0b1001;
+            modifier_maps_match(&de, &modifiers(&shift_map, &map, present, table))
+        };
+        assert!(sparse(xkb::VMod::M3, &[ModMask::from(0u16), ModMask::M5]));
+        // Mapped through two virtual modifiers, one of them unbound.
+        assert!(sparse(
+            xkb::VMod::M0 | xkb::VMod::M3,
+            &[ModMask::from(0u16), ModMask::M5]
+        ));
+        // Virtual modifier 3 bound to nothing: AltGr sets no real modifier.
+        assert!(!sparse(xkb::VMod::M3, &[ModMask::M5, ModMask::from(0u16)]));
+        // Virtual modifier 1 is absent from the reply and resolves to none.
+        assert!(!sparse(xkb::VMod::M1, &[ModMask::M5, ModMask::M5]));
+    }
+
+    fn modifiers<'a>(
+        real: &'a [xkb::KeyModMap],
+        virtual_map: &'a [xkb::KeyVModMap],
+        present: u16,
+        table: &'a [ModMask],
+    ) -> ServerModifiers<'a> {
+        ServerModifiers {
+            real,
+            virtual_map,
+            virtual_to_real: VirtualToReal {
+                present,
+                real: table,
+            },
+        }
+    }
+
+    /// Against a real X server: each group of a two-layout keymap set with
+    /// setxkbmap verifies, symbols, modifier maps (through the compact
+    /// virtual-modifier table) and key types alike (WX-1226B-02).
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_each_group_of_a_two_layout_server_keymap_verifies() {
+        struct RestoreUs;
+        impl Drop for RestoreUs {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("setxkbmap")
+                    .args(["-layout", "us", "-variant", "", "-option", ""])
+                    .status();
+            }
+        }
+        let _restore = RestoreUs;
+        for layout in ["us,de", "de,us", "fr,us"] {
+            let status = std::process::Command::new("setxkbmap")
+                .args(["-layout", layout, "-variant", ",", "-option", ""])
+                .status()
+                .expect("setxkbmap (x11-xkb-utils) is needed for this check");
+            assert!(status.success(), "setxkbmap -layout {layout}");
+            let watcher = Watcher::connect().expect("XKB connection");
+            let reply = watcher
+                .conn
+                .get_property(
+                    false,
+                    watcher.root,
+                    watcher.rules_names,
+                    AtomEnum::STRING,
+                    0,
+                    1024,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            let names = parse_rules_names(&reply.value).expect("layout names");
+            assert_eq!(names.layout.as_deref(), Some(layout));
+            for group in 0..2 {
+                let verdict = watcher.names_match_server(&names, group).unwrap();
+                let Some(mismatches) = verdict else {
+                    panic!("{layout} group {group} verifies against the server");
+                };
+                // Only French AltGr letters whose automatic type differs.
+                assert!(
+                    mismatches.iter().all(|mismatch| mismatch.level3),
+                    "{layout} group {group}: {mismatches:?}"
+                );
+            }
+        }
     }
 
     #[test]
