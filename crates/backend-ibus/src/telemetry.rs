@@ -117,12 +117,13 @@ pub struct IbusFieldActivity {
     /// emitted expansion from being mistaken for the latest attempt.
     #[serde(default)]
     pub latest_match: IbusLatestMatch,
-    /// `latest_match` is `Unknown` because a change in the field's state (its
+    /// `latest_match` is `Unknown` as current evidence, not because the
+    /// status predates `latest_match`: a change in the field's state (its
     /// content purpose, or terminal preedit through a reload) made the
-    /// previous outcome evidence about another configuration, not because
-    /// the status predates `latest_match`. Classification then ignores the
-    /// cumulative counters instead of reading them as the latest result.
-    /// Absent (false) in older status. Cleared by the next key.
+    /// previous outcome evidence about another configuration, or the latest
+    /// key was not captured. Classification then ignores the cumulative
+    /// counters instead of reading them as the latest result. Absent
+    /// (false) in older status.
     #[serde(default)]
     pub latest_match_cleared: bool,
     /// Keys passed through untouched because capture was off or sensitive.
@@ -544,7 +545,9 @@ impl IbusTelemetry {
             } else {
                 IbusLatestMatch::Unknown
             };
-            field.latest_match_cleared = false;
+            // An uncaptured key's Unknown is what this engine knows now (for
+            // example a terminal after a reload turned terminal preedit off).
+            field.latest_match_cleared = !captured;
             field.last_refusal = None;
         });
     }
@@ -1031,6 +1034,20 @@ mod tests {
         );
         assert_eq!(
             TerminalFieldState::of(&off),
+            Some(TerminalFieldState::PreeditOff)
+        );
+
+        // The next key there is not captured (terminal preedit is off and
+        // a terminal shares no surrounding text): still not the old
+        // expansion.
+        telemetry.key(field, false);
+        let typed_again = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_ne!(
+            IbusFieldVerdict::of(&typed_again),
+            IbusFieldVerdict::OutputEmittedUnverified
+        );
+        assert_eq!(
+            TerminalFieldState::of(&typed_again),
             Some(TerminalFieldState::PreeditOff)
         );
 
