@@ -3,6 +3,8 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-e2e-results.XXXXXX")
+# e2e-lib.sh assigns work when sourced; keep the root under its own name.
+root=$work
 trap 'rm -rf "$work"' EXIT INT TERM
 
 export E2E_BIN=/bin/true
@@ -39,7 +41,7 @@ printf '%s\n' 'e2e scenario results survive expected nonzero statuses'
 session_case() {
     case_name=$1
     ending=$2
-    case_work="$work/session-$case_name"
+    case_work="$root/session-$case_name"
     mkdir -p "$case_work"
     cat >"$case_work/session.sh" <<SESSION
 #!/bin/sh
@@ -67,22 +69,22 @@ SESSION
 
 # A failing scenario is an ordinary result, not an incomplete run.
 [ "$(session_case scenario-fails 'return 1')" = 0 ]
-grep -Fx 'fail second ' "$work/session-scenario-fails/results.txt" >/dev/null
+grep -Fx 'fail second ' "$root/session-scenario-fails/results.txt" >/dev/null
 # The session exits in the middle of a scenario: two passes, no third.
 [ "$(session_case session-exits 'exit 1')" = 2 ]
-grep -F 'the session exited with status 1' "$work/session-session-exits/validate.err" >/dev/null
-grep -Fx 'pass first first passed' "$work/session-session-exits/validate.err" >/dev/null
+grep -F 'the session exited with status 1' "$root/session-session-exits/validate.err" >/dev/null
+grep -Fx 'pass first first passed' "$root/session-session-exits/validate.err" >/dev/null
 # The session is killed by a signal (a crashed shell reports 128+n).
 [ "$(session_case session-crashes 'kill -SEGV $$')" = 2 ]
 # KWin's runner cannot see the session's status: the missing completion
 # marker alone must reject it.
 [ "$(session_case marker-missing 'exit 1' ignore-status)" = 2 ]
-grep -F 'ended before it finished its scenarios' "$work/session-marker-missing/validate.err" >/dev/null
+grep -F 'ended before it finished its scenarios' "$root/session-marker-missing/validate.err" >/dev/null
 [ "$(session_case clean-ignore-status 'true' ignore-status)" = 0 ]
 
 # A complete-looking run with a scenario result missing or duplicated is
 # also rejected.
-partial="$work/partial"
+partial="$root/partial"
 mkdir -p "$partial"
 printf '%s\n' first second >"$partial/results.txt.expected"
 : >"$partial/results.txt.complete"
