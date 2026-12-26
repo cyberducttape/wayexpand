@@ -11,6 +11,10 @@ All notable changes to WayExpand are documented here.
   flipped both views, it stayed inverted for the session. With
   `propagate_case`, typing `;sig` with Caps Lock visibly off could produce
   `SIGNATURE`. Keypad digits with Num Lock on were not recognized either.
+  Each lock comes from whichever keyboard has its LED, so a numeric keypad
+  supplies Num Lock beside a laptop keyboard without one. A lock whose LED
+  could not be read is read again at the next layout change or when a
+  keyboard with that LED lit is connected.
 - X11 layout verification now also checks the X server's key types. Before
   typing, WayExpand compared the server's symbols and modifier maps with the
   layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select

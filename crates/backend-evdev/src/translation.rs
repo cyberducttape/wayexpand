@@ -185,18 +185,26 @@ impl EvdevSource {
             }
         };
 
-        // A device's first state takes its locks from the device's own LEDs;
-        // later states keep the locks tracked from its key events.
-        let leds = self
+        // A device's first state takes its locks from the device's own LEDs,
+        // or for a lock it has no LED for (a laptop keyboard without Num
+        // Lock, a keypad without Caps Lock) from the other keyboards'; later
+        // states keep the locks tracked from its key events.
+        let own = self
             .devices
             .get(device_index)
-            .and_then(|device| device.lock_leds());
+            .map(|device| device.lock_leds())
+            .unwrap_or_default();
+        let others = resolve_lock_leds(&self.devices);
+        let leds = device::LockLeds {
+            caps: own.caps.or(others.caps),
+            num: own.num.or(others.num),
+        };
         let layout = &mut self.device_layout_states[device_index];
         let locked_modifiers = match layout.state.as_ref() {
             Some(state) => {
                 state.serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED)
             }
-            None => locked_mods_from_leds(&keymap, leds),
+            None => apply_lock_leds(&keymap, 0, leds, &mut SeededLocks::default(), false),
         };
         let mut state = State::new(keymap);
         state.update_mask(0, 0, locked_modifiers, 0, 0, snapshot.group as usize);
@@ -246,6 +254,43 @@ impl EvdevSource {
         self.layout_available
     }
 
+    /// After keyboards connect, take a lock the shared state does not know
+    /// yet from a lit LED, for example when the keyboards present at startup
+    /// had no lock LEDs or could not be read. Per-device states read their
+    /// own keyboard's LEDs when first built.
+    pub(super) fn seed_locks_from_connected_keyboards(&mut self) {
+        use xkbcommon_rs::xkb_state::StateComponent;
+        if self.layout_provider.has_device_specific_snapshots() || !self.layout_available {
+            return;
+        }
+        let leds = resolve_lock_leds(&self.devices);
+        let tracked = self.state.serialize_mods(StateComponent::MODS_LOCKED);
+        let locked = apply_lock_leds(
+            self.state.get_keymap(),
+            tracked,
+            leds,
+            &mut self.seeded_locks,
+            true,
+        );
+        if locked != tracked {
+            let depressed = self.state.serialize_mods(StateComponent::MODS_DEPRESSED);
+            let latched = self.state.serialize_mods(StateComponent::MODS_LATCHED);
+            let base_group = self
+                .state
+                .serialize_layout(StateComponent::LAYOUT_DEPRESSED);
+            let latched_group = self.state.serialize_layout(StateComponent::LAYOUT_LATCHED);
+            let locked_group = self.state.serialize_layout(StateComponent::LAYOUT_LOCKED);
+            self.state.update_mask(
+                depressed,
+                latched,
+                locked,
+                base_group,
+                latched_group,
+                locked_group,
+            );
+        }
+    }
+
     pub(super) fn refresh_layout(&mut self) -> bool {
         let Some(snapshot) = self.layout_provider.snapshot() else {
             if self.layout_available {
@@ -276,16 +321,15 @@ impl EvdevSource {
                 return false;
             }
         };
-        let locked_modifiers = if self.locks_seeded {
-            self.state
-                .serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED)
-        } else {
-            // The first trusted layout: a Caps Lock or Num Lock already on
-            // produced no key event, so take the locks from the LEDs.
-            self.locks_seeded = true;
-            let leds = self.devices.iter().find_map(|device| device.lock_leds());
-            locked_mods_from_leds(&keymap, leds)
-        };
+        // A Caps Lock or Num Lock already on produced no key event, so a
+        // lock not yet known is taken from the LEDs; a known one keeps the
+        // state tracked from key events.
+        let tracked = self
+            .state
+            .serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED);
+        let leds = resolve_lock_leds(&self.devices);
+        let locked_modifiers =
+            apply_lock_leds(&keymap, tracked, leds, &mut self.seeded_locks, false);
         self.state = State::new(keymap);
         self.state
             .update_mask(0, 0, locked_modifiers, 0, 0, snapshot.group as usize);
@@ -325,20 +369,73 @@ impl EvdevSource {
     }
 }
 
-/// The locked-modifier mask for `keymap` that lock LEDs report: Caps Lock
-/// is the `Lock` modifier, Num Lock the `Mod2` it is bound to in standard
-/// keymaps. Without LEDs nothing is locked, as before.
-pub(super) fn locked_mods_from_leds(keymap: &Keymap, leds: Option<device::LockLeds>) -> u32 {
-    let Some(leds) = leds else {
-        return 0;
-    };
-    let mut mask = 0;
-    for (lit, name) in [(leds.caps, "Lock"), (leds.num, "Mod2")] {
-        if let Some(index) = lit.then(|| keymap.mod_get_index(name)).flatten() {
-            mask |= 1u32.checked_shl(index as u32).unwrap_or(0);
+/// Which locks of the shared state have been taken from keyboard LEDs.
+/// Each is read once: a later read could see an LED the compositor has not
+/// yet updated for a lock key the user just pressed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeededLocks {
+    caps: bool,
+    num: bool,
+}
+
+/// Each lock across the keyboards that report it. The compositor keeps
+/// keyboard LEDs in step, so a disagreement means one has not been updated
+/// yet, typically a keyboard just connected with its LEDs still off; a lit
+/// LED is the compositor's own doing, so it wins.
+pub(super) fn resolve_lock_leds(
+    devices: &[Box<dyn device::KeyboardDeviceAccess>],
+) -> device::LockLeds {
+    fn merge(known: Option<bool>, read: Option<bool>) -> Option<bool> {
+        match (known, read) {
+            (Some(known), Some(read)) => Some(known || read),
+            (known, read) => known.or(read),
         }
     }
-    mask
+    devices
+        .iter()
+        .fold(device::LockLeds::default(), |resolved, device| {
+            let leds = device.lock_leds();
+            device::LockLeds {
+                caps: merge(resolved.caps, leds.caps),
+                num: merge(resolved.num, leds.num),
+            }
+        })
+}
+
+/// `locked` with each not-yet-seeded lock that `leds` knows set from it,
+/// marking it seeded: Caps Lock is the `Lock` modifier, Num Lock the `Mod2`
+/// it is bound to in standard keymaps. A lock `leds` does not know keeps its
+/// tracked state and stays unseeded, to be read at the next layout change
+/// or keyboard connection. With `lit_only`, only a lit LED seeds: an unlit
+/// one on a keyboard just connected may not have been synced yet.
+pub(super) fn apply_lock_leds(
+    keymap: &Keymap,
+    mut locked: u32,
+    leds: device::LockLeds,
+    seeded: &mut SeededLocks,
+    lit_only: bool,
+) -> u32 {
+    for (led, name, done) in [
+        (leds.caps, "Lock", &mut seeded.caps),
+        (leds.num, "Mod2", &mut seeded.num),
+    ] {
+        let Some(lit) = led.filter(|lit| !*done && (*lit || !lit_only)) else {
+            continue;
+        };
+        *done = true;
+        let Some(bit) = keymap
+            .mod_get_index(name)
+            .and_then(|index| 1u32.checked_shl(index as u32))
+        else {
+            continue;
+        };
+        if lit {
+            locked |= bit;
+        } else {
+            locked &= !bit;
+        }
+    }
+    locked
 }
 
 /// Compile a snapshot's keymap: the compositor's own keymap text when it

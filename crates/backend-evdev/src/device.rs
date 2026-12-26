@@ -21,18 +21,18 @@ pub(super) trait KeyboardDeviceAccess: Send {
         false
     }
     /// The Caps Lock and Num Lock LEDs, which the compositor keeps in step
-    /// with its lock state. `None` when the device has no such LEDs or they
-    /// cannot be read.
-    fn lock_leds(&self) -> Option<LockLeds> {
-        None
+    /// with its lock state. Each lock is `None` when the device has no such
+    /// LED or the LEDs cannot be read.
+    fn lock_leds(&self) -> LockLeds {
+        LockLeds::default()
     }
 }
 
-/// Lock LED state read from a keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lock LED state read from a keyboard; `None` where it is unknown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LockLeds {
-    pub caps: bool,
-    pub num: bool,
+    pub caps: Option<bool>,
+    pub num: Option<bool>,
 }
 
 pub struct KeyboardDevice {
@@ -103,17 +103,23 @@ impl KeyboardDeviceAccess for KeyboardDevice {
         KeyboardDevice::fetch_events(self, events)
     }
 
-    fn lock_leds(&self) -> Option<LockLeds> {
-        let supported = self.device.supported_leds()?;
-        if !supported.contains(evdev::LedCode::LED_CAPSL) {
-            return None;
+    fn lock_leds(&self) -> LockLeds {
+        let Some(supported) = self.device.supported_leds() else {
+            return LockLeds::default();
+        };
+        let has_caps = supported.contains(evdev::LedCode::LED_CAPSL);
+        let has_num = supported.contains(evdev::LedCode::LED_NUML);
+        if !has_caps && !has_num {
+            return LockLeds::default();
         }
-        let lit = self.device.get_led_state().ok()?;
-        Some(LockLeds {
-            caps: lit.contains(evdev::LedCode::LED_CAPSL),
-            num: supported.contains(evdev::LedCode::LED_NUML)
-                && lit.contains(evdev::LedCode::LED_NUML),
-        })
+        // A failed read leaves both unknown, to be read again later.
+        let Ok(lit) = self.device.get_led_state() else {
+            return LockLeds::default();
+        };
+        LockLeds {
+            caps: has_caps.then(|| lit.contains(evdev::LedCode::LED_CAPSL)),
+            num: has_num.then(|| lit.contains(evdev::LedCode::LED_NUML)),
+        }
     }
 }
 

@@ -319,10 +319,10 @@ pub struct EvdevSource {
     state: State,
     layout_provider: Box<dyn KeyboardLayoutProvider>,
     device_layout_states: Vec<DeviceLayoutState>,
-    /// Whether the shared state's locked modifiers have been taken from the
-    /// keyboard LEDs. Locks are tracked from key events afterwards, but a
-    /// Caps Lock or Num Lock already on at startup produced no event.
-    locks_seeded: bool,
+    /// Which of the shared state's locks have been taken from keyboard LEDs.
+    /// Locks are tracked from key events afterwards, but a Caps Lock or Num
+    /// Lock already on at startup produced no event.
+    seeded_locks: translation::SeededLocks,
     layout_generation: Option<u64>,
     layout_available: bool,
     raw_key_events_total: u64,
@@ -434,7 +434,7 @@ impl EvdevSource {
             device_layout_states: (0..device_count)
                 .map(|_| DeviceLayoutState::default())
                 .collect(),
-            locks_seeded: false,
+            seeded_locks: Default::default(),
             layout_generation: None,
             layout_available: false,
             raw_key_events_total: 0,
