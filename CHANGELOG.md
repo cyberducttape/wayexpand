@@ -13,6 +13,11 @@ All notable changes to WayExpand are documented here.
     and through its Wayland module, and a new check that the terminal gets
     the trigger unchanged when terminal preedit is off. Without it, those
     checks are still skipped when GTK 4 VTE introspection data is missing.
+    The standalone `WX_GNOME_E2E_ONLY=vte-probe` mode applies the same rule
+    and exits nonzero on any failure. Terminal bytes are compared exactly,
+    so a stray trailing newline fails. The preedit-off case waits for the
+    IBus engine to report the new configuration generation in every
+    context, runs once, and requires that the engine saw the typed keys.
 
 - `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
   both in the first session and again after the simulated logout and login.

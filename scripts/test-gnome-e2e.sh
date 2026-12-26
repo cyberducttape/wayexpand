@@ -568,7 +568,7 @@ run_vte_probe() {
         probe_im=${probe_run%%:*}
         probe_case="vte-wayexpand-$probe_im-${probe_run#*:}"
         run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im"
-        if [ "$(cat "$E2E_WORK/vte-bytes-$probe_case" 2>/dev/null)" = expanded ]; then
+        if vte_received_exactly "$probe_case" expanded; then
             log "pass gnome-$probe_case the terminal received only the replacement"
         else
             log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
@@ -578,40 +578,84 @@ run_vte_probe() {
     run_vte_preedit_off_cases
 }
 
+# The IBus engine's published configuration generation and key count, from
+# its status file: "GENERATION OUTCOME MISMATCHES KEYS".
+ibus_engine_config_state() {
+    python3 -I - "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" <<'PY' 2>/dev/null
+import json, sys
+status = json.load(open(sys.argv[1]))
+print(status.get("config_generation", 0), status.get("config_reload_outcome", ""),
+      status.get("config_generation_mismatches", 0), status.get("totals", {}).get("keys", 0))
+PY
+}
+
+# Write CONFIG over the live configuration, then wait until the IBus engine
+# has applied a generation newer than the one before, in every context.
+apply_ibus_config() {
+    vte_config="$XDG_CONFIG_HOME/wayexpand/expansions.toml"
+    before=$(ibus_engine_config_state | cut -d' ' -f1)
+    if [ -z "$before" ]; then
+        log "fail gnome-vte-config-reload the IBus engine publishes no configuration generation"
+        return 1
+    fi
+    cp "$1" "$vte_config.tmp"
+    chmod 0600 "$vte_config.tmp"
+    mv "$vte_config.tmp" "$vte_config"
+    tries=200
+    while :; do
+        set -- $(ibus_engine_config_state)
+        if [ "${1:-0}" -gt "$before" ] && [ "${2:-}" = applied ] && [ "${3:-1}" -eq 0 ]; then
+            return 0
+        fi
+        tries=$((tries - 1))
+        if [ "$tries" -le 0 ]; then
+            log "fail gnome-vte-config-reload the IBus engine did not apply the new configuration (before=$before now=${1:-?} outcome=${2:-?} mismatches=${3:-?})"
+            return 1
+        fi
+        sleep 0.05
+    done
+}
+
 # With ibus_terminal_preedit off, a terminal must receive the typed trigger
-# unchanged: no held characters, no partial replacement. The engine reloads
-# the configuration on change; a case that still shows the replacement ran
-# before the reload and is repeated.
+# unchanged: no held characters, no partial replacement. The case runs once,
+# after the engine confirmed the new configuration, and must have seen the
+# keys, so unchanged text cannot come from an engine that received nothing.
 run_vte_preedit_off_cases() {
     vte_config="$XDG_CONFIG_HOME/wayexpand/expansions.toml"
     cp "$vte_config" "$E2E_WORK/expansions-preedit-on.toml"
     sed 's/^ibus_terminal_preedit = true$/ibus_terminal_preedit = false/' \
-        "$E2E_WORK/expansions-preedit-on.toml" >"$vte_config.tmp"
-    chmod 0600 "$vte_config.tmp"
-    mv "$vte_config.tmp" "$vte_config"
-    for probe_im in ibus wayland; do
-        probe_case="vte-preedit-off-$probe_im"
-        attempt=1
-        while :; do
+        "$E2E_WORK/expansions-preedit-on.toml" >"$E2E_WORK/expansions-preedit-off.toml"
+    if ! grep -qx 'ibus_terminal_preedit = false' "$E2E_WORK/expansions-preedit-off.toml"; then
+        log "fail gnome-vte-config-reload the test configuration has no ibus_terminal_preedit line"
+        return 0
+    fi
+    if apply_ibus_config "$E2E_WORK/expansions-preedit-off.toml"; then
+        for probe_im in ibus wayland; do
+            probe_case="vte-preedit-off-$probe_im"
+            keys_before=$(ibus_engine_config_state | cut -d' ' -f4)
             run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im"
-            received=$(cat "$E2E_WORK/vte-bytes-$probe_case" 2>/dev/null || true)
-            if [ "$received" = expanded ] && [ "$attempt" -lt 5 ]; then
-                attempt=$((attempt + 1))
-                sleep 1
-                continue
+            keys_after=$(ibus_engine_config_state | cut -d' ' -f4)
+            if [ "${keys_after:-0}" -le "${keys_before:-0}" ]; then
+                log "fail gnome-$probe_case the IBus engine saw none of the typed keys"
+            elif vte_received_exactly "$probe_case" ';e2e'; then
+                log "pass gnome-$probe_case the terminal received the trigger unchanged"
+            else
+                log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+                tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
             fi
-            break
         done
-        if [ "$received" = ';e2e' ]; then
-            log "pass gnome-$probe_case the terminal received the trigger unchanged"
-        else
-            log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
-            tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
-        fi
-    done
-    cp "$E2E_WORK/expansions-preedit-on.toml" "$vte_config.tmp"
-    chmod 0600 "$vte_config.tmp"
-    mv "$vte_config.tmp" "$vte_config"
+    fi
+    apply_ibus_config "$E2E_WORK/expansions-preedit-on.toml" || true
+}
+
+# Whether a VTE case's fixture finished and the terminal received exactly
+# EXPECTED: byte for byte, so a trailing newline (which would run a command),
+# NUL or other control byte fails. Command substitution would drop trailing
+# newlines.
+vte_received_exactly() {
+    grep -q '^probe-result' "$E2E_WORK/vte-probe-$1.log" 2>/dev/null || return 1
+    printf '%s' "$2" >"$E2E_WORK/vte-expected-$1"
+    cmp -s "$E2E_WORK/vte-expected-$1" "$E2E_WORK/vte-bytes-$1"
 }
 
 # Open the VTE fixture with GTK's IBus module or its Wayland module (GNOME's
@@ -622,7 +666,9 @@ run_vte_case() {
     app_id=$3
     marker="$E2E_WORK/vte-focused-$vte_case"
     ready_marker="$E2E_WORK/vte-ready-$vte_case"
-    rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$vte_case"
+    # Never read a previous attempt's bytes or verdict.
+    rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$vte_case" \
+        "$E2E_WORK/vte-bytes-$vte_case" "$E2E_WORK/vte-probe-$vte_case.log"
     set --
     if [ "$vte_im" = ibus ]; then
         set -- IBUS_ADDRESS="$(ibus address)"
@@ -2025,8 +2071,29 @@ env -i \
 cat "$runtime_version_result_file" >>"$work/results.txt"
 
 cat "$work/results.txt"
+# One definition of the required VTE checks for both modes.
+vte_required_checks='gnome-vte-wayexpand-ibus gnome-vte-wayexpand-wayland gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland'
+first_missing_check() {
+    for check in "$@"; do
+        if ! grep -F "pass $check" "$work/results.txt" >/dev/null; then
+            printf '%s' "$check"
+            return 0
+        fi
+    done
+}
 if [ -n "$only" ]; then
-    exit "$status"
+    # The standalone probe fails like the full suite: any failure, and under
+    # E2E_REQUIRE_VTE=1 any required check that did not pass.
+    missing_check=
+    if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
+        # shellcheck disable=SC2086
+        missing_check=$(first_missing_check $vte_required_checks)
+    fi
+    if [ "$status" -ne 0 ] || grep -q '^fail' "$work/results.txt" || [ -n "$missing_check" ]; then
+        printf 'GNOME VTE probe FAILED%s\n' "${missing_check:+: missing checkpoint=$missing_check}" >&2
+        exit 1
+    fi
+    exit 0
 fi
 # Surface the VTE probe's measurements in the CI summary.
 grep '^probe gnome-vte' "$work/results.txt" | while IFS= read -r probe_line; do
@@ -2035,7 +2102,7 @@ done
 expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active engine-identity deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login engine-identity-after-login gnome-gtk-after-login'
 if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
     # Terminal coverage must not disappear with a missing dependency.
-    expected_checks="$expected_checks gnome-vte-wayexpand-ibus gnome-vte-wayexpand-wayland gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland"
+    expected_checks="$expected_checks $vte_required_checks"
 fi
 missing_check=
 for check in $expected_checks; do
