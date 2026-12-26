@@ -348,4 +348,26 @@ impl Strings {
             }
         }
     }
+
+    pub fn ibus_terminal_preedit_label(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Expand in terminals through IBus (experimental)",
+            Language::German => "In Terminals über IBus erweitern (experimentell)",
+            Language::Indonesian => "Ekspansi di terminal melalui IBus (eksperimental)",
+        }
+    }
+
+    pub fn ibus_terminal_preedit_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Off by default. On the IBus route (GNOME, KDE with IBus), terminals that report themselves as terminals (GNOME Terminal, Ptyxis and other VTE terminals) give WayExpand no text before the cursor, so snippets do not expand there. When enabled, a possible trigger is shown underlined at the cursor and sent only once it is complete or ruled out, so nothing has to be deleted. Typed characters are shown even at a password prompt that does not echo, up to the length of your longest trigger. Regular-expression triggers never match in terminals."
+            }
+            Language::German => {
+                "Standardmäßig aus. Auf dem IBus-Weg (GNOME, KDE mit IBus) geben Terminals, die sich als Terminal melden (GNOME Terminal, Ptyxis und andere VTE-Terminals), WayExpand keinen Text vor dem Cursor, daher werden Snippets dort nicht erweitert. Wenn aktiviert, wird ein möglicher Auslöser unterstrichen am Cursor angezeigt und erst gesendet, wenn er vollständig oder ausgeschlossen ist; so muss nichts gelöscht werden. Getippte Zeichen werden auch bei einer Passwortabfrage ohne Echo angezeigt, höchstens so lang wie Ihr längster Auslöser. Auslöser mit regulären Ausdrücken greifen in Terminals nie."
+            }
+            Language::Indonesian => {
+                "Nonaktif secara default. Pada jalur IBus (GNOME, KDE dengan IBus), terminal yang melaporkan dirinya sebagai terminal (GNOME Terminal, Ptyxis, dan terminal VTE lainnya) tidak memberi WayExpand teks sebelum kursor, sehingga snippet tidak berekspansi di sana. Jika diaktifkan, kemungkinan pemicu ditampilkan bergaris bawah di kursor dan baru dikirim setelah lengkap atau dipastikan bukan pemicu, sehingga tidak ada yang perlu dihapus. Karakter yang diketik tetap ditampilkan bahkan pada prompt kata sandi tanpa gema, paling panjang sepanjang pemicu terpanjang Anda. Pemicu ekspresi reguler tidak pernah cocok di terminal."
+            }
+        }
+    }
 }

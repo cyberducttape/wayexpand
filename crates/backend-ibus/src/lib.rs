@@ -428,8 +428,10 @@ impl IbusEngineAdapter {
         let sensitive = self
             .content_type
             .is_none_or(|(purpose, hints)| content_type_is_sensitive(purpose, hints));
-        if self.content_type.is_some() {
+        if let Some((purpose, _)) = self.content_type {
             self.note(|telemetry, field| telemetry.content_type(field, sensitive));
+            let terminal = purpose == IBUS_INPUT_PURPOSE_TERMINAL;
+            self.note(|telemetry, field| telemetry.terminal_purpose(field, terminal));
         }
         if sensitive {
             // Never keep a sensitive field's text.
@@ -3353,6 +3355,33 @@ mod terminal_preedit_tests {
             self.sent.push_str(&std::mem::take(&mut self.preedit));
             adapter.reset();
         }
+    }
+
+    /// Diagnostics tell a terminal apart from a broken route only if the
+    /// engine records the terminal input purpose (WX-1226-05).
+    #[test]
+    fn telemetry_records_whether_the_field_is_a_terminal() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n").unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        let status = telemetry.snapshot();
+        let field = status.recent_fields.last().unwrap();
+        assert!(field.terminal_purpose);
+        assert_eq!(field.content_type, telemetry::IbusContentTypeState::Normal);
+
+        adapter.set_content_type(0, 0);
+        assert!(
+            !telemetry
+                .snapshot()
+                .recent_fields
+                .last()
+                .unwrap()
+                .terminal_purpose
+        );
     }
 
     fn terminal_adapter(toml: &str, capabilities: u32) -> IbusEngineAdapter {

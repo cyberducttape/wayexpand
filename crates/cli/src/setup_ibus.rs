@@ -3667,7 +3667,21 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         );
     }
     transaction.commit()?;
+    let preedit_enabled = Config::load_versioned(default_config_path())
+        .is_ok_and(|loaded| loaded.config.settings.ibus_terminal_preedit);
+    if let Some(note) = terminal_expansion_note(preedit_enabled) {
+        println!("{note}");
+    }
     Ok(())
+}
+
+/// The optional terminal step after IBus setup. Without it a new user sees
+/// expansion work in an editor and not in their terminal, and cannot tell an
+/// unsupported application from a failed installation.
+fn terminal_expansion_note(preedit_enabled: bool) -> Option<&'static str> {
+    (!preedit_enabled).then_some(
+        "Optional, terminals: GNOME Terminal, Ptyxis and other VTE terminals give IBus no text before the cursor, so WayExpand does not expand there by default. To try experimental terminal support, turn on \"Expand in terminals through IBus\" in WayExpand's settings, or set `ibus_terminal_preedit = true` under `[settings]`. If a snippet does not expand somewhere, `wayexpand why` tells an unsupported application apart from a setup problem.",
+    )
 }
 
 /// Until IBus and evdev share an acknowledged runtime ownership protocol,
@@ -3740,6 +3754,15 @@ fn setup_route_failure_problem_id(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn setup_offers_terminal_support_only_while_it_is_off() {
+        let note = terminal_expansion_note(false).unwrap();
+        assert!(note.contains("ibus_terminal_preedit = true"));
+        assert!(note.contains("Expand in terminals through IBus"));
+        assert!(note.contains("wayexpand why"));
+        assert_eq!(terminal_expansion_note(true), None);
+    }
 
     #[test]
     fn evdev_output_drop_in_scopes_backend_and_clears_stale_choices() {

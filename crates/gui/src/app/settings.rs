@@ -141,6 +141,11 @@ impl GuiApp {
             &self.config_document,
             wayexpand_core::SettingKey::RefusalNotifications,
         );
+        self.settings_ibus_terminal_preedit = self.config.settings.ibus_terminal_preedit;
+        self.settings_ibus_terminal_preedit_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::IbusTerminalPreedit,
+        );
         self.settings_raw_capture_apps = self.config.settings.raw_capture_apps.join("\n");
         self.settings_raw_capture_apps_inherit = !setting_is_explicit(
             &self.config_document,
@@ -284,6 +289,7 @@ impl GuiApp {
         candidate.settings.terminal_paste_allow_multiline_typing =
             self.settings_terminal_paste_allow_multiline_typing;
         candidate.settings.refusal_notifications = self.settings_refusal_notifications;
+        candidate.settings.ibus_terminal_preedit = self.settings_ibus_terminal_preedit;
         let raw_capture_apps = self
             .settings_raw_capture_apps
             .lines()
@@ -342,6 +348,11 @@ impl GuiApp {
                 wayexpand_core::SettingKey::RefusalNotifications,
                 self.settings_refusal_notifications_inherit,
                 toml::Value::Boolean(self.settings_refusal_notifications),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::IbusTerminalPreedit,
+                self.settings_ibus_terminal_preedit_inherit,
+                toml::Value::Boolean(self.settings_ibus_terminal_preedit),
             ),
             setting_preference_mutation(
                 wayexpand_core::SettingKey::RawCaptureApps,
@@ -814,6 +825,29 @@ impl GuiApp {
         ui.add(
             egui::Label::new(
                 RichText::new(self.strings.terminal_paste_multiline_typing_help())
+                    .small()
+                    .color(palette.danger),
+            )
+            .wrap(),
+        );
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.settings_ibus_terminal_preedit_inherit,
+                self.strings.compatibility_inherit_option(),
+            );
+            ui.add_enabled(
+                !self.settings_ibus_terminal_preedit_inherit,
+                egui::Checkbox::new(
+                    &mut self.settings_ibus_terminal_preedit,
+                    self.strings.ibus_terminal_preedit_label(),
+                ),
+            );
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(self.strings.ibus_terminal_preedit_help())
                     .small()
                     .color(palette.danger),
             )

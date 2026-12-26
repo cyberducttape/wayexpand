@@ -78,7 +78,12 @@ the cursor, so the IBus engine normally refuses to replace there. With
 ibus_terminal_preedit = true
 ```
 
-the engine expands in fields that report the terminal input purpose. A
+(or "Expand in terminals through IBus (experimental)" in the GUI's
+settings) the engine expands in fields that report the terminal input
+purpose. While it is off, `wayexpand why` reports a terminal that refused
+replacement as `terminal_preedit_off` (the terminal's limit, not a broken
+installation), and `wayexpand setup --backend ibus` mentions this optional
+step when it finishes. A
 possible trigger is held as preedit, drawn at the cursor but not yet sent to
 the terminal, and then committed either as the replacement or unchanged. The
 trigger never reaches the terminal, so nothing has to be deleted. Any key the
