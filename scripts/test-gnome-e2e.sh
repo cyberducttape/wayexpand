@@ -656,13 +656,14 @@ run_vte_probe() {
 }
 
 # The IBus engine's published configuration generation and key count, from
-# its status file: "GENERATION OUTCOME MISMATCHES KEYS".
+# its status file: "GENERATION OUTCOME MISMATCHES KEYS REQUESTED".
 ibus_engine_config_state() {
     python3 -I - "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" <<'PY' 2>/dev/null
 import json, sys
 status = json.load(open(sys.argv[1]))
 print(status.get("config_generation", 0), status.get("config_reload_outcome", ""),
-      status.get("config_generation_mismatches", 0), status.get("totals", {}).get("keys", 0))
+      status.get("config_generation_mismatches", 0), status.get("totals", {}).get("keys", 0),
+      status.get("config_generation_requested", 0))
 PY
 }
 
@@ -681,12 +682,17 @@ apply_ibus_config() {
     tries=200
     while :; do
         set -- $(ibus_engine_config_state)
-        if [ "${1:-0}" -gt "$before" ] && [ "${2:-}" = applied ] && [ "${3:-1}" -eq 0 ]; then
-            return 0
+        # A later wakeup that finds nothing new reports "unchanged" with the
+        # effective generation; it is only published while the last attempt
+        # succeeded, so with the requested generation in effect it counts.
+        if [ "${1:-0}" -gt "$before" ] && [ "${1:-0}" -eq "${5:--1}" ] && [ "${3:-1}" -eq 0 ]; then
+            case "${2:-}" in
+                applied | unchanged) return 0 ;;
+            esac
         fi
         tries=$((tries - 1))
         if [ "$tries" -le 0 ]; then
-            log "fail gnome-vte-config-reload the IBus engine did not apply the new configuration (before=$before now=${1:-?} outcome=${2:-?} mismatches=${3:-?})"
+            log "fail gnome-vte-config-reload the IBus engine did not apply the new configuration (before=$before now=${1:-?} requested=${5:-?} outcome=${2:-?} mismatches=${3:-?})"
             return 1
         fi
         sleep 0.05
