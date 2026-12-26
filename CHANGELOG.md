@@ -9,7 +9,10 @@ All notable changes to WayExpand are documented here.
   left the earlier refusal (recorded with the option off) on the field, so
   `wayexpand why` and the GUI reported `terminal_replacement_refused`, as if
   terminal support had failed. A change in a field's terminal state now
-  clears its previous key outcome. And with terminal support off, a trigger
+  clears its previous key outcome, and an earlier expansion in the same
+  field no longer stands in for it (that fallback is kept only for status
+  written by older engines), so turning terminal support off after an
+  expansion is reported too. And with terminal support off, a trigger
   that did not match no longer sends you to check the snippet: no trigger
   can be replaced in a terminal until the option is on, so both `wayexpand
   why` and the GUI say that first. With it on, a non-matching trigger still
