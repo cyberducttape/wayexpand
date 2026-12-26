@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand ibus status` no longer loses a context mismatch. Every
+  30-second configuration check that found nothing new reset the IBus
+  engine's count of contexts using an outdated configuration to zero, so
+  the `config-generation` check could pass while a context still ran an
+  old configuration. An unchanged check now keeps the count.
 - X11 layout verification now also checks the X server's key types. Before
   typing, WayExpand compared the server's symbols and modifier maps with the
   layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select
