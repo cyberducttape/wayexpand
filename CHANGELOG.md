@@ -4,6 +4,38 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- End-to-end test integrity:
+  - The compositor test runners now also reject a session that recorded no
+    planned scenarios. Before, results plus a completion marker were enough
+    to pass when the plan was missing or empty.
+  - `E2E_REQUIRE_VTE=1` makes `scripts/test-gnome-e2e.sh` fail unless its
+    VTE terminal checks ran and passed: expansion through GTK's IBus module
+    and through its Wayland module, and a new check that the terminal gets
+    the trigger unchanged when terminal preedit is off. Without it, those
+    checks are still skipped when GTK 4 VTE introspection data is missing.
+    The standalone `WX_GNOME_E2E_ONLY=vte-probe` mode applies the same rule
+    and exits nonzero on any failure. Terminal bytes are compared exactly,
+    so a stray trailing newline fails. The preedit-off case waits for the
+    IBus engine to report the new configuration generation in every
+    context, runs once, and requires that the engine saw the typed keys.
+  - The KWin `terminal-paste-shortcut` scenario failed intermittently in CI
+    (Konsole received `^V`). It now confirms its preconditions instead of
+    sleeping: Konsole's recorder is running, the clipboard holds the seeded
+    text (read over ext-data-control, which does not take focus), and a
+    plain key reaches the terminal before the shortcut is sent. A failure
+    reports the received bytes and the clipboard's types.
+  - `scripts/test-e2e-scenario-results.sh` checks that every scenario a
+    session script, suite list or CI runner command names has a
+    `scenario_*` function, so a deleted scenario fails there instead of
+    only as "unknown scenario" in one compositor's run.
+  - Strict VTE mode requires every planned repetition by its exact name;
+    one passing round no longer stands in for the others.
+  - A zero `WX_GNOME_VTE_PROBE_ROUNDS` or `E2E_SPARE_RESTARTS` is rejected
+    instead of passing without running the cases it counts.
+  - The GNOME suite restarts ibus-daemon while a VTE terminal holds part of
+    a trigger, through GTK's IBus module and GNOME's own input method, and
+    requires exactly the typed text afterwards: the held prefix is kept,
+    nothing expands, and typing continues through a new engine process.
 - X11 layout verification now also checks the X server's key types. Before
   typing, WayExpand compared the server's symbols and modifier maps with the
   layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select
