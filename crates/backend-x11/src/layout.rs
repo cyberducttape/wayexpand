@@ -169,13 +169,43 @@ fn run(mut watcher: Watcher, shared: &Shared, stopping: &AtomicBool, mut generat
     }
 }
 
+/// Verification results for one set of layout names, per XKB group.
+#[derive(Default)]
+struct VerifiedGroups(Option<(Names, std::collections::BTreeMap<u32, bool>)>);
+
+impl VerifiedGroups {
+    /// The cached verdict for `names` in `group`, or `verify`'s result,
+    /// which is then cached. New names discard every cached group.
+    fn verdict(
+        &mut self,
+        names: &Names,
+        group: u32,
+        verify: impl FnOnce() -> Result<bool, X11Error>,
+    ) -> Result<bool, X11Error> {
+        if self.0.as_ref().is_none_or(|(cached, _)| cached != names) {
+            self.0 = Some((names.clone(), std::collections::BTreeMap::new()));
+        }
+        let Some((_, groups)) = self.0.as_mut() else {
+            unreachable!("set above");
+        };
+        if let Some(&ok) = groups.get(&group) {
+            return Ok(ok);
+        }
+        let ok = verify()?;
+        groups.insert(group, ok);
+        Ok(ok)
+    }
+}
+
 struct Watcher {
     conn: RustConnection,
     root: Window,
     rules_names: u32,
-    /// Names whose keymap last matched the server, and the result, so a
-    /// group switch does not recompile it.
-    verified: Option<(Names, bool)>,
+    /// Names whose keymap was last checked against the server, and the
+    /// result for each group checked so far. Key types are verified per
+    /// group, so a group switch must not reuse another group's verdict;
+    /// switching back to a checked group does not recompile.
+    verified: VerifiedGroups,
 }
 
 impl Watcher {
@@ -212,7 +242,7 @@ impl Watcher {
             conn,
             root,
             rules_names,
-            verified: None,
+            verified: VerifiedGroups::default(),
         })
     }
 
@@ -237,7 +267,7 @@ impl Watcher {
             Event::XkbStateNotify(event) => event.changed.contains(xkb::StatePart::GROUP_STATE),
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) | Event::MappingNotify(_) => {
                 // The key mapping changed: check the names against it again.
-                self.verified = None;
+                self.verified = VerifiedGroups::default();
                 true
             }
             _ => false,
@@ -278,17 +308,16 @@ impl Watcher {
                 .reply()?
                 .group,
         ));
-        let verified = match &self.verified {
-            Some((verified_names, ok)) if *verified_names == names => *ok,
-            _ => {
-                let ok = self.names_match_server(&names, group)?;
-                if !ok {
-                    tracing::info!("the X server's keymap does not match its layout names; evdev matching is unavailable until they agree");
-                }
-                self.verified = Some((names.clone(), ok));
-                ok
+        let mut cache = std::mem::take(&mut self.verified);
+        let verified = cache.verdict(&names, group, || {
+            let ok = self.names_match_server(&names, group)?;
+            if !ok {
+                tracing::info!(group, "the X server's keymap does not match its layout names for this group; evdev matching is unavailable until they agree");
             }
-        };
+            Ok(ok)
+        });
+        self.verified = cache;
+        let verified = verified?;
         if !verified {
             return Ok(None);
         }
@@ -1081,9 +1110,19 @@ mod tests {
         types: &[xkb::KeyType],
         modmap: &[xkb::KeyModMap],
     ) -> bool {
+        group_types_verify(keymap, 0, maps, types, modmap)
+    }
+
+    fn group_types_verify(
+        keymap: &Keymap,
+        group: usize,
+        maps: &[xkb::KeySymMap],
+        types: &[xkb::KeyType],
+        modmap: &[xkb::KeyModMap],
+    ) -> bool {
         key_types_match(
             keymap,
-            0,
+            group,
             8,
             maps,
             types,
@@ -1106,11 +1145,139 @@ mod tests {
         keycode: usize,
         edit: impl FnOnce(&mut xkb::KeyType),
     ) {
+        retype_group(maps, types, keycode, 0, edit);
+    }
+
+    /// `retype` for one group of the key only.
+    fn retype_group(
+        maps: &mut [xkb::KeySymMap],
+        types: &mut Vec<xkb::KeyType>,
+        keycode: usize,
+        group: usize,
+        edit: impl FnOnce(&mut xkb::KeyType),
+    ) {
         let mapping = &mut maps[keycode - 8];
-        let mut key_type = types[usize::from(mapping.kt_index[0])].clone();
+        let mut key_type = types[usize::from(mapping.kt_index[group])].clone();
         edit(&mut key_type);
         types.push(key_type);
-        mapping.kt_index[0] = u8::try_from(types.len() - 1).unwrap();
+        mapping.kt_index[group] = u8::try_from(types.len() - 1).unwrap();
+    }
+
+    /// Key types are checked for the active group only, so the cached
+    /// verdict must be per group: a switch to an unchecked group checks it,
+    /// one group's failure does not disable another, and new names discard
+    /// everything (WX-1226A-03).
+    #[test]
+    fn layout_verdicts_are_cached_per_group() {
+        let us_de = parse_rules_names(b"evdev\0pc105\0us,de\0\0\0").unwrap();
+        let de_us = parse_rules_names(b"evdev\0pc105\0de,us\0\0\0").unwrap();
+        let mut cache = VerifiedGroups::default();
+        let mut checks = Vec::new();
+        let mut verdict = |cache: &mut VerifiedGroups, names: &Names, group: u32, ok: bool| {
+            cache
+                .verdict(names, group, || {
+                    checks.push(group);
+                    Ok(ok)
+                })
+                .unwrap()
+        };
+        // Group 0 is valid, group 1 deliberately broken.
+        assert!(verdict(&mut cache, &us_de, 0, true));
+        assert!(!verdict(&mut cache, &us_de, 1, false));
+        // Switching back and forth reuses each group's own verdict.
+        for _ in 0..3 {
+            assert!(verdict(&mut cache, &us_de, 0, false));
+            assert!(!verdict(&mut cache, &us_de, 1, true));
+        }
+        // Different names check again from scratch.
+        assert!(verdict(&mut cache, &de_us, 1, true));
+        assert!(verdict(&mut cache, &de_us, 0, true));
+        assert_eq!(checks, [0, 1, 1, 0]);
+
+        // A failed check is not cached.
+        let mut cache = VerifiedGroups::default();
+        assert!(cache
+            .verdict(&us_de, 0, || Err(X11Error::Protocol("gone".into())))
+            .is_err());
+        assert!(cache.verdict(&us_de, 0, || Ok(true)).unwrap());
+    }
+
+    /// Multi-layout keymaps: each group's key types are verified on their
+    /// own, and AltGr characters of the German group (@, €, \\) need its
+    /// Level3 selection (WX-1226A-03).
+    #[test]
+    fn each_group_of_a_two_layout_keymap_verifies_its_own_key_types() {
+        // <AD01> q/@, <AD03> e/€, <AE11> ß/\\ on the German layout.
+        let altgr_keys = [(24, 0x40), (26, 0x20ac), (20, 0x5c)];
+        for (layout, de_group) in [
+            (&b"evdev\0pc105\0us,de\0\0\0"[..], 1),
+            (&b"evdev\0pc105\0de,us\0\0\0"[..], 0),
+        ] {
+            let names = parse_rules_names(layout).unwrap();
+            let Some(keymap) = compile(&names) else {
+                return;
+            };
+            assert_eq!(keymap.num_layouts(), 2);
+            let us_group = 1 - de_group;
+            let (maps, types, modmap) = server_description(&keymap, de_group);
+            for group in [0, 1] {
+                assert!(
+                    group_types_verify(&keymap, group, &maps, &types, &modmap),
+                    "a faithful server verifies group {group}"
+                );
+            }
+            for (keycode, symbol) in altgr_keys {
+                let mapping = &maps[keycode - 8];
+                let width = usize::from(mapping.width);
+                assert!(
+                    mapping.syms[de_group * width..(de_group + 1) * width].contains(&symbol),
+                    "de has {symbol:#x} on keycode {keycode}"
+                );
+                let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+                retype_group(
+                    &mut changed,
+                    &mut changed_types,
+                    keycode,
+                    de_group,
+                    |key_type| {
+                        key_type
+                            .map
+                            .retain(|entry| u16::from(entry.mods_mask) & TEST_LEVEL3_REAL == 0);
+                    },
+                );
+                assert!(
+                    !group_types_verify(&keymap, de_group, &changed, &changed_types, &modmap),
+                    "Level3 selection of {symbol:#x} in the German group"
+                );
+                // Only the German group is broken: the US group still
+                // verifies, so a switch to it may use the layout.
+                assert!(
+                    group_types_verify(&keymap, us_group, &changed, &changed_types, &modmap),
+                    "the US group is unaffected by the German group's {symbol:#x}"
+                );
+            }
+            // Caps Lock in the US group: <AC01> must give `A`.
+            let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+            retype_group(&mut changed, &mut changed_types, 38, us_group, |key_type| {
+                key_type
+                    .map
+                    .retain(|entry| u16::from(entry.mods_mask) != REAL_LOCK);
+            });
+            assert!(!group_types_verify(
+                &keymap,
+                us_group,
+                &changed,
+                &changed_types,
+                &modmap
+            ));
+            assert!(group_types_verify(
+                &keymap,
+                de_group,
+                &changed,
+                &changed_types,
+                &modmap
+            ));
+        }
     }
 
     /// The server's key types, not just its symbols, decide which character
