@@ -1155,6 +1155,103 @@ mod tests {
         }
     }
 
+    /// Records when its backend teardown has finished; with `stuck`, the
+    /// teardown never finishes until released.
+    struct TeardownProbe {
+        torn_down: Arc<std::sync::atomic::AtomicBool>,
+        stuck: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl TextInjector for TeardownProbe {
+        fn shutdown(self: Box<Self>) {
+            if let Some(release) = &self.stuck {
+                while !release.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+            self.torn_down.store(true, Ordering::Release);
+        }
+
+        fn name(&self) -> &'static str {
+            "teardown-probe"
+        }
+
+        fn erase(&mut self, _: &str) -> std::result::Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _: &str) -> std::result::Result<(), InjectorError> {
+            Ok(())
+        }
+    }
+
+    /// Replace the harness's output route with a serialized worker around
+    /// a `TeardownProbe`, as the X11 injector runs (its teardown restores
+    /// the borrowed spare keycodes).
+    fn probe_output(
+        daemon: &mut Daemon,
+        stuck: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (injector, failures, worker) = crate::output_loop::spawn_async_injector(
+            Box::new(TeardownProbe {
+                torn_down: Arc::clone(&torn_down),
+                stuck,
+            }),
+            None,
+        )
+        .unwrap();
+        if let Some(previous) = daemon.injector.replace(injector) {
+            crate::output_loop::shutdown_injector_within(previous, Duration::from_secs(5));
+        }
+        daemon.output_failures = Some(failures);
+        daemon.output_worker = Some(worker);
+        torn_down
+    }
+
+    /// A fatal reactor error must still tear the output backend down, and
+    /// the error must still reach the caller (WX-1226A-02).
+    #[test]
+    fn a_fatal_reactor_error_still_tears_the_output_backend_down() {
+        let mut harness = Harness::new(false);
+        let torn_down = probe_output(&mut harness.daemon, None);
+        let result = harness
+            .daemon
+            .run_then_shut_down(Duration::from_secs(5), |_| {
+                Err(anyhow::anyhow!("injected reactor failure"))
+            });
+        assert_eq!(result.unwrap_err().to_string(), "injected reactor failure");
+        assert!(
+            torn_down.load(Ordering::Acquire),
+            "the backend finished its teardown before shutdown returned"
+        );
+        assert!(harness.daemon.injector.is_none());
+    }
+
+    /// A backend whose teardown never finishes cannot hold the daemon past
+    /// its single shutdown budget (WX-1226A-02/04).
+    #[test]
+    fn a_stuck_backend_cannot_hold_shutdown_past_its_budget() {
+        let mut harness = Harness::new(false);
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let torn_down = probe_output(&mut harness.daemon, Some(Arc::clone(&release)));
+        let budget = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let result = harness
+            .daemon
+            .run_then_shut_down(budget, |_| Err(anyhow::anyhow!("injected reactor failure")));
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        assert!(!torn_down.load(Ordering::Acquire));
+        // The budget plus scheduling slack, far below each step's own bound.
+        assert!(
+            elapsed < budget + Duration::from_millis(700),
+            "shutdown took {elapsed:?} for a {budget:?} budget"
+        );
+        release.store(true, Ordering::Release);
+    }
+
     struct Harness {
         daemon: Daemon,
         gate: Arc<(Mutex<bool>, std::sync::Condvar)>,

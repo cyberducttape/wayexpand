@@ -12,11 +12,16 @@ All notable changes to WayExpand are documented here.
   the X server. They were then no longer spare: after a few daemon restarts
   with such characters, X11 output had no spare keycodes left and refused
   those characters. The libei portal session was not closed cleanly either.
-  The daemon now waits for its output workers to stop, up to 5 seconds. A
-  worker stuck inside a compositor or portal call still cannot hold up the
-  exit beyond that limit. The X11 end-to-end scenario
-  `unicode-spare-keys-are-reused` now checks that the spares are restored
-  after the daemon exits.
+  The daemon now waits for its output workers to stop. This teardown also
+  runs when the daemon stops because of a fatal error, which used to skip
+  it entirely. All shutdown steps (usage statistics, backend shutdown,
+  worker teardown) now share one 8-second deadline, so a worker stuck
+  inside a compositor or portal call cannot hold up the exit beyond it.
+  The shipped daemon units (`wayexpand`, `wayexpand-evdev`,
+  `wayexpand-input-method`, `wayexpand-control`) now allow 15 seconds to
+  stop instead of 5, so systemd no longer kills the daemon mid-cleanup.
+  The X11 end-to-end scenario `unicode-spare-keys-are-reused` now checks
+  that the spares are restored after the daemon exits.
 
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences

@@ -159,9 +159,10 @@ pub fn wait_for_output_workers(workers: &[&OutputWorkerState], deadline: Duratio
 /// Shut down an injector without allowing a broken portal implementation to
 /// hold up daemon termination indefinitely. Keeping this policy next to the
 /// output actor makes all backend shutdown paths use the same deadline.
-pub fn shutdown_injector(injector: Box<dyn TextInjector>) {
+/// `limit` is the time left in the caller's shutdown deadline.
+pub fn shutdown_injector_within(injector: Box<dyn TextInjector>, limit: Duration) {
     let backend = injector.name();
-    shutdown_with_deadline(backend, Duration::from_secs(5), move || injector.shutdown());
+    shutdown_with_deadline(backend, limit, move || injector.shutdown());
 }
 
 fn shutdown_with_deadline(
@@ -1761,7 +1762,7 @@ mod tests {
         .unwrap();
         // The daemon's exit path: a bounded shutdown, which for a serialized
         // actor only asks the worker to stop...
-        shutdown_injector(injector);
+        shutdown_injector_within(injector, Duration::from_secs(5));
         assert!(
             !torn_down.load(Ordering::Acquire),
             "the actor's shutdown returns before backend teardown"

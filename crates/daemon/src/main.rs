@@ -46,9 +46,7 @@ use input_loop::{
     connect_evdev_with_retry, connect_input_method_with_retry, input_poll_interval,
     next_retry_delay, spawn_stdin_reader,
 };
-use output_loop::{
-    connect_output_with_retry, shutdown_injector, OutputConnectOptions, OutputWorkerState,
-};
+use output_loop::{connect_output_with_retry, OutputConnectOptions, OutputWorkerState};
 use reload::ReloadableConfig;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -730,6 +728,17 @@ fn main() -> Result<()> {
         waker,
         usage,
     };
+    // Whatever ends the reactor, including a fatal error, the backends get
+    // their teardown: X11 spare keycodes restored, portal sessions closed.
+    daemon.run_then_shut_down(SHUTDOWN_BUDGET, run_reactor)
+}
+
+/// The whole daemon teardown shares this one deadline: usage drain,
+/// injector shutdown and the output workers' backend teardown. systemd's
+/// `TimeoutStopSec` (15 s in the shipped units) leaves headroom above it.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+
+fn run_reactor(daemon: &mut Daemon) -> Result<()> {
     // Armed only now: startup may wait on the user (portal consent) or the
     // compositor, and every pass of the loop below is short.
     let mut watchdog = watchdog::Watchdog::from_env();
@@ -791,33 +800,60 @@ fn main() -> Result<()> {
             }
         }
     }
-    warn!("input stream ended; daemon stopping");
-    daemon.usage.collect(&mut daemon.config.engine);
-    daemon.usage.request_shutdown();
-    // Backends get an explicit teardown opportunity. The bounded wait keeps
-    // systemd stop independent from a broken portal implementation, while
-    // still allowing libei to close its portal session and Tokio runtime
-    // cleanly in the normal case.
-    if let Some(injector) = daemon.injector.take() {
-        shutdown_injector(injector);
-    }
-    // Shutting down a serialized output actor only asks its worker to stop;
-    // let the worker finish tearing its backend down (restoring X11 spare
-    // keycodes, closing a portal session) before the process ends, within
-    // the same bound as the shutdown itself.
-    let workers: Vec<&OutputWorkerState> = daemon
-        .output_worker
-        .iter()
-        .chain(daemon.retiring_output_workers.iter())
-        .collect();
-    if !output_loop::wait_for_output_workers(&workers, Duration::from_secs(5)) {
-        warn!(
-            event = "output_worker_teardown_deadline_exceeded",
-            "an output worker was still tearing its backend down at exit"
-        );
-    }
-    daemon.usage.wait_for_shutdown();
     Ok(())
+}
+
+impl Daemon {
+    /// Run `reactor`, then always shut down within `budget`, and return the
+    /// reactor's result. An error must not skip teardown: the process would
+    /// end with X11 keycodes remapped or a portal session open.
+    fn run_then_shut_down(
+        &mut self,
+        budget: Duration,
+        reactor: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let result = reactor(self);
+        match &result {
+            Ok(()) => warn!("input stream ended; daemon stopping"),
+            Err(error) => warn!(
+                event = "daemon_fatal_error",
+                error = %format!("{error:#}"),
+                "daemon stopping after a fatal error; tearing backends down first"
+            ),
+        }
+        self.shut_down(budget);
+        result
+    }
+
+    fn shut_down(&mut self, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        self.usage.collect(&mut self.config.engine);
+        self.usage.request_shutdown();
+        // Backends get an explicit teardown opportunity. The bounded wait
+        // keeps systemd stop independent from a broken portal
+        // implementation, while still allowing libei to close its portal
+        // session and Tokio runtime cleanly in the normal case.
+        if let Some(injector) = self.injector.take() {
+            output_loop::shutdown_injector_within(injector, remaining());
+        }
+        // Shutting down a serialized output actor only asks its worker to
+        // stop; let the worker finish tearing its backend down (restoring
+        // X11 spare keycodes, closing a portal session) before the process
+        // ends.
+        let workers: Vec<&OutputWorkerState> = self
+            .output_worker
+            .iter()
+            .chain(self.retiring_output_workers.iter())
+            .collect();
+        if !output_loop::wait_for_output_workers(&workers, remaining()) {
+            warn!(
+                event = "output_worker_teardown_deadline_exceeded",
+                "an output worker was still tearing its backend down at exit"
+            );
+        }
+        self.usage.wait_for_shutdown_within(remaining());
+    }
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
