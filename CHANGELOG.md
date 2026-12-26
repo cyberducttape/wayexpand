@@ -28,6 +28,50 @@ All notable changes to WayExpand are documented here.
     terminal stays focused. Older status files read them as false and
     unknown.
 
+- The daemon now lets its output backend finish shutting down before it
+  exits. With stdin or evdev capture, output runs on a worker thread, and
+  stopping the daemon only asked that worker to stop, so the process ended
+  before the backend cleaned up. On X11 this left the spare keycodes that
+  XTEST output borrows (for characters the layout cannot type) mapped on
+  the X server. They were then no longer spare: after a few daemon restarts
+  with such characters, X11 output had no spare keycodes left and refused
+  those characters. The libei portal session was not closed cleanly either.
+  The daemon now waits for its output workers to stop. This teardown also
+  runs when the daemon stops because of a fatal error, which used to skip
+  it entirely. All shutdown steps (usage statistics, backend shutdown,
+  worker teardown) now share one 8-second deadline, so a worker stuck
+  inside a compositor or portal call cannot hold up the exit beyond it.
+  The shipped daemon units (`wayexpand`, `wayexpand-evdev`,
+  `wayexpand-input-method`, `wayexpand-control`) now allow 15 seconds to
+  stop instead of 5, so systemd no longer kills the daemon mid-cleanup.
+  The X11 end-to-end scenario `unicode-spare-keys-are-reused` now checks
+  that the spares are restored after the daemon exits. A startup step that
+  fails after the output backend has started (an organization policy
+  rejection, the stdin reader) now also tears that backend down.
+  `profiles/applications.toml` is validated before any backend starts.
+  The X11 end-to-end scenario `unicode-spare-keys-survive-restarts` restarts
+  the daemon repeatedly (`E2E_SPARE_RESTARTS`, default 10), each time with a
+  snippet that needs more characters than there are spare keycodes, and
+  checks after every stop that no spare stays mapped.
+
+- `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
+  both in the first session and again after the simulated logout and login.
+  The engine must be a child of the session's own `ibus-daemon` (found
+  through the session's IBus address file), and its executable must be the
+  one named by the first `wayexpand.xml` on the session's IBus component
+  path. The test-only probe engine must also be registered. After the
+  restart, the registration wait now also requires the probe engine, so a
+  daemon that loaded an installed WayExpand instead of the private
+  components can no longer pass.
+- The compositor end-to-end runners (`scripts/test-{x11,sway,kwin,hyprland,niri,cosmic,labwc,wayfire}-e2e.sh`)
+  no longer report success when their private session ends part-way. Before,
+  only a timeout or an empty results file failed the run, so a session that
+  crashed or exited after a few passing scenarios could pass. Sessions now
+  record each scenario before running it and mark the run complete only on a
+  clean exit. Each runner rejects a run (exit 2) when the session exits with
+  a nonzero status, the completion marker is missing, or a scenario has no
+  result or more than one. KWin's runner, which sees `kwin_wayland`'s status
+  rather than the session's, relies on the marker and the per-scenario check.
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
   made that check fail, which stopped X11 output: the X server maps the

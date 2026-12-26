@@ -258,11 +258,10 @@ if [ "$session_status" -eq 124 ] || [ "$session_status" -eq 137 ]; then
     tail -20 "$work/cosmic-comp.log" >&2
     exit 2
 fi
-if [ ! -s "$results" ]; then
-    printf '%s\n' 'error: the session produced no results; compositor log:' >&2
-    tail -20 "$work/cosmic-comp.log" >&2
-    exit 2
-fi
+# Any other nonzero status, or a missing or partial result set, means the
+# session died part-way: never read the scenarios it finished as a pass.
+E2E_LIB_RESULTS_ONLY=1 . "$project_dir/scripts/e2e-lib.sh"
+e2e_validate_results "$results" "$session_status" "$work/session.out" || exit 2
 pass=0 fail=0 unverified=0
 while read -r outcome name detail; do
     printf '%-10s %-38s %s\n' "$outcome" "$name" "$detail"

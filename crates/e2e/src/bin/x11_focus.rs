@@ -1,5 +1,5 @@
 //! `wx-e2e-x11-focus wm` / `wx-e2e-x11-focus activate APP_ID` /
-//! `wx-e2e-x11-focus none`
+//! `wx-e2e-x11-focus none` / `wx-e2e-x11-focus mapped-unicode TEXT`
 //!
 //! Plays the EWMH window manager in the X11 end-to-end harness, which runs
 //! on a bare Xvfb without one. `wm` announces `_NET_ACTIVE_WINDOW` in the
@@ -8,7 +8,10 @@
 //! unmapped or destroyed, as a window manager does; `activate` gives the top-level window
 //! whose `WM_CLASS` class is APP_ID the input focus and publishes it as
 //! `_NET_ACTIVE_WINDOW`, as a window manager does on a click; `none` moves
-//! focus to the root window and clears the active window.
+//! focus to the root window and clears the active window. `mapped-unicode`
+//! prints each character of TEXT that some keycode still maps, one per line:
+//! after a daemon exits, the spare keycodes its XTEST output borrowed must be
+//! restored.
 
 use anyhow::{bail, Context, Result};
 use x11rb::{
@@ -110,7 +113,26 @@ fn main() -> Result<()> {
             conn.set_input_focus(InputFocus::POINTER_ROOT, root, CURRENT_TIME)?;
             conn.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[0])?;
         }
-        _ => bail!("usage: wx-e2e-x11-focus wm | activate APP_ID | none"),
+        ["mapped-unicode", text] => {
+            let setup = conn.setup();
+            let (min, max) = (setup.min_keycode, setup.max_keycode);
+            let mapping = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+            for ch in text.chars() {
+                let code = u32::from(ch);
+                // Latin-1 keysyms equal the code point; the rest are
+                // 0x01000000 + code point.
+                let keysym = if code <= 0xff {
+                    code
+                } else {
+                    0x0100_0000 + code
+                };
+                if mapping.keysyms.contains(&keysym) {
+                    println!("{ch}");
+                }
+            }
+            return Ok(());
+        }
+        _ => bail!("usage: wx-e2e-x11-focus wm | activate APP_ID | none | mapped-unicode TEXT"),
     }
     conn.sync()?;
     Ok(())

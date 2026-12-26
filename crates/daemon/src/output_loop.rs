@@ -134,12 +134,86 @@ impl Drop for WorkerRunningGuard {
     }
 }
 
+/// Wait, at most `deadline`, until every given output worker has stopped.
+///
+/// [`AsyncInjector`]'s shutdown only asks its worker to stop, so that a
+/// worker stuck inside a compositor or portal call never blocks the caller.
+/// The worker then tears its backend down: XTEST restores the spare
+/// keycodes it remapped, libei closes its portal session. A daemon that
+/// exits as soon as shutdown returns ends the process before that teardown
+/// runs, leaving the X server's key mapping changed. Returns whether all
+/// workers stopped in time.
+pub fn wait_for_output_workers(workers: &[&OutputWorkerState], deadline: Duration) -> bool {
+    let give_up = std::time::Instant::now() + deadline;
+    loop {
+        if workers.iter().all(|worker| !worker.is_running()) {
+            return true;
+        }
+        if std::time::Instant::now() >= give_up {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Owns a started output backend until startup hands it to the daemon. If
+/// startup fails first (a policy rejection, the stdin reader, ...), dropping
+/// the guard tears the backend down within `budget`, as a normal shutdown
+/// would: X11 spare keycodes restored, a portal session closed.
+pub struct StartupOutput {
+    pub injector: Option<Box<dyn TextInjector>>,
+    pub worker: Option<OutputWorkerState>,
+    budget: Duration,
+}
+
+impl StartupOutput {
+    pub fn new(
+        injector: Option<Box<dyn TextInjector>>,
+        worker: Option<OutputWorkerState>,
+        budget: Duration,
+    ) -> Self {
+        Self {
+            injector,
+            worker,
+            budget,
+        }
+    }
+
+    /// Hand the backend over; the guard no longer tears it down.
+    pub fn release(mut self) -> (Option<Box<dyn TextInjector>>, Option<OutputWorkerState>) {
+        (self.injector.take(), self.worker.take())
+    }
+}
+
+impl Drop for StartupOutput {
+    fn drop(&mut self) {
+        let Some(injector) = self.injector.take() else {
+            return;
+        };
+        warn!(
+            event = "startup_output_teardown",
+            "daemon startup failed after the output backend started; tearing it down"
+        );
+        let deadline = std::time::Instant::now() + self.budget;
+        shutdown_injector_within(injector, self.budget);
+        let workers: Vec<&OutputWorkerState> = self.worker.iter().collect();
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !wait_for_output_workers(&workers, remaining) {
+            warn!(
+                event = "output_worker_teardown_deadline_exceeded",
+                "an output worker was still tearing its backend down after failed startup"
+            );
+        }
+    }
+}
+
 /// Shut down an injector without allowing a broken portal implementation to
 /// hold up daemon termination indefinitely. Keeping this policy next to the
 /// output actor makes all backend shutdown paths use the same deadline.
-pub fn shutdown_injector(injector: Box<dyn TextInjector>) {
+/// `limit` is the time left in the caller's shutdown deadline.
+pub fn shutdown_injector_within(injector: Box<dyn TextInjector>, limit: Duration) {
     let backend = injector.name();
-    shutdown_with_deadline(backend, Duration::from_secs(5), move || injector.shutdown());
+    shutdown_with_deadline(backend, limit, move || injector.shutdown());
 }
 
 fn shutdown_with_deadline(
@@ -1700,6 +1774,128 @@ mod tests {
         fn insert(&mut self, _: &str) -> Result<(), InjectorError> {
             Ok(())
         }
+    }
+
+    /// A backend whose teardown takes a while, like XTEST restoring spare
+    /// keycodes after its reuse delay.
+    struct SlowTeardownInjector {
+        torn_down: Arc<AtomicBool>,
+    }
+
+    impl TextInjector for SlowTeardownInjector {
+        fn shutdown(self: Box<Self>) {
+            thread::sleep(Duration::from_millis(50));
+            self.torn_down.store(true, Ordering::Release);
+        }
+
+        fn name(&self) -> &'static str {
+            "slow-teardown-test"
+        }
+
+        fn erase(&mut self, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+    }
+
+    /// A startup failure after the output backend started still tears it
+    /// down; a successful startup hands it over untouched (WX-1226B-07).
+    #[test]
+    fn a_failed_startup_tears_down_the_started_output_backend() {
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker) = spawn_async_injector(
+            Box::new(SlowTeardownInjector {
+                torn_down: Arc::clone(&torn_down),
+            }),
+            None,
+        )
+        .unwrap();
+        let startup = StartupOutput::new(Some(injector), Some(worker), Duration::from_secs(5));
+        let failed_startup = || -> Result<(), &'static str> {
+            let _owned = startup;
+            Err("organization policy blocks startup")
+        };
+        assert!(failed_startup().is_err());
+        assert!(
+            torn_down.load(Ordering::Acquire),
+            "the backend finished its teardown before startup returned"
+        );
+
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker) = spawn_async_injector(
+            Box::new(SlowTeardownInjector {
+                torn_down: Arc::clone(&torn_down),
+            }),
+            None,
+        )
+        .unwrap();
+        let (injector, worker) =
+            StartupOutput::new(Some(injector), Some(worker), Duration::from_secs(5)).release();
+        assert!(injector.is_some() && worker.is_some());
+        assert!(
+            !torn_down.load(Ordering::Acquire),
+            "released, not torn down"
+        );
+        shutdown_injector_within(injector.unwrap(), Duration::from_secs(5));
+        assert!(wait_for_output_workers(
+            &[&worker.unwrap()],
+            Duration::from_secs(5)
+        ));
+        assert!(torn_down.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn exit_waits_for_the_output_worker_to_finish_backend_teardown() {
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker_state) = spawn_async_injector(
+            Box::new(SlowTeardownInjector {
+                torn_down: Arc::clone(&torn_down),
+            }),
+            None,
+        )
+        .unwrap();
+        // The daemon's exit path: a bounded shutdown, which for a serialized
+        // actor only asks the worker to stop...
+        shutdown_injector_within(injector, Duration::from_secs(5));
+        assert!(
+            !torn_down.load(Ordering::Acquire),
+            "the actor's shutdown returns before backend teardown"
+        );
+        // ...then the wait that keeps the process alive until it finishes.
+        assert!(wait_for_output_workers(
+            &[&worker_state],
+            Duration::from_secs(5)
+        ));
+        assert!(torn_down.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_exit_wait_is_bounded_for_a_stuck_worker() {
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker_state) = spawn_async_injector(
+            Box::new(BlockingShutdownInjector {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            None,
+        )
+        .unwrap();
+        injector.shutdown();
+        let began = std::time::Instant::now();
+        assert!(!wait_for_output_workers(
+            &[&worker_state],
+            Duration::from_millis(50)
+        ));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        release.store(true, Ordering::Release);
+        assert!(wait_for_output_workers(
+            &[&worker_state],
+            Duration::from_secs(5)
+        ));
     }
 
     #[test]

@@ -120,6 +120,10 @@ session_env=(
 if [ -n "${LD_LIBRARY_PATH:-}" ]; then
     session_env+=(LD_LIBRARY_PATH="$LD_LIBRARY_PATH")
 fi
+# Restart count for unicode-spare-keys-survive-restarts.
+if [ -n "${E2E_SPARE_RESTARTS:-}" ]; then
+    session_env+=(E2E_SPARE_RESTARTS="$E2E_SPARE_RESTARTS")
+fi
 
 # -displayfd picks a free display number and reports it once the server
 # accepts connections. No TCP listener; local clients need no cookie.
@@ -184,11 +188,10 @@ if [ "$session_status" -eq 124 ] || [ "$session_status" -eq 137 ]; then
     tail -20 "$work/session.out" >&2
     exit 2
 fi
-if [ ! -s "$results" ]; then
-    printf '%s\n' 'error: the session produced no results:' >&2
-    tail -20 "$work/session.out" >&2
-    exit 2
-fi
+# Any other nonzero status, or a missing or partial result set, means the
+# session died part-way: never read the scenarios it finished as a pass.
+E2E_LIB_RESULTS_ONLY=1 . "$project_dir/scripts/e2e-lib.sh"
+e2e_validate_results "$results" "$session_status" "$work/session.out" || exit 2
 pass=0 fail=0 unverified=0
 while read -r outcome name detail; do
     printf '%-10s %-38s %s\n' "$outcome" "$name" "$detail"

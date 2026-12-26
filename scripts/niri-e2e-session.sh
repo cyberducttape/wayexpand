@@ -127,7 +127,7 @@ if ! wait_until "$((startup_seconds * 10))" niri msg version \
     fi
     exit 0
 fi
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 typist_layout 1

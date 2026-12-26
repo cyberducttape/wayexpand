@@ -46,9 +46,7 @@ use input_loop::{
     connect_evdev_with_retry, connect_input_method_with_retry, input_poll_interval,
     next_retry_delay, spawn_stdin_reader,
 };
-use output_loop::{
-    connect_output_with_retry, shutdown_injector, OutputConnectOptions, OutputWorkerState,
-};
+use output_loop::{connect_output_with_retry, OutputConnectOptions, OutputWorkerState};
 use reload::ReloadableConfig;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -506,6 +504,16 @@ fn main() -> Result<()> {
     } else {
         warn!("XDG_RUNTIME_DIR unavailable; control socket disabled");
     }
+    // Validated before any capture or output backend starts, so an invalid
+    // file cannot fail startup with a backend already running.
+    let profile_assignments_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+        .join("applications.toml");
+    let profile_assignments =
+        wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
+            .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;
     let portal_token_path = portal_token_path();
     let input_method = match source_name {
         "input-method" => {
@@ -598,10 +606,18 @@ fn main() -> Result<()> {
         }
     };
 
+    // From here until the daemon owns it, a failed startup step must not
+    // leave the started backend without its teardown.
+    let startup_output = output_loop::StartupOutput::new(injector, output_worker, SHUTDOWN_BUDGET);
     let injector_capabilities = input_method
         .as_ref()
         .map(TextInjector::capabilities)
-        .or_else(|| injector.as_ref().map(|backend| backend.capabilities()))
+        .or_else(|| {
+            startup_output
+                .injector
+                .as_ref()
+                .map(|backend| backend.capabilities())
+        })
         .unwrap_or_else(InjectorCapabilities::default);
     let source_capabilities = input_method
         .as_ref()
@@ -620,7 +636,12 @@ fn main() -> Result<()> {
     let active_backend = input_method
         .as_ref()
         .map(|_| "input-method-v2")
-        .or_else(|| injector.as_ref().map(|backend| backend.name()))
+        .or_else(|| {
+            startup_output
+                .injector
+                .as_ref()
+                .map(|backend| backend.name())
+        })
         .unwrap_or("none");
     let connection_state = if input_method_mode || evdev_mode {
         "connected"
@@ -630,7 +651,7 @@ fn main() -> Result<()> {
     let paused = false;
     counters::mark_initial_connections(
         input_method.is_some() || evdev.is_some(),
-        injector.is_some() || input_method.is_some(),
+        startup_output.injector.is_some() || input_method.is_some(),
     );
     let mut status_publisher = StatusPublisher::default();
     set_daemon_status(
@@ -667,14 +688,6 @@ fn main() -> Result<()> {
     );
     let focus_state = FocusState::new(config.engine.current_window().cloned());
     publish_focus_snapshot(&control, &focus_state);
-    let profile_assignments_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("profiles")
-        .join("applications.toml");
-    let profile_assignments =
-        wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
-            .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;
 
     let stdin_closed = false;
     let logged_queue_rejections = 0;
@@ -682,6 +695,7 @@ fn main() -> Result<()> {
     if let Some(handle) = usage.clear_handle() {
         control.set_usage_clear_handle(handle);
     }
+    let (injector, output_worker) = startup_output.release();
     let mut daemon = Daemon {
         control,
         policy,
@@ -730,6 +744,17 @@ fn main() -> Result<()> {
         waker,
         usage,
     };
+    // Whatever ends the reactor, including a fatal error, the backends get
+    // their teardown: X11 spare keycodes restored, portal sessions closed.
+    daemon.run_then_shut_down(SHUTDOWN_BUDGET, run_reactor)
+}
+
+/// The whole daemon teardown shares this one deadline: usage drain,
+/// injector shutdown and the output workers' backend teardown. systemd's
+/// `TimeoutStopSec` (15 s in the shipped units) leaves headroom above it.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+
+fn run_reactor(daemon: &mut Daemon) -> Result<()> {
     // Armed only now: startup may wait on the user (portal consent) or the
     // compositor, and every pass of the loop below is short.
     let mut watchdog = watchdog::Watchdog::from_env();
@@ -791,18 +816,60 @@ fn main() -> Result<()> {
             }
         }
     }
-    warn!("input stream ended; daemon stopping");
-    daemon.usage.collect(&mut daemon.config.engine);
-    daemon.usage.request_shutdown();
-    // Backends get an explicit teardown opportunity. The bounded wait keeps
-    // systemd stop independent from a broken portal implementation, while
-    // still allowing libei to close its portal session and Tokio runtime
-    // cleanly in the normal case.
-    if let Some(injector) = daemon.injector.take() {
-        shutdown_injector(injector);
-    }
-    daemon.usage.wait_for_shutdown();
     Ok(())
+}
+
+impl Daemon {
+    /// Run `reactor`, then always shut down within `budget`, and return the
+    /// reactor's result. An error must not skip teardown: the process would
+    /// end with X11 keycodes remapped or a portal session open.
+    fn run_then_shut_down(
+        &mut self,
+        budget: Duration,
+        reactor: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let result = reactor(self);
+        match &result {
+            Ok(()) => warn!("input stream ended; daemon stopping"),
+            Err(error) => warn!(
+                event = "daemon_fatal_error",
+                error = %format!("{error:#}"),
+                "daemon stopping after a fatal error; tearing backends down first"
+            ),
+        }
+        self.shut_down(budget);
+        result
+    }
+
+    fn shut_down(&mut self, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        self.usage.collect(&mut self.config.engine);
+        self.usage.request_shutdown();
+        // Backends get an explicit teardown opportunity. The bounded wait
+        // keeps systemd stop independent from a broken portal
+        // implementation, while still allowing libei to close its portal
+        // session and Tokio runtime cleanly in the normal case.
+        if let Some(injector) = self.injector.take() {
+            output_loop::shutdown_injector_within(injector, remaining());
+        }
+        // Shutting down a serialized output actor only asks its worker to
+        // stop; let the worker finish tearing its backend down (restoring
+        // X11 spare keycodes, closing a portal session) before the process
+        // ends.
+        let workers: Vec<&OutputWorkerState> = self
+            .output_worker
+            .iter()
+            .chain(self.retiring_output_workers.iter())
+            .collect();
+        if !output_loop::wait_for_output_workers(&workers, remaining()) {
+            warn!(
+                event = "output_worker_teardown_deadline_exceeded",
+                "an output worker was still tearing its backend down at exit"
+            );
+        }
+        self.usage.wait_for_shutdown_within(remaining());
+    }
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {

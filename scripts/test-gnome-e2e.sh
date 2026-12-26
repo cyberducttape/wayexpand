@@ -786,6 +786,75 @@ while :; do
     fi
     sleep 0.1
 done
+# The engine executable the session's IBus registry should run: the first
+# wayexpand.xml on IBUS_COMPONENT_PATH (the build under test, or the installed
+# component when E2E_IBUS_COMPONENT_PATH asks for it).
+expected_engine_executable() {
+    old_ifs=$IFS
+    IFS=:
+    for component_dir in $IBUS_COMPONENT_PATH; do
+        if [ -f "$component_dir/wayexpand.xml" ]; then
+            IFS=$old_ifs
+            component_exec=$(sed -n 's:.*<exec>\([^<]*\)</exec>.*:\1:p' \
+                "$component_dir/wayexpand.xml" | head -n 1)
+            [ -n "$component_exec" ] || return 1
+            readlink -f "$component_exec"
+            return
+        fi
+    done
+    IFS=$old_ifs
+    return 1
+}
+
+# Proof that the session's own ibus-daemon (named by its address file, never
+# a desktop session's daemon) registered the private components and runs
+# the expected WayExpand engine binary as its child. Repeated after every
+# daemon restart so an installed engine cannot silently take over.
+assert_engine_is_build_under_test() {
+    identity_label=$1
+    identity_file="$E2E_WORK/engine-identity-$identity_label.txt"
+    expected_exe=$(expected_engine_executable) || {
+        log "fail $identity_label no wayexpand.xml on the session's IBus component path"
+        exit 1
+    }
+    identity_tries=100
+    while [ "$identity_tries" -gt 0 ]; do
+        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+            "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
+        engines=$(ibus list-engine --name-only 2>/dev/null || true)
+        engine_exe=
+        if [ -n "$daemon_pid" ]; then
+            for child in $(pgrep -P "$daemon_pid" 2>/dev/null || true); do
+                child_exe=$(readlink -f "/proc/$child/exe" 2>/dev/null || true)
+                if [ "$child_exe" = "$expected_exe" ]; then
+                    engine_exe=$child_exe
+                    break
+                fi
+            done
+        fi
+        if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
+            && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
+            && [ -n "$engine_exe" ]; then
+            printf 'daemon=%s engine=%s\n' "$daemon_pid" "$engine_exe" >"$identity_file"
+            log "pass $identity_label daemon $daemon_pid runs $engine_exe"
+            return 0
+        fi
+        identity_tries=$((identity_tries - 1))
+        sleep 0.1
+    done
+    {
+        printf 'expected engine: %s\ndaemon pid: %s\nengines:\n%s\nchildren:\n' \
+            "$expected_exe" "${daemon_pid:-none}" "$engines"
+        for child in $(pgrep -P "${daemon_pid:-0}" 2>/dev/null || true); do
+            printf '%s %s\n' "$child" "$(readlink -f "/proc/$child/exe" 2>/dev/null || true)"
+        done
+    } >"$identity_file"
+    log "fail $identity_label the session IBus daemon is not running the expected WayExpand engine and private components"
+    cat "$identity_file"
+    exit 1
+}
+assert_engine_is_build_under_test engine-identity
+
 # Real GTK text-field checks below are the authoritative GNOME route test.
 # The standalone zbus protocol probe is covered by the dedicated real-IBus CI
 # job; running it here can perturb older GNOME-managed IBus sessions.
@@ -1689,7 +1758,9 @@ if [ "$tries" -gt 0 ]; then
     # The restarted Shell starts a new ibus-daemon, which rescans every
     # component; activating before it has registered WayExpand fails.
     ibus_tries=200
-    until ibus list-engine --name-only 2>/dev/null | grep -Fx wayexpand >/dev/null; do
+    until engines=$(ibus list-engine --name-only 2>/dev/null) \
+        && printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
+        && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null; do
         ibus_tries=$((ibus_tries - 1))
         [ "$ibus_tries" -gt 0 ] || break
         sleep 0.1
@@ -1729,6 +1800,7 @@ PY
             log "fail gnome-gtk-after-login IBus did not serve WayExpand again after XWayland started"
             status=1
         else
+            assert_engine_is_build_under_test engine-identity-after-login
             run_gtk_ibus_case after-login ';e2e' expanded false 3
             log "pass gnome-gtk-after-login the reloaded session replaced a verified trigger in GTK"
         fi
@@ -1913,7 +1985,7 @@ fi
 grep '^probe gnome-vte' "$work/results.txt" | while IFS= read -r probe_line; do
     printf '::notice title=GNOME VTE probe::%s\n' "$probe_line"
 done
-expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login gnome-gtk-after-login'
+expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active engine-identity deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login engine-identity-after-login gnome-gtk-after-login'
 missing_check=
 for check in $expected_checks; do
     if ! grep -F "pass $check" "$work/results.txt" >/dev/null; then
