@@ -74,6 +74,48 @@ e2e_validate_results() {
     return 2
 }
 
+# e2e_require_scenarios RESULTS SUITE [MANIFEST]
+# The plan in RESULTS.expected is written by the same session that runs it,
+# so a scenario dropped from both the plan and the run would go unnoticed.
+# A full default run of SUITE (runner and capture route, such as
+# sway-input-method) must also have planned every scenario that the
+# independently maintained MANIFEST (scripts/e2e-required-scenarios.txt)
+# lists for it. An empty SUITE (named scenarios or a layout run) checks
+# nothing; a SUITE with no entries is an error, so a new suite cannot skip
+# the check by accident. Returns 0, or prints why and returns 2.
+e2e_require_scenarios() {
+    r_results=$1
+    r_suite=$2
+    r_manifest=${3:-$(dirname -- "$0")/e2e-required-scenarios.txt}
+    [ -n "$r_suite" ] || return 0
+    if [ ! -r "$r_manifest" ]; then
+        printf 'error: required-scenario manifest %s is missing\n' "$r_manifest" >&2
+        return 2
+    fi
+    r_missing=$(awk -v suite="$r_suite" '
+        FNR == NR {
+            if ($0 ~ /^[[:space:]]*(#|$)/) next
+            if ($1 == suite) { listed++; required[++n] = $2 }
+            next
+        }
+        { planned[$0] = 1 }
+        END {
+            if (!listed) { print "NO-ENTRIES"; exit }
+            for (i = 1; i <= n; i++)
+                if (!(required[i] in planned)) printf "%s ", required[i]
+        }' "$r_manifest" "$r_results.expected")
+    case "$r_missing" in
+        '') return 0 ;;
+        NO-ENTRIES)
+            printf 'error: %s lists no required scenarios for suite %s\n' "$r_manifest" "$r_suite" >&2
+            ;;
+        *)
+            printf 'error: required scenarios were not run for suite %s: %s\n' "$r_suite" "$r_missing" >&2
+            ;;
+    esac
+    return 2
+}
+
 if [ -n "${E2E_LIB_RESULTS_ONLY:-}" ]; then
     return 0
 fi

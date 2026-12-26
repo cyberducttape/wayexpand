@@ -111,6 +111,51 @@ printf '%s\n' 'pass first ok' >"$partial/results.txt"
 )
 printf '%s\n' 'e2e runners reject sessions that end before every scenario reports'
 
+# A full default run must plan every scenario the independent manifest
+# requires for its suite. Removing a scenario from both the plan and the
+# results (which e2e_validate_results accepts as consistent) is caught.
+required="$root/required"
+mkdir -p "$required"
+printf '%s\n' '# suite scenario' 'demo-stdin first' 'demo-stdin second' 'other-stdin third' >"$required/manifest.txt"
+(
+    E2E_LIB_RESULTS_ONLY=1
+    . "$project_dir/scripts/e2e-lib.sh"
+    printf '%s\n' first second >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt"
+    # Not a full default run: nothing is required.
+    printf '%s\n' first >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" '' "$required/manifest.txt"
+    # `second` dropped from the plan and the run alike.
+    : >"$required/results.txt.complete"
+    printf '%s\n' 'pass first ok' >"$required/results.txt"
+    e2e_validate_results "$required/results.txt" 0 /dev/null
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'required scenarios were not run for suite demo-stdin: second' "$required/err" >/dev/null
+    # A suite the manifest does not know cannot skip the check.
+    if e2e_require_scenarios "$required/results.txt" new-suite "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'lists no required scenarios for suite new-suite' "$required/err" >/dev/null
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/absent.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'is missing' "$required/err" >/dev/null
+)
+# Each runner checks its suite on a full default source-build run, and the
+# suites it can name are listed in the real manifest.
+for runner in kwin sway labwc wayfire niri cosmic x11; do
+    grep -F 'e2e_require_scenarios "$results"' "$project_dir/scripts/test-$runner-e2e.sh" >/dev/null || {
+        printf 'error: test-%s-e2e.sh does not check required scenarios\n' "$runner" >&2
+        exit 1
+    }
+done
+for suite in kwin-stdin sway-stdin sway-input-method labwc-stdin labwc-input-method \
+    wayfire-stdin wayfire-input-method niri-stdin niri-input-method cosmic-stdin \
+    cosmic-input-method x11; do
+    awk -v suite="$suite" '$1 == suite { found = 1 } END { exit !found }' \
+        "$project_dir/scripts/e2e-required-scenarios.txt" || {
+        printf 'error: no required scenarios listed for suite %s\n' "$suite" >&2
+        exit 1
+    }
+done
+printf '%s\n' 'full e2e runs are checked against the required-scenario manifest'
+
 # Every scenario a session or suite names must have a function: a missing
 # one only shows up as "unknown scenario" in a compositor run, which a
 # local run of another compositor never exercises. The names come from a
@@ -193,6 +238,19 @@ for path in sorted(scripts.glob("*.sh")):
                 break
             for name in arg.split():
                 need(path, name)
+# Scenarios the required-scenario manifest lists for each suite. A session
+# script may define its own, so any script's definition counts.
+manifest = scripts / "e2e-required-scenarios.txt"
+if manifest.exists():
+    every_script = "\n".join(path.read_text() for path in sorted(scripts.glob("*.sh")))
+    for line in manifest.read_text().splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        named += 1
+        function = "scenario_" + fields[1].replace("-", "_")
+        if not re.search(r"^" + re.escape(function) + r"\(\) \{", every_script, re.M):
+            missing.append(f"{manifest.name}: {fields[1]}")
 # Scenarios CI names on a runner's command line.
 for path in sorted((scripts.parent / ".github" / "workflows").glob("*.yml")):
     for names in re.findall(r"scripts/test-[a-z0-9-]+-e2e\.sh((?: [a-z0-9-]+)+)", path.read_text()):
