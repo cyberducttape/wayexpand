@@ -18,6 +18,12 @@ All notable changes to WayExpand are documented here.
     so a stray trailing newline fails. The preedit-off case waits for the
     IBus engine to report the new configuration generation in every
     context, runs once, and requires that the engine saw the typed keys.
+  - The KWin `terminal-paste-shortcut` scenario failed intermittently in CI
+    (Konsole received `^V`). It now confirms its preconditions instead of
+    sleeping: Konsole's recorder is running, the clipboard holds the seeded
+    text (read over ext-data-control, which does not take focus), and a
+    plain key reaches the terminal before the shortcut is sent. A failure
+    reports the received bytes and the clipboard's types.
 
 - `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
   both in the first session and again after the simulated logout and login.
