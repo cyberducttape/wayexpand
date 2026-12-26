@@ -451,6 +451,15 @@ impl Strings {
             (Problem::Unsupported, Id) => {
                 "Desktop ini tidak mengizinkan WayExpand mengganti teks yang diketik. Anda tetap bisa menyisipkan cuplikan dengan Quick Picker."
             }
+            (Problem::TerminalPreeditOff, En) => {
+                "The focused field is a terminal. Terminals give WayExpand no text before the cursor, so it does not expand there unless experimental terminal support is on. This is a limit of the terminal, not a broken installation."
+            }
+            (Problem::TerminalPreeditOff, De) => {
+                "Das fokussierte Feld ist ein Terminal. Terminals geben WayExpand keinen Text vor dem Cursor, daher ersetzt es dort nur mit der experimentellen Terminal-Unterstützung. Das ist eine Grenze des Terminals, keine fehlerhafte Installation."
+            }
+            (Problem::TerminalPreeditOff, Id) => {
+                "Kolom yang difokuskan adalah terminal. Terminal tidak memberi WayExpand teks sebelum kursor, jadi WayExpand tidak mengganti teks di sana kecuali dukungan terminal eksperimental diaktifkan. Ini batasan terminal, bukan instalasi yang rusak."
+            }
             (Problem::FieldCannotReplace, En) => {
                 "In the most recently checked field, the application did not share enough nearby text for WayExpand to verify what a replacement would change. Automatic replacement is unavailable in that field. Use Quick Picker to copy a snippet, then paste it yourself."
             }
@@ -697,6 +706,9 @@ impl Strings {
             (Action::InspectText, En) => "Refresh diagnostics",
             (Action::InspectText, De) => "Diagnose aktualisieren",
             (Action::InspectText, Id) => "Perbarui diagnostik",
+            (Action::OpenTerminalSetting, En) => "Terminal settings…",
+            (Action::OpenTerminalSetting, De) => "Terminal-Einstellungen…",
+            (Action::OpenTerminalSetting, Id) => "Pengaturan terminal…",
             (Action::ReviewSnippet, En) => "Back to snippets",
             (Action::ReviewSnippet, De) => "Zurück zu den Snippets",
             (Action::ReviewSnippet, Id) => "Kembali ke cuplikan",
@@ -1351,6 +1363,15 @@ impl Strings {
             }
             (Problem::StatusUnknown | Problem::RouteStatusUnknown, Id) => {
                 "Perbarui diagnosis ini. Jika status tetap tidak tersedia, buka Diagnostik → Layanan dan gunakan Quick Picker dalam mode salin saja sementara itu."
+            }
+            (Problem::TerminalPreeditOff, En) => {
+                "To expand in terminals, turn on \"Expand in terminals through IBus (experimental)\" in Settings, then type a harmless trigger in the terminal. Characters of a trigger are held back while you type it, even at a password prompt that does not echo, and regular-expression triggers never match in terminals."
+            }
+            (Problem::TerminalPreeditOff, De) => {
+                "Um in Terminals zu ersetzen, aktivieren Sie in den Einstellungen „In Terminals über IBus erweitern (experimentell)“ und tippen Sie dann einen harmlosen Trigger im Terminal. Die Zeichen eines Triggers werden beim Tippen zurückgehalten, auch an einer Passwortabfrage ohne Echo, und Trigger mit regulären Ausdrücken greifen in Terminals nie."
+            }
+            (Problem::TerminalPreeditOff, Id) => {
+                "Untuk mengganti teks di terminal, aktifkan \"Ekspansi di terminal melalui IBus (eksperimental)\" di Pengaturan, lalu ketik pemicu yang aman di terminal. Karakter pemicu ditahan saat Anda mengetiknya, bahkan di prompt kata sandi yang tidak menampilkan input, dan pemicu ekspresi reguler tidak pernah cocok di terminal."
             }
             (Problem::FieldCannotReplace, En) => {
                 "WayExpand received typing in the most recently checked field, but the application did not provide enough nearby text to verify replacement. No automatic replacement was submitted. Open Quick Picker in copy-only mode and paste the snippet there."
