@@ -99,5 +99,14 @@ printf '%s\n' 'pass first ok' >"$partial/results.txt"
     grep -F 'second (2 result(s), expected 1)' "$partial/err" >/dev/null
     printf '%s\n' 'pass first ok' 'pass second ok' 'pass runner-extra ok' >"$partial/results.txt"
     e2e_validate_results "$partial/results.txt" 0 /dev/null
+    # Results and a completion marker without the plan prove nothing: a
+    # missing or empty plan (zero planned scenarios) is rejected.
+    printf '%s\n' 'pass first ok' >"$partial/results.txt"
+    : >"$partial/results.txt.expected"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'recorded no planned scenarios' "$partial/err" >/dev/null
+    rm "$partial/results.txt.expected"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'recorded no planned scenarios' "$partial/err" >/dev/null
 )
 printf '%s\n' 'e2e runners reject sessions that end before every scenario reports'

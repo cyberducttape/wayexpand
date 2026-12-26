@@ -45,7 +45,10 @@ e2e_validate_results() {
         v_problem='the session produced no results'
     elif [ ! -e "$v_results.complete" ]; then
         v_problem='the session ended before it finished its scenarios'
-    elif [ -s "$v_results.expected" ]; then
+    elif [ ! -s "$v_results.expected" ]; then
+        # Without the plan there is nothing to check the results against.
+        v_problem='the session recorded no planned scenarios'
+    else
         v_mismatch=$(awk '
             FNR == NR { if (!($0 in want)) order[++n] = $0; want[$0]++; next }
             { got[$2]++ }

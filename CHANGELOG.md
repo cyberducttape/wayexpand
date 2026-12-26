@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- End-to-end test integrity:
+  - The compositor test runners now also reject a session that recorded no
+    planned scenarios. Before, results plus a completion marker were enough
+    to pass when the plan was missing or empty.
+  - `E2E_REQUIRE_VTE=1` makes `scripts/test-gnome-e2e.sh` fail unless its
+    VTE terminal checks ran and passed: expansion through GTK's IBus module
+    and through its Wayland module, and a new check that the terminal gets
+    the trigger unchanged when terminal preedit is off. Without it, those
+    checks are still skipped when GTK 4 VTE introspection data is missing.
+
 - `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
   both in the first session and again after the simulated logout and login.
   The engine must be a child of the session's own `ibus-daemon` (found

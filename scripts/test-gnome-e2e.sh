@@ -11,6 +11,11 @@
 #   E2E_SKIP_BUILD=1   do not run cargo build
 #   WX_GNOME_E2E_ONLY=vte-probe  run only the VTE terminal-replacement probe
 #   WX_GNOME_VTE_PROBE_ROUNDS=N  repeat each VTE probe case N times (default 3)
+#   E2E_REQUIRE_VTE=1  fail unless the VTE terminal checks ran and passed:
+#                      expansion through GTK's IBus module and through its
+#                      Wayland module, and exact passthrough with terminal
+#                      preedit off (otherwise they are skipped when GTK 4 VTE
+#                      introspection data is missing)
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -495,7 +500,11 @@ type_gnome_remote_input() {
 run_vte_probe() {
     if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Vte", "3.91")' \
         >/dev/null 2>&1; then
-        log "probe gnome-vte skipped: the GTK 4 VTE introspection data is not installed"
+        if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
+            log "fail gnome-vte-dependencies E2E_REQUIRE_VTE=1, but the GTK 4 VTE introspection data (gir1.2-vte-3.91 / vte291-gtk4) is not installed"
+        else
+            log "probe gnome-vte skipped: the GTK 4 VTE introspection data is not installed"
+        fi
         return 0
     fi
     if ! ibus list-engine --name-only 2>/dev/null | grep -Fx wxprobe-commit >/dev/null; then
@@ -566,6 +575,43 @@ run_vte_probe() {
             tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
         fi
     done
+    run_vte_preedit_off_cases
+}
+
+# With ibus_terminal_preedit off, a terminal must receive the typed trigger
+# unchanged: no held characters, no partial replacement. The engine reloads
+# the configuration on change; a case that still shows the replacement ran
+# before the reload and is repeated.
+run_vte_preedit_off_cases() {
+    vte_config="$XDG_CONFIG_HOME/wayexpand/expansions.toml"
+    cp "$vte_config" "$E2E_WORK/expansions-preedit-on.toml"
+    sed 's/^ibus_terminal_preedit = true$/ibus_terminal_preedit = false/' \
+        "$E2E_WORK/expansions-preedit-on.toml" >"$vte_config.tmp"
+    chmod 0600 "$vte_config.tmp"
+    mv "$vte_config.tmp" "$vte_config"
+    for probe_im in ibus wayland; do
+        probe_case="vte-preedit-off-$probe_im"
+        attempt=1
+        while :; do
+            run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im"
+            received=$(cat "$E2E_WORK/vte-bytes-$probe_case" 2>/dev/null || true)
+            if [ "$received" = expanded ] && [ "$attempt" -lt 5 ]; then
+                attempt=$((attempt + 1))
+                sleep 1
+                continue
+            fi
+            break
+        done
+        if [ "$received" = ';e2e' ]; then
+            log "pass gnome-$probe_case the terminal received the trigger unchanged"
+        else
+            log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+            tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
+        fi
+    done
+    cp "$E2E_WORK/expansions-preedit-on.toml" "$vte_config.tmp"
+    chmod 0600 "$vte_config.tmp"
+    mv "$vte_config.tmp" "$vte_config"
 }
 
 # Open the VTE fixture with GTK's IBus module or its Wayland module (GNOME's
@@ -1966,6 +2012,7 @@ env -i \
     E2E_BROWSER_BIN="$browser_bin" \
     E2E_ONLY="$only" \
     E2E_VTE_PROBE_ROUNDS="${WX_GNOME_VTE_PROBE_ROUNDS:-3}" \
+    E2E_REQUIRE_VTE="${E2E_REQUIRE_VTE:-0}" \
     E2E_BROWSER_NO_SANDBOX="${E2E_BROWSER_NO_SANDBOX:-0}" \
     E2E_PROJECT_DIR="$project_dir" \
     E2E_UUID="$uuid" \
@@ -1986,6 +2033,10 @@ grep '^probe gnome-vte' "$work/results.txt" | while IFS= read -r probe_line; do
     printf '::notice title=GNOME VTE probe::%s\n' "$probe_line"
 done
 expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active engine-identity deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login engine-identity-after-login gnome-gtk-after-login'
+if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
+    # Terminal coverage must not disappear with a missing dependency.
+    expected_checks="$expected_checks gnome-vte-wayexpand-ibus gnome-vte-wayexpand-wayland gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland"
+fi
 missing_check=
 for check in $expected_checks; do
     if ! grep -F "pass $check" "$work/results.txt" >/dev/null; then
