@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand why` and the GUI's next step now share one diagnosis of the
+  latest IBus field, so they no longer disagree. Before, for a terminal
+  whose terminal support state was unknown, or a field of unknown type,
+  whose latest input matched no trigger, `wayexpand why` pointed at the
+  trigger while the GUI pointed at the field.
 - A configuration file watcher that could not be started is now tried
   again every 30 seconds. Before, a temporary failure (such as an
   exhausted inotify instance limit) left the daemon picking up edits only

@@ -798,6 +798,55 @@ impl TerminalFieldState {
     }
 }
 
+/// What a field's latest evidence means, decided once so `wayexpand why`
+/// and the GUI's next step cannot disagree; each only words and acts on it.
+///
+/// The order matters:
+/// 1. a terminal with terminal preedit off refuses replacement whatever the
+///    trigger, so pointing at the snippet would send the user the wrong way;
+/// 2. a no-match from the latest key is the newest evidence about the field;
+/// 3. otherwise a terminal's own state decides what its lack of replacement
+///    means;
+/// 4. otherwise the field verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldDiagnosis {
+    TerminalPreeditOff,
+    TriggerNotMatched,
+    /// A terminal whose state is not [`TerminalFieldState::PreeditOff`].
+    /// The verdict is kept for front ends that word an unknown terminal
+    /// state through it.
+    Terminal {
+        state: TerminalFieldState,
+        verdict: IbusFieldVerdict,
+    },
+    Verdict(IbusFieldVerdict),
+}
+
+impl FieldDiagnosis {
+    pub fn of(field: &IbusFieldActivity) -> Self {
+        Self::from_parts(
+            IbusFieldVerdict::of(field),
+            TerminalFieldState::of(field),
+            Some(field.latest_match),
+        )
+    }
+
+    /// The diagnosis from a field's verdict, terminal state and latest
+    /// outcome, for callers that keep those parts rather than the field.
+    pub fn from_parts(
+        verdict: IbusFieldVerdict,
+        terminal: Option<TerminalFieldState>,
+        latest_match: Option<IbusLatestMatch>,
+    ) -> Self {
+        match terminal {
+            Some(TerminalFieldState::PreeditOff) => Self::TerminalPreeditOff,
+            _ if latest_match == Some(IbusLatestMatch::NoMatch) => Self::TriggerNotMatched,
+            Some(state) => Self::Terminal { state, verdict },
+            None => Self::Verdict(verdict),
+        }
+    }
+}
+
 impl IbusFieldVerdict {
     pub fn of(field: &IbusFieldActivity) -> Self {
         if field.is_owned_by_evdev() {
@@ -1001,6 +1050,38 @@ mod tests {
         assert_eq!(
             TerminalFieldState::of(&refused),
             Some(TerminalFieldState::ReplacementRefused)
+        );
+    }
+
+    /// WX-1226G-04: the one classification order `wayexpand why` and the
+    /// GUI share.
+    #[test]
+    fn field_diagnosis_puts_terminal_preedit_off_then_a_no_match_first() {
+        use IbusFieldVerdict as V;
+        use TerminalFieldState as T;
+        let no_match = Some(IbusLatestMatch::NoMatch);
+        let refused = Some(IbusLatestMatch::Refused);
+        assert_eq!(
+            FieldDiagnosis::from_parts(V::NoSurroundingText, Some(T::PreeditOff), no_match),
+            FieldDiagnosis::TerminalPreeditOff
+        );
+        for terminal in [None, Some(T::PreeditUnknown), Some(T::PreeditReady)] {
+            assert_eq!(
+                FieldDiagnosis::from_parts(V::NoContentType, terminal, no_match),
+                FieldDiagnosis::TriggerNotMatched,
+                "{terminal:?}"
+            );
+        }
+        assert_eq!(
+            FieldDiagnosis::from_parts(V::Mismatch, Some(T::ReplacementRefused), refused),
+            FieldDiagnosis::Terminal {
+                state: T::ReplacementRefused,
+                verdict: V::Mismatch
+            }
+        );
+        assert_eq!(
+            FieldDiagnosis::from_parts(V::Sensitive, None, None),
+            FieldDiagnosis::Verdict(V::Sensitive)
         );
     }
 
