@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wayexpand_backend_ibus::{
     chain::{self, IbusChainReport, IbusCheckState, IbusDesktop},
     telemetry::{self, IbusFieldActivity, IbusLatestMatch},
-    IbusFieldVerdict,
+    IbusFieldVerdict, TerminalFieldState,
 };
 use wayexpand_core::{
     DaemonStatus, ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict,
@@ -641,13 +641,10 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
         });
     }
     let verdict = IbusFieldVerdict::of(field);
-    if verdict == IbusFieldVerdict::NoSurroundingText && field.terminal_purpose {
-        // A terminal, not a broken route: say so and name the opt-in.
-        return Some(InputMethodGuidance {
-            state: "terminal_preedit_off",
-            answer: TERMINAL_PREEDIT_OFF_ANSWER,
-            action: TERMINAL_PREEDIT_OFF_ACTION,
-        });
+    if let Some(terminal) = TerminalFieldState::of(field) {
+        // A terminal: whether experimental terminal support is on decides
+        // what its lack of replacement means.
+        return Some(terminal_guidance(terminal));
     }
     let specific = match verdict {
         IbusFieldVerdict::NoSurroundingText => Some((
@@ -687,7 +684,7 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
         return Some(InputMethodGuidance {
             state,
             answer,
-            action: ibus_field_action(verdict, field.latest_match, field.terminal_purpose),
+            action: ibus_field_action(verdict, field.latest_match, TerminalFieldState::of(field)),
         });
     }
     None
@@ -765,7 +762,7 @@ fn report_json(
             "verdict": recent_typed.map(|field| IbusFieldVerdict::of(field).label()),
             "field_focus_state": focus_state,
             "target_application_identified": false,
-            "next_action": recent_typed.map(|field| ibus_field_action(IbusFieldVerdict::of(field), field.latest_match, field.terminal_purpose))
+            "next_action": recent_typed.map(|field| ibus_field_action(IbusFieldVerdict::of(field), field.latest_match, TerminalFieldState::of(field)))
                 .or_else(|| Some(ibus_no_current_field_action(field.keys_seen))),
             "keys": recent_typed.map(|field| field.keys),
             "expansions": recent_typed.map(|field| field.expansions),
@@ -840,7 +837,7 @@ fn report_json(
                     } else {
                         format!("{} Focus changed since this input; WayExpand cannot identify the application from this telemetry.", sentence(verdict.explanation()))
                     },
-                    "next_action": ibus_field_action(verdict, field.latest_match, field.terminal_purpose),
+                    "next_action": ibus_field_action(verdict, field.latest_match, TerminalFieldState::of(field)),
                     "pattern_match": pattern_match,
                     "delivery_status": delivery_status,
                     "application_delivery_verified": false,
@@ -1078,7 +1075,7 @@ fn print_report(
                         runnable_cli_suggestion(ibus_field_action(
                             verdict,
                             field.latest_match,
-                            field.terminal_purpose
+                            TerminalFieldState::of(field)
                         ))
                     );
                 }
@@ -1505,18 +1502,43 @@ fn sentence(clause: &str) -> String {
     sentence
 }
 
-const TERMINAL_PREEDIT_OFF_ANSWER: &str = "The most recently observed IBus field is a terminal. Terminals give WayExpand no text before the cursor, so it does not expand there unless experimental terminal support is on. This is a limit of the terminal, not a broken installation.";
-
-const TERMINAL_PREEDIT_OFF_ACTION: &str = "Turn on \"Expand in terminals through IBus (experimental)\" in WayExpand's settings, or add `ibus_terminal_preedit = true` under `[settings]` in your configuration. Then type a harmless trigger in the terminal and check the result. Held trigger characters are shown even at a password prompt that does not echo, and regular-expression triggers never match in terminals.";
+/// Guidance for a terminal field, from whether terminal preedit was on.
+fn terminal_guidance(state: TerminalFieldState) -> InputMethodGuidance {
+    match state {
+        TerminalFieldState::PreeditOff => InputMethodGuidance {
+            state: "terminal_preedit_off",
+            answer: "The most recently observed IBus field is a terminal, and experimental terminal support is off. Terminals give WayExpand no text before the cursor, so it does not expand there without it. This is a limit of the terminal, not a broken installation.",
+            action: "Turn on \"Expand in terminals through IBus (experimental)\" in WayExpand's settings, or add `ibus_terminal_preedit = true` under `[settings]` in your configuration. Then type a harmless trigger in the terminal and check the result. Held trigger characters are shown even at a password prompt that does not echo, and regular-expression triggers never match in terminals.",
+        },
+        TerminalFieldState::PreeditUnknown => InputMethodGuidance {
+            state: "terminal_preedit_unknown",
+            answer: "The most recently observed IBus field is a terminal, but the IBus engine's status does not say whether experimental terminal support was on. Terminals give WayExpand no text before the cursor, so without that support they never expand.",
+            action: "Check that \"Expand in terminals through IBus (experimental)\" is on in WayExpand's settings (`ibus_terminal_preedit = true` under `[settings]`). If it is, restart the IBus engine with `ibus restart` so it reports its current state, then type a harmless trigger in the terminal and rerun `wayexpand why`.",
+        },
+        TerminalFieldState::ReplacementRefused => InputMethodGuidance {
+            state: "terminal_replacement_refused",
+            answer: "The most recently observed IBus field is a terminal with experimental terminal support on, but WayExpand refused its latest replacement: the characters it held back did not confirm the trigger, for example after the cursor moved or a key was typed that the terminal handled itself.",
+            action: "Type the trigger again in one go, without moving the cursor, and check the result. Regular-expression triggers never match in terminals; use a literal trigger there. Replace `TRIGGER` with your trigger and run `wayexpand explain 'TRIGGER'` to check it.",
+        },
+        TerminalFieldState::PreeditReady => InputMethodGuidance {
+            state: "terminal_preedit_ready",
+            answer: "The most recently observed IBus field is a terminal with experimental terminal support on. WayExpand holds typed trigger characters back there and has not refused a replacement in it.",
+            action: "Type a harmless literal trigger in the terminal and check the result; a matcher preview does not prove delivery. Regular-expression triggers never match in terminals.",
+        },
+    }
+}
 
 fn ibus_field_action(
     verdict: IbusFieldVerdict,
     latest_match: telemetry::IbusLatestMatch,
-    terminal: bool,
+    terminal: Option<TerminalFieldState>,
 ) -> &'static str {
     use IbusFieldVerdict as V;
     if latest_match == telemetry::IbusLatestMatch::NoMatch {
         return "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.";
+    }
+    if let Some(terminal) = terminal {
+        return terminal_guidance(terminal).action;
     }
     match verdict {
         V::OutputEmittedUnverified => {
@@ -1531,7 +1553,6 @@ fn ibus_field_action(
         V::Sensitive => {
             "WayExpand intentionally suppresses expansion in sensitive fields. Test in a normal text field instead."
         }
-        V::NoSurroundingText if terminal => TERMINAL_PREEDIT_OFF_ACTION,
         V::NoSurroundingText => {
             "This field cannot support safe automatic replacement. Open `wayexpand-gui --picker --copy-only` and paste manually."
         }
@@ -1638,6 +1659,9 @@ fn input_method_stage_status(
         "trigger_not_matched"
             | "field_no_surrounding_text"
             | "terminal_preedit_off"
+            | "terminal_preedit_unknown"
+            | "terminal_replacement_refused"
+            | "terminal_preedit_ready"
             | "sensitive_field"
             | "output_submitted_unverified"
             | "surrounding_text_mismatch"
@@ -2173,15 +2197,16 @@ mod tests {
             .contains("--install-system-integration"));
     }
 
-    /// A terminal shares no text before the cursor. Without terminal
-    /// preedit that is the terminal's limit, not a broken installation, and
-    /// `why` must say so and name the opt-in (WX-1226-05).
+    /// A terminal shares no text before the cursor. What that means
+    /// depends on whether terminal preedit was on: `why` must tell the user
+    /// to enable it only when it is off (WX-1226-05, WX-1226A-05).
     #[test]
-    fn a_terminal_without_surrounding_text_points_to_terminal_preedit() {
-        let terminal = IbusFieldActivity {
+    fn terminal_guidance_follows_whether_terminal_preedit_was_on() {
+        let refused = IbusFieldActivity {
             focused: true,
             content_type: telemetry::IbusContentTypeState::Normal,
             terminal_purpose: true,
+            terminal_preedit_active: Some(false),
             surrounding_capability: true,
             surrounding_reports: 3,
             keys: 5,
@@ -2190,36 +2215,99 @@ mod tests {
             ..IbusFieldActivity::default()
         };
         assert_eq!(
-            IbusFieldVerdict::of(&terminal),
+            IbusFieldVerdict::of(&refused),
             IbusFieldVerdict::NoSurroundingText
         );
-        let guidance = recent_field_guidance(&terminal).unwrap();
+        let state = |field: &IbusFieldActivity| recent_field_guidance(field).unwrap().state;
+
+        // Off: name the opt-in.
+        let guidance = recent_field_guidance(&refused).unwrap();
         assert_eq!(guidance.state, "terminal_preedit_off");
         assert!(guidance.answer.contains("not a broken installation"));
         assert!(guidance.action.contains("ibus_terminal_preedit = true"));
         assert!(guidance.action.contains("Expand in terminals through IBus"));
         assert!(ibus_field_action(
             IbusFieldVerdict::NoSurroundingText,
-            terminal.latest_match,
-            true
+            refused.latest_match,
+            TerminalFieldState::of(&refused)
         )
         .contains("ibus_terminal_preedit = true"));
         let evidence = IbusFieldEvidence {
-            recent_typed: Some(terminal.clone()),
+            recent_typed: Some(refused.clone()),
             keys_seen: 5,
         };
         let report = report_json(None, Some(&evidence), 0, None, None, Some(&guidance));
         assert_eq!(report["diagnosis"]["state"], "terminal_preedit_off");
 
+        // On, and a replacement was refused: never suggest enabling it.
+        let on_refused = IbusFieldActivity {
+            terminal_preedit_active: Some(true),
+            ..refused.clone()
+        };
+        let guidance = recent_field_guidance(&on_refused).unwrap();
+        assert_eq!(guidance.state, "terminal_replacement_refused");
+        assert!(!guidance.action.contains("Turn on"));
+        assert!(guidance.action.contains("Regular-expression triggers"));
+        // A held prefix that did not confirm is reported as a mismatch.
+        let on_mismatch = IbusFieldActivity {
+            surrounding_nonempty: true,
+            last_refusal: Some(telemetry::IbusRefusal::SurroundingTextMismatch),
+            ..on_refused.clone()
+        };
+        assert_eq!(state(&on_mismatch), "terminal_replacement_refused");
+
+        // On, and nothing refused: ready, not broken.
+        let on_ready = IbusFieldActivity {
+            latest_match: IbusLatestMatch::Unknown,
+            last_refusal: None,
+            ..on_refused.clone()
+        };
+        assert_eq!(state(&on_ready), "terminal_preedit_ready");
+
+        // Status from an engine that did not record the setting.
+        let unknown = IbusFieldActivity {
+            terminal_preedit_active: None,
+            ..refused.clone()
+        };
+        let guidance = recent_field_guidance(&unknown).unwrap();
+        assert_eq!(guidance.state, "terminal_preedit_unknown");
+        assert!(guidance.action.contains("Check that"));
+
+        // A trigger that did not match is the same in a terminal.
+        let no_match = IbusFieldActivity {
+            latest_match: IbusLatestMatch::NoMatch,
+            ..on_refused.clone()
+        };
+        assert_eq!(state(&no_match), "trigger_not_matched");
+
         // The same refusal in a field that is not a terminal keeps the
         // generic answer: terminal preedit would not help there.
         let other = IbusFieldActivity {
             terminal_purpose: false,
-            ..terminal
+            terminal_preedit_active: None,
+            ..refused
         };
         let guidance = recent_field_guidance(&other).unwrap();
         assert_eq!(guidance.state, "field_no_surrounding_text");
         assert!(!guidance.action.contains("ibus_terminal_preedit"));
+
+        // Every terminal state is field-specific, so the report never
+        // blames the route for it.
+        for state in [
+            TerminalFieldState::PreeditOff,
+            TerminalFieldState::PreeditUnknown,
+            TerminalFieldState::ReplacementRefused,
+            TerminalFieldState::PreeditReady,
+        ] {
+            let guidance = terminal_guidance(state);
+            assert_eq!(
+                input_method_stage_status(&guidance, Some(&evidence)),
+                input_method_stage_status(
+                    &terminal_guidance(TerminalFieldState::PreeditOff),
+                    Some(&evidence)
+                ),
+            );
+        }
     }
 
     #[test]

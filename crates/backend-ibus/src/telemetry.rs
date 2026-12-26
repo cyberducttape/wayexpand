@@ -101,6 +101,13 @@ pub struct IbusFieldActivity {
     /// suggest the installation is broken. Absent (false) in older status.
     #[serde(default)]
     pub terminal_purpose: bool,
+    /// Whether experimental terminal preedit (`ibus_terminal_preedit`) was
+    /// on for this terminal field. `None` for a field that is not a
+    /// terminal and in status written by an engine that did not report it,
+    /// so diagnostics never tell the user to enable a setting that may
+    /// already be on.
+    #[serde(default)]
+    pub terminal_preedit_active: Option<bool>,
     pub surrounding_capability: bool,
     pub surrounding_reports: u64,
     pub surrounding_nonempty: bool,
@@ -481,8 +488,13 @@ impl IbusTelemetry {
         });
     }
 
-    pub fn terminal_purpose(&self, field: Option<u64>, terminal: bool) {
-        self.update_field(field, |field| field.terminal_purpose = terminal);
+    /// Record whether the field is a terminal and, for a terminal, whether
+    /// terminal preedit was on.
+    pub fn terminal_purpose(&self, field: Option<u64>, terminal: bool, preedit_enabled: bool) {
+        self.update_field(field, |field| {
+            field.terminal_purpose = terminal;
+            field.terminal_preedit_active = terminal.then_some(preedit_enabled);
+        });
     }
 
     pub fn surrounding_text(&self, field: Option<u64>, nonempty: bool) {
@@ -721,6 +733,45 @@ pub enum IbusFieldVerdict {
     Idle,
     /// Every key went to the app-scoped evdev route, which owns this app.
     EvdevRoute,
+}
+
+/// What a terminal field's lack of replacement means, from whether terminal
+/// preedit was on. Only for a terminal whose verdict is
+/// [`IbusFieldVerdict::NoSurroundingText`] or [`IbusFieldVerdict::Mismatch`]:
+/// every other verdict means the same in a terminal as anywhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalFieldState {
+    /// Terminal preedit is off, so terminals never get replacement.
+    PreeditOff,
+    /// The status does not say whether terminal preedit was on (written by
+    /// an engine from before it was recorded).
+    PreeditUnknown,
+    /// Terminal preedit is on, but the latest replacement was refused: the
+    /// held text did not confirm the trigger.
+    ReplacementRefused,
+    /// Terminal preedit is on and nothing was refused: the field is ready,
+    /// it simply shares no text before the cursor.
+    PreeditReady,
+}
+
+impl TerminalFieldState {
+    pub fn of(field: &IbusFieldActivity) -> Option<Self> {
+        if !field.terminal_purpose
+            || !matches!(
+                IbusFieldVerdict::of(field),
+                IbusFieldVerdict::NoSurroundingText | IbusFieldVerdict::Mismatch
+            )
+        {
+            return None;
+        }
+        let refused = field.latest_match == IbusLatestMatch::Refused;
+        Some(match field.terminal_preedit_active {
+            Some(false) => Self::PreeditOff,
+            None => Self::PreeditUnknown,
+            Some(true) if refused => Self::ReplacementRefused,
+            Some(true) => Self::PreeditReady,
+        })
+    }
 }
 
 impl IbusFieldVerdict {

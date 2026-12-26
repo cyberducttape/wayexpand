@@ -82,8 +82,12 @@ ibus_terminal_preedit = true
 settings) the engine expands in fields that report the terminal input
 purpose. While it is off, `wayexpand why` reports a terminal that refused
 replacement as `terminal_preedit_off` (the terminal's limit, not a broken
-installation), and `wayexpand setup --backend ibus` mentions this optional
-step when it finishes. A
+installation), the GUI's next step offers the setting, and
+`wayexpand setup --backend ibus` mentions this optional step when it
+finishes. With it on, `why` reports `terminal_replacement_refused` when the
+held text did not confirm a trigger, or `terminal_preedit_ready`; it reports
+`terminal_preedit_unknown` for status from an engine that did not record
+the setting. A
 possible trigger is held as preedit, drawn at the cursor but not yet sent to
 the terminal, and then committed either as the replacement or unchanged. The
 trigger never reaches the terminal, so nothing has to be deleted. Any key the

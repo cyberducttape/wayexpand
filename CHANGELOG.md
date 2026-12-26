@@ -13,11 +13,18 @@ All notable changes to WayExpand are documented here.
   - `wayexpand setup --backend ibus` ends with this optional step while the
     option is off.
   - `wayexpand why` answers `terminal_preedit_off` for a terminal that
-    refused replacement, instead of the generic "no surrounding text". It
-    says this is the terminal's limit, not a broken installation, and how
-    to opt in.
-  - The IBus engine's status now records `terminal_purpose` for each field.
-    Older status files read it as false.
+    refused replacement while terminal support is off, instead of the
+    generic "no surrounding text". It says this is the terminal's limit,
+    not a broken installation, and how to opt in. With terminal support
+    on, it never suggests enabling it: it reports
+    `terminal_replacement_refused` (the held text did not confirm the
+    trigger) or `terminal_preedit_ready`, and `terminal_preedit_unknown`
+    when the engine's status does not say.
+  - The GUI agrees: its next step and the Diagnostics field list offer the
+    terminal setting when it is off, instead of the Quick Picker.
+  - The IBus engine's status now records `terminal_purpose` and
+    `terminal_preedit_active` for each field. Older status files read them
+    as false and unknown.
 
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
