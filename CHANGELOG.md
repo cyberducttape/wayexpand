@@ -25,6 +25,10 @@ All notable changes to WayExpand are documented here.
   fails after the output backend has started (an organization policy
   rejection, the stdin reader) now also tears that backend down.
   `profiles/applications.toml` is validated before any backend starts.
+  The X11 end-to-end scenario `unicode-spare-keys-survive-restarts` restarts
+  the daemon repeatedly (`E2E_SPARE_RESTARTS`, default 10), each time with a
+  snippet that needs more characters than there are spare keycodes, and
+  checks after every stop that no spare stays mapped.
 
 - `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
   both in the first session and again after the simulated logout and login.

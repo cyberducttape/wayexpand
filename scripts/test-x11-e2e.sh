@@ -120,6 +120,10 @@ session_env=(
 if [ -n "${LD_LIBRARY_PATH:-}" ]; then
     session_env+=(LD_LIBRARY_PATH="$LD_LIBRARY_PATH")
 fi
+# Restart count for unicode-spare-keys-survive-restarts.
+if [ -n "${E2E_SPARE_RESTARTS:-}" ]; then
+    session_env+=(E2E_SPARE_RESTARTS="$E2E_SPARE_RESTARTS")
+fi
 
 # -displayfd picks a free display number and reports it once the server
 # accepts connections. No TCP listener; local clients need no cookie.

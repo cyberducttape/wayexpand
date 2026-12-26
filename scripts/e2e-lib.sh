@@ -2479,6 +2479,58 @@ EOF
     printf '; spare keycodes restored after the daemon exited'
 }
 
+# Repeated daemon restarts (E2E_SPARE_RESTARTS, default 10), each with a
+# snippet that needs more characters than there are spare keycodes, and a
+# normal stop (SIGTERM). Every stop must give every borrowed spare back, or
+# a later run has none left and the snippet stops arriving.
+scenario_unicode_spare_keys_survive_restarts() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";nine"
+replacement = "漢字日本語中文韓国"
+EOF
+    spare_restarts=${E2E_SPARE_RESTARTS:-10}
+    case "$spare_restarts" in
+        '' | *[!0-9]*)
+            printf 'E2E_SPARE_RESTARTS must be a number'
+            return 2
+            ;;
+    esac
+    still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国") || return 2
+    if [ -n "$still_mapped" ]; then
+        printf 'spare keycodes already mapped before the first run: %s' \
+            "$(printf '%s' "$still_mapped" | tr -d '\n')"
+        return 2
+    fi
+    start_input_method_case start_sink || return 2
+    spare_text=
+    spare_run=1
+    while [ "$spare_run" -le "$spare_restarts" ]; do
+        if [ "$spare_run" -gt 1 ]; then
+            start_daemon || {
+                printf 'run %s: the daemon did not start' "$spare_run"
+                return 2
+            }
+        fi
+        expand_in e2e-a "$spare_text" ";nine" || return 2
+        spare_text="${spare_text}漢字日本語中文韓国"
+        wait_until 100 sink_text_is e2e-a "$spare_text" || {
+            printf 'run %s of %s: the snippet did not arrive; ' "$spare_run" "$spare_restarts"
+            describe e2e-a
+            return 1
+        }
+        stop_daemon
+        still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国") || return 2
+        if [ -n "$still_mapped" ]; then
+            printf 'run %s of %s: spare keycodes still map after the daemon exited: %s' \
+                "$spare_run" "$spare_restarts" "$(printf '%s' "$still_mapped" | tr -d '\n')"
+            return 1
+        fi
+        spare_run=$((spare_run + 1))
+    done
+    printf '%s restarts; every snippet arrived and every stop restored the spare keycodes' "$spare_restarts"
+}
+
 scenario_word_boundary_reinserts_delimiter() {
     write_config <<'EOF'
 [[expansion]]
