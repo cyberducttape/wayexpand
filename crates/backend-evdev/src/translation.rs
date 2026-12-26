@@ -185,12 +185,19 @@ impl EvdevSource {
             }
         };
 
+        // A device's first state takes its locks from the device's own LEDs;
+        // later states keep the locks tracked from its key events.
+        let leds = self
+            .devices
+            .get(device_index)
+            .and_then(|device| device.lock_leds());
         let layout = &mut self.device_layout_states[device_index];
-        let locked_modifiers = layout
-            .state
-            .as_ref()
-            .map(|state| state.serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED))
-            .unwrap_or_default();
+        let locked_modifiers = match layout.state.as_ref() {
+            Some(state) => {
+                state.serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED)
+            }
+            None => locked_mods_from_leds(&keymap, leds),
+        };
         let mut state = State::new(keymap);
         state.update_mask(0, 0, locked_modifiers, 0, 0, snapshot.group as usize);
         if let Some(pressed) = self.pressed.get(device_index) {
@@ -269,9 +276,16 @@ impl EvdevSource {
                 return false;
             }
         };
-        let locked_modifiers = self
-            .state
-            .serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED);
+        let locked_modifiers = if self.locks_seeded {
+            self.state
+                .serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED)
+        } else {
+            // The first trusted layout: a Caps Lock or Num Lock already on
+            // produced no key event, so take the locks from the LEDs.
+            self.locks_seeded = true;
+            let leds = self.devices.iter().find_map(|device| device.lock_leds());
+            locked_mods_from_leds(&keymap, leds)
+        };
         self.state = State::new(keymap);
         self.state
             .update_mask(0, 0, locked_modifiers, 0, 0, snapshot.group as usize);
@@ -309,6 +323,22 @@ impl EvdevSource {
             self.queue_event(event);
         }
     }
+}
+
+/// The locked-modifier mask for `keymap` that lock LEDs report: Caps Lock
+/// is the `Lock` modifier, Num Lock the `Mod2` it is bound to in standard
+/// keymaps. Without LEDs nothing is locked, as before.
+pub(super) fn locked_mods_from_leds(keymap: &Keymap, leds: Option<device::LockLeds>) -> u32 {
+    let Some(leds) = leds else {
+        return 0;
+    };
+    let mut mask = 0;
+    for (lit, name) in [(leds.caps, "Lock"), (leds.num, "Mod2")] {
+        if let Some(index) = lit.then(|| keymap.mod_get_index(name)).flatten() {
+            mask |= 1u32.checked_shl(index as u32).unwrap_or(0);
+        }
+    }
+    mask
 }
 
 /// Compile a snapshot's keymap: the compositor's own keymap text when it

@@ -123,6 +123,7 @@ fn source_with_provider(provider: Box<dyn KeyboardLayoutProvider>) -> EvdevSourc
         state: test_state(),
         layout_provider: provider,
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: None,
         layout_available: false,
         raw_key_events_total: 0,
@@ -608,6 +609,7 @@ fn readable_fake_keyboard_events_are_processed_and_disconnect_resets_state() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -689,6 +691,7 @@ fn output_monitor_observes_physical_input_without_refreshing_devices() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -783,6 +786,7 @@ fn hotplug_test_source(directory: &std::path::Path) -> (EvdevSource, UnixStream)
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -874,6 +878,7 @@ fn topology_notification_interrupts_before_a_buffered_raw_event_slice() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -920,6 +925,7 @@ fn buffered_key_activity_interrupts_before_raw_backlog_translation() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -969,6 +975,7 @@ fn output_monitor_detects_modifier_activity_without_matcher_input() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1018,6 +1025,7 @@ fn oversized_device_batches_are_translated_in_bounded_slices_without_loss() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1083,6 +1091,7 @@ fn event_slice_budget_does_not_hide_input_waiting_on_another_device() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1124,6 +1133,7 @@ fn press(state: &mut State, code: u16) -> Option<InputEvent> {
         state: std::mem::replace(state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1180,6 +1190,7 @@ fn auto_repeat_forwards_text_without_a_hotkey_event() {
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1211,6 +1222,7 @@ fn release_events_do_not_emit_text() {
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1240,6 +1252,7 @@ fn held_keys_are_tracked_until_released() {
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1282,6 +1295,7 @@ fn identical_keycodes_remain_held_across_devices() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1340,6 +1354,7 @@ fn surviving_keyboard_modifiers_are_replayed_after_disconnect() {
             state: test_state(),
             layout_provider: Box::new(TestLayoutProvider),
             device_layout_states: Vec::new(),
+            locks_seeded: false,
             layout_generation: Some(1),
             layout_available: true,
             raw_key_events_total: 0,
@@ -1412,6 +1427,7 @@ fn quiet_period_rejects_already_queued_input() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1443,6 +1459,7 @@ fn auto_repeat_does_not_clear_the_held_key() {
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1473,6 +1490,7 @@ fn disconnect_resets_held_keys_and_modifier_state() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1513,6 +1531,7 @@ fn held_key_at_release_deadline_is_rejected() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1541,6 +1560,7 @@ fn empty_device_set_is_not_treated_as_a_successful_poll() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1571,6 +1591,7 @@ fn pending_event_overflow_resets_the_queue_and_accepts_fresh_input() {
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
         device_layout_states: Vec::new(),
+        locks_seeded: false,
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1652,4 +1673,138 @@ fn compositor_keymap_text_is_used_with_its_active_group() {
     assert!(source
         .take_pending_events()
         .contains(&InputEvent::TextChar('y')));
+}
+
+/// A keyboard that reports lock LEDs, as the compositor sets them.
+struct LedKeyboard(PathBuf, UnixStream, Option<device::LockLeds>);
+
+impl LedKeyboard {
+    fn boxed(name: &str, leds: Option<device::LockLeds>) -> Box<dyn device::KeyboardDeviceAccess> {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        Box::new(Self(
+            PathBuf::from(format!("/dev/input/{name}")),
+            reader,
+            leds,
+        ))
+    }
+}
+
+impl device::KeyboardDeviceAccess for LedKeyboard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.0.file_name()?.to_str()
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.1.as_fd()
+    }
+
+    fn fetch_events(&mut self, output: &mut Vec<evdev::InputEvent>) -> std::io::Result<()> {
+        output.clear();
+        Ok(())
+    }
+
+    fn lock_leds(&self) -> Option<device::LockLeds> {
+        self.2
+    }
+}
+
+const CAPS_ON: Option<device::LockLeds> = Some(device::LockLeds {
+    caps: true,
+    num: false,
+});
+
+fn us_layout() -> Arc<Mutex<Option<KeyboardLayoutSnapshot>>> {
+    Arc::new(Mutex::new(Some(KeyboardLayoutSnapshot {
+        generation: 1,
+        group: 0,
+        rules: None,
+        model: Some("pc105".into()),
+        layout: Some("us".into()),
+        variant: None,
+        options: None,
+        keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
+    })))
+}
+
+fn tap(source: &mut EvdevSource, device: usize, keycode: u16) -> Vec<InputEvent> {
+    source.translate_for_device(
+        device,
+        evdev::InputEvent::new(evdev::EventType::KEY.0, keycode, 1),
+    );
+    let events = source.take_pending_events();
+    source.translate_for_device(
+        device,
+        evdev::InputEvent::new(evdev::EventType::KEY.0, keycode, 0),
+    );
+    source.take_pending_events();
+    events
+}
+
+/// A Caps Lock already on when capture starts produced no key event; the
+/// keyboard LED tells. Without it every letter was read in the wrong case,
+/// and each later toggle kept the two views inverted.
+#[test]
+fn caps_lock_on_at_startup_is_taken_from_the_keyboard_led() {
+    let layout = us_layout();
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&layout))));
+    source.devices = vec![LedKeyboard::boxed("kbd", CAPS_ON)];
+    assert!(tap(&mut source, 0, 30).contains(&InputEvent::TextChar('A')));
+    // Turning Caps Lock off is tracked from the key, as before.
+    tap(&mut source, 0, 58);
+    assert!(tap(&mut source, 0, 30).contains(&InputEvent::TextChar('a')));
+    // The LED is read only for the first layout: a later layout change keeps
+    // the tracked state even though this fake LED still says "on".
+    let changed = KeyboardLayoutSnapshot {
+        generation: 2,
+        ..layout.lock().unwrap().clone().unwrap()
+    };
+    *layout.lock().unwrap() = Some(changed);
+    assert!(tap(&mut source, 0, 30).contains(&InputEvent::TextChar('a')));
+}
+
+#[test]
+fn a_keyboard_without_lock_leds_starts_unlocked_as_before() {
+    let layout = us_layout();
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(layout)));
+    source.devices = vec![LedKeyboard::boxed("kbd", None)];
+    assert!(tap(&mut source, 0, 30).contains(&InputEvent::TextChar('a')));
+}
+
+/// Num Lock on at startup: keypad digits are digits, not navigation keys.
+#[test]
+fn num_lock_on_at_startup_is_taken_from_the_keyboard_led() {
+    let layout = us_layout();
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(layout)));
+    source.devices = vec![LedKeyboard::boxed(
+        "kbd",
+        Some(device::LockLeds {
+            caps: false,
+            num: true,
+        }),
+    )];
+    // KEY_KP1
+    let events = tap(&mut source, 0, 79);
+    assert!(
+        events.contains(&InputEvent::TextChar('1')),
+        "events: {events:?}"
+    );
+}
+
+/// With per-device layouts each keyboard's first state takes its own LEDs.
+#[test]
+fn each_keyboards_first_state_takes_its_own_lock_leds() {
+    let mut source = source_with_provider(Box::new(DeviceSpecificLayoutProvider));
+    source.devices = vec![
+        LedKeyboard::boxed("us-keyboard", CAPS_ON),
+        LedKeyboard::boxed("de-keyboard", None),
+    ];
+    source.pressed = vec![HashSet::new(), HashSet::new()];
+    source.device_layout_states = (0..2).map(|_| DeviceLayoutState::default()).collect();
+    assert!(tap(&mut source, 0, 30).contains(&InputEvent::TextChar('A')));
+    assert!(tap(&mut source, 1, 30).contains(&InputEvent::TextChar('a')));
 }

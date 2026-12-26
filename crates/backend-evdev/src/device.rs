@@ -20,6 +20,19 @@ pub(super) trait KeyboardDeviceAccess: Send {
     fn boottime_timestamps(&self) -> bool {
         false
     }
+    /// The Caps Lock and Num Lock LEDs, which the compositor keeps in step
+    /// with its lock state. `None` when the device has no such LEDs or they
+    /// cannot be read.
+    fn lock_leds(&self) -> Option<LockLeds> {
+        None
+    }
+}
+
+/// Lock LED state read from a keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LockLeds {
+    pub caps: bool,
+    pub num: bool,
 }
 
 pub struct KeyboardDevice {
@@ -88,6 +101,19 @@ impl KeyboardDeviceAccess for KeyboardDevice {
 
     fn fetch_events(&mut self, events: &mut Vec<evdev::InputEvent>) -> std::io::Result<()> {
         KeyboardDevice::fetch_events(self, events)
+    }
+
+    fn lock_leds(&self) -> Option<LockLeds> {
+        let supported = self.device.supported_leds()?;
+        if !supported.contains(evdev::LedCode::LED_CAPSL) {
+            return None;
+        }
+        let lit = self.device.get_led_state().ok()?;
+        Some(LockLeds {
+            caps: lit.contains(evdev::LedCode::LED_CAPSL),
+            num: supported.contains(evdev::LedCode::LED_NUML)
+                && lit.contains(evdev::LedCode::LED_NUML),
+        })
     }
 }
 
