@@ -695,6 +695,79 @@ fn emit_actions(
 /// not a client-document receipt. `ProcessKeyEvent` emits its own signals
 /// after releasing that lock, so a completion for an engine whose key output
 /// is still in flight is deferred and retried until it has finished.
+/// How often the IBus configuration thread tries again to start a watcher
+/// that could not be started.
+const WATCHER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Start a watcher on the configuration file's directory. Its events set
+/// `dirty` and leave one wake token in `wake`. `None` means the engine
+/// polls instead.
+fn start_config_watcher(
+    path: &std::path::Path,
+    dirty: &Arc<AtomicBool>,
+    wake: &mpsc::SyncSender<()>,
+) -> Option<notify::RecommendedWatcher> {
+    let callback_dirty = Arc::clone(dirty);
+    let callback_wake = wake.clone();
+    let mut watcher = match notify::recommended_watcher(move |_event| {
+        callback_dirty.store(true, Ordering::Release);
+        let _ = callback_wake.try_send(());
+    }) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            warn!(error = %error, "IBus configuration watch unavailable; using fallback polling");
+            return None;
+        }
+    };
+    let watch_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if let Err(error) = watcher.watch(watch_path, RecursiveMode::NonRecursive) {
+        warn!(
+            error = %error,
+            path = %watch_path.display(),
+            "IBus configuration watch unavailable; using fallback polling"
+        );
+        return None;
+    }
+    Some(watcher)
+}
+
+/// When to try again to start a configuration watcher that is missing.
+struct WatcherRecovery {
+    retry_at: Option<Instant>,
+}
+
+impl WatcherRecovery {
+    fn new(started: bool, now: Instant) -> Self {
+        Self {
+            retry_at: (!started).then(|| now + WATCHER_RETRY_INTERVAL),
+        }
+    }
+
+    /// With no watcher and a retry due, call `start` once. Returns whether
+    /// that installed a watcher; a failure schedules the next attempt.
+    fn retry<W>(
+        &mut self,
+        watcher: &mut Option<W>,
+        now: Instant,
+        start: impl FnOnce() -> Option<W>,
+    ) -> bool {
+        if watcher.is_some() || self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return false;
+        }
+        *watcher = start();
+        if watcher.is_some() {
+            self.retry_at = None;
+            true
+        } else {
+            self.retry_at = Some(now + WATCHER_RETRY_INTERVAL);
+            false
+        }
+    }
+}
+
 fn run_completion_pump(
     wakeups: mpsc::Receiver<OwnedObjectPath>,
     instances: Instances,
@@ -1209,28 +1282,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
             // Filesystem notifications are hints to rescan, not work items.
             // Keep one wake token and coalesce all changes behind the flag.
             let watch_dirty = Arc::new(AtomicBool::new(false));
-            let callback_dirty = Arc::clone(&watch_dirty);
             let (watch_sender, watch_receiver) = mpsc::sync_channel(1);
-            let mut watcher = notify::recommended_watcher(move |_event| {
-                callback_dirty.store(true, Ordering::Release);
-                let _ = watch_sender.try_send(());
-            })
-            .ok();
-            if let Some(active_watcher) = watcher.as_mut() {
-                let watch_path = config_watch_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                if let Err(error) = active_watcher.watch(watch_path, RecursiveMode::NonRecursive) {
-                    warn!(
-                        error = %error,
-                        path = %watch_path.display(),
-                        "IBus configuration watch unavailable; using fallback polling"
-                    );
-                    watcher = None;
-                }
-            } else {
-                warn!("IBus configuration watch unavailable; using fallback polling");
-            }
+            let start_watcher = || {
+                start_config_watcher(&config_watch_path, &watch_dirty, &watch_sender)
+            };
+            let mut watcher = start_watcher();
+            let mut recovery = WatcherRecovery::new(watcher.is_some(), Instant::now());
+            reload_telemetry.config_watcher(watcher.is_some());
             let mut watched_layer_dirs = HashSet::new();
             // Generations count published configurations, so a layer edit
             // advances them even when the primary file is unchanged.
@@ -1238,6 +1296,16 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
             let mut fleet_signature = initial_fleet_signature;
             let mut reload_error = None;
             loop {
+                // A watcher that could not start (for example with the
+                // inotify instance limit exhausted) is tried again, so the
+                // engine does not poll until it is restarted. Only this
+                // configuration thread is involved: input contexts and an
+                // expansion in progress are not touched.
+                if recovery.retry(&mut watcher, Instant::now(), start_watcher) {
+                    info!("IBus configuration watcher started; fallback polling stopped");
+                    watched_layer_dirs.clear();
+                    reload_telemetry.config_watcher(true);
+                }
                 if let Some(active_watcher) = watcher.as_mut().filter(|_| fleet) {
                     watch_new_layer_dirs(active_watcher, &mut watched_layer_dirs);
                 }
@@ -2909,5 +2977,78 @@ replacement = "signature"
             adapter.drain_completed_commands_with(|_| Ok::<(), &str>(())),
             Ok(0)
         );
+    }
+
+    /// WX-1226F-02: a missing configuration watcher is tried again on a
+    /// bounded schedule instead of leaving the engine polling until restart.
+    #[test]
+    fn a_missing_configuration_watcher_is_retried_on_a_schedule() {
+        let start = Instant::now();
+        let mut recovery = WatcherRecovery::new(false, start);
+        let mut watcher: Option<u8> = None;
+        let mut attempts = 0;
+        // Not due yet: nothing is tried.
+        assert!(!recovery.retry(&mut watcher, start, || {
+            attempts += 1;
+            Some(1)
+        }));
+        assert_eq!(attempts, 0);
+        // Due, but the start fails again: the next attempt is scheduled.
+        let due = start + WATCHER_RETRY_INTERVAL;
+        assert!(!recovery.retry(&mut watcher, due, || {
+            attempts += 1;
+            None
+        }));
+        assert_eq!(attempts, 1);
+        assert!(!recovery.retry(&mut watcher, due, || {
+            attempts += 1;
+            Some(1)
+        }));
+        assert_eq!(
+            attempts, 1,
+            "a failed attempt is not repeated before the interval"
+        );
+        // The next due attempt installs the watcher, and then nothing more.
+        let next = due + WATCHER_RETRY_INTERVAL;
+        assert!(recovery.retry(&mut watcher, next, || {
+            attempts += 1;
+            Some(1)
+        }));
+        assert_eq!(watcher, Some(1));
+        assert!(
+            !recovery.retry(&mut watcher, next + WATCHER_RETRY_INTERVAL * 10, || {
+                attempts += 1;
+                Some(2)
+            })
+        );
+        assert_eq!((attempts, watcher), (2, Some(1)));
+        // A watcher that started at once never retries.
+        let mut started = WatcherRecovery::new(true, start);
+        let mut present = Some(1);
+        assert!(!started.retry(&mut present, start + WATCHER_RETRY_INTERVAL, || Some(2)));
+    }
+
+    #[test]
+    fn the_configuration_watcher_starts_once_its_directory_can_be_watched() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-watcher-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let directory = root.join("wayexpand");
+        let path = directory.join("expansions.toml");
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (wake, woken) = mpsc::sync_channel(1);
+        // The directory does not exist yet, so nothing can be watched.
+        assert!(start_config_watcher(&path, &dirty, &wake).is_none());
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let watcher = start_config_watcher(&path, &dirty, &wake);
+        assert!(watcher.is_some());
+        std::fs::write(&path, "").unwrap();
+        assert!(woken.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert!(dirty.load(Ordering::Acquire));
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

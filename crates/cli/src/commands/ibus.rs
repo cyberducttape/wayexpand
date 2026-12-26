@@ -234,6 +234,7 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "config_generation_mismatches": reading.status.config_generation_mismatches,
             "config_reload_failures": reading.status.config_reload_failures,
             "config_reload_error": reading.status.config_reload_error,
+            "config_watcher": reading.status.config_watcher,
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,
@@ -321,6 +322,13 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
         report.operational_readiness().label(),
         stages.join(" · ")
     );
+    if report.activity.as_ref().is_some_and(|reading| {
+        reading.live && reading.status.config_watcher.as_deref() == Some("polling")
+    }) {
+        println!(
+            "Configuration watcher: UNAVAILABLE; the IBus engine checks for edits every 250 ms and tries to start a watcher every 30 s. A lasting failure usually means the inotify instance limit (fs.inotify.max_user_instances) is exhausted."
+        );
+    }
     match &report.activity {
         Some(reading) if !reading.status.recent_fields.is_empty() => {
             println!("Recent fields (newest last; no text is recorded):");

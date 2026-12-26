@@ -214,6 +214,12 @@ pub struct IbusStatus {
     /// Stable, content-free error identifier for the last failed reload attempt.
     #[serde(default)]
     pub config_reload_error: Option<String>,
+    /// `active` while a filesystem watcher reports configuration edits,
+    /// `polling` while none could be started and the engine checks the
+    /// files every 250 ms instead (a new watcher is tried every 30 s).
+    /// Absent in older status and before the watcher was first set up.
+    #[serde(default)]
+    pub config_watcher: Option<String>,
     /// Engine objects IBus currently holds.
     pub engines: u64,
     /// Distinct D-Bus clients currently owning engine contexts.
@@ -303,6 +309,7 @@ impl IbusTelemetry {
                     config_generation_mismatches: 0,
                     config_reload_failures: 0,
                     config_reload_error: None,
+                    config_watcher: None,
                     engines: 0,
                     context_owners: 0,
                     context_limit: 0,
@@ -417,6 +424,13 @@ impl IbusTelemetry {
     }
 
     /// Publish a complete reload result without exposing configuration data.
+    /// Publish whether configuration edits are watched or polled.
+    pub fn config_watcher(&self, active: bool) {
+        self.update(|state| {
+            state.status.config_watcher = Some(if active { "active" } else { "polling" }.into());
+        });
+    }
+
     pub fn config_reload_finished(
         &self,
         outcome: ReloadOutcome,
