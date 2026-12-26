@@ -3194,7 +3194,29 @@ impl GuiApp {
                         .small()
                         .color(palette.muted),
                 );
-                if verdict == wayexpand_backend_ibus::IbusFieldVerdict::NoSurroundingText {
+                if wayexpand_backend_ibus::TerminalFieldState::of(field)
+                    == Some(wayexpand_backend_ibus::TerminalFieldState::PreeditOff)
+                {
+                    // A terminal with terminal support off: point to the
+                    // setting, as `wayexpand why` and the next step do.
+                    ui.label(
+                        RichText::new(
+                            self.strings
+                                .problem_text(super::Problem::TerminalPreeditOff),
+                        )
+                        .small()
+                        .color(palette.warning),
+                    );
+                    if ui
+                        .small_button(
+                            self.strings
+                                .action_label(super::NextAction::OpenTerminalSetting),
+                        )
+                        .clicked()
+                    {
+                        self.perform_next_step(super::NextAction::OpenTerminalSetting);
+                    }
+                } else if verdict == wayexpand_backend_ibus::IbusFieldVerdict::NoSurroundingText {
                     ui.label(
                         RichText::new(no_surrounding_text_guidance(&self.strings))
                             .small()
