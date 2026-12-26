@@ -789,6 +789,12 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
 #[test]
 fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
     let (directory, path, mut config) = watched_test_config();
+    // Without a watcher only the 60 s integrity poll notices the saves.
+    // Say so rather than time out without a reason (WX-1226D-01).
+    assert!(
+        config._watcher.is_some(),
+        "the configuration watcher did not start (inotify instance limit?)"
+    );
     for replacement in ["first", "second", "final"] {
         let temporary = directory.join("config.toml.tmp");
         write_config(&temporary, &config_text(replacement));
@@ -812,9 +818,20 @@ fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
         if result.insert == "final" && config.healthy() {
             break;
         }
+        // Which stage stalled: the watcher, the worker, or promotion.
         assert!(
             Instant::now() < deadline,
-            "latest atomic save was not loaded"
+            "latest atomic save was not loaded: insert={:?} healthy={} watcher={} \
+             dirty={} debounce_pending={} in_flight={} rebuild_after_in_flight={} \
+             retry_due_at_set={}",
+            result.insert,
+            config.healthy(),
+            config._watcher.is_some(),
+            config.watch_dirty.load(Ordering::Acquire),
+            config.watch_check_after.is_some(),
+            config.in_flight.is_some(),
+            config.rebuild_after_in_flight,
+            config.retry_state.retry_at.is_some(),
         );
         thread::sleep(Duration::from_millis(10));
     }

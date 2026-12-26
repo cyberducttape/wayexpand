@@ -101,14 +101,20 @@ fn test_in_another_application_is_useful(problem: Problem) -> bool {
 }
 
 /// The next step for a terminal field, kept in line with `wayexpand why`:
-/// suggest terminal support only when it is known to be off.
+/// suggest terminal support only when it is known to be off, and with it on
+/// let a fresh no-match point at the trigger.
 fn terminal_next_step(
     state: wayexpand_backend_ibus::TerminalFieldState,
+    latest_match: Option<wayexpand_backend_ibus::telemetry::IbusLatestMatch>,
 ) -> Option<(Problem, Action)> {
+    use wayexpand_backend_ibus::telemetry::IbusLatestMatch;
     use wayexpand_backend_ibus::TerminalFieldState as T;
     match state {
         T::PreeditOff => Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting)),
         T::ReplacementRefused => Some((Problem::FieldTextMismatch, Action::TestInApplication)),
+        T::PreeditReady if latest_match == Some(IbusLatestMatch::NoMatch) => {
+            Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
+        }
         T::PreeditReady => Some((
             Problem::ApplicationDeliveryUnverified,
             Action::TestInApplication,
@@ -384,7 +390,7 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
         } else if let Some(step) = s
             .ibus_field_verdict
             .and(s.ibus_terminal_state)
-            .and_then(terminal_next_step)
+            .and_then(|state| terminal_next_step(state, s.ibus_latest_match))
         {
             Some(step)
         } else if let Some(verdict) = s.ibus_field_verdict {
@@ -1927,6 +1933,20 @@ mod tests {
                 Problem::ApplicationDeliveryUnverified,
                 Action::TestInApplication
             ))
+        );
+        // A fresh no-match: terminal support first while it is off, the
+        // trigger once it is on (WX-1226E-02, as `wayexpand why`).
+        let no_match = |state| Situation {
+            ibus_latest_match: Some(wayexpand_backend_ibus::telemetry::IbusLatestMatch::NoMatch),
+            ..terminal(state)
+        };
+        assert_eq!(
+            next_step(&no_match(T::PreeditOff)),
+            Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting))
+        );
+        assert_eq!(
+            next_step(&no_match(T::PreeditReady)),
+            Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
         );
         // Not known to be off: the ordinary field verdict applies.
         assert_eq!(

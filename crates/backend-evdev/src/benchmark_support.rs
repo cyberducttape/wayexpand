@@ -55,6 +55,7 @@ impl KeyboardLayoutProvider for BenchLayoutProvider {
             variant: None,
             options: None,
             keymap: None,
+            x11_caps_lock_mismatches: Vec::new(),
         })
     }
 }

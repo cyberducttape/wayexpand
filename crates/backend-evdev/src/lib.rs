@@ -230,6 +230,10 @@ pub struct KeyboardLayoutSnapshot {
     /// is used instead of the RMLVO names above, which some compositors
     /// (Sway) do not report.
     pub keymap: Option<std::sync::Arc<str>>,
+    /// X11 only: keystrokes, as (X keycode, Shift, Level3), that the X
+    /// server resolves to another character than this keymap while Caps
+    /// Lock is on. XTEST output avoids them under Caps Lock.
+    pub x11_caps_lock_mismatches: Vec<(u8, bool, bool)>,
 }
 
 /// Supplies the active compositor keymap to raw evdev capture. Returning

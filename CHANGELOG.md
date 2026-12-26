@@ -14,6 +14,90 @@ All notable changes to WayExpand are documented here.
   `polling`, or `starting` while a switched library's watcher is
   installed), and `wayexpand doctor` says so while it is `polling`,
   without marking the machine unhealthy.
+- Terminal diagnostics no longer blame terminal support for an older
+  refusal. Turning `ibus_terminal_preedit` on while a terminal kept focus
+  left the earlier refusal (recorded with the option off) on the field, so
+  `wayexpand why` and the GUI reported `terminal_replacement_refused`, as if
+  terminal support had failed. A change in a field's terminal state now
+  clears its previous key outcome, and an earlier expansion in the same
+  field no longer stands in for it (that fallback is kept only for status
+  written by older engines), so turning terminal support off after an
+  expansion is reported too. And with terminal support off, a trigger
+  that did not match no longer sends you to check the snippet: no trigger
+  can be replaced in a terminal until the option is on, so both `wayexpand
+  why` and the GUI say that first. With it on, a non-matching trigger still
+  gets trigger guidance, now in the GUI too.
+- End-to-end test integrity:
+  - The compositor test runners now also reject a session that recorded no
+    planned scenarios. Before, results plus a completion marker were enough
+    to pass when the plan was missing or empty.
+  - `E2E_REQUIRE_VTE=1` makes `scripts/test-gnome-e2e.sh` fail unless its
+    VTE terminal checks ran and passed: expansion through GTK's IBus module
+    and through its Wayland module, and a new check that the terminal gets
+    the trigger unchanged when terminal preedit is off. Without it, those
+    checks are still skipped when GTK 4 VTE introspection data is missing.
+    The standalone `WX_GNOME_E2E_ONLY=vte-probe` mode applies the same rule
+    and exits nonzero on any failure. Terminal bytes are compared exactly,
+    so a stray trailing newline fails. The preedit-off case waits for the
+    IBus engine to report the new configuration generation in every
+    context, runs once, and requires that the engine saw the typed keys.
+  - The KWin `terminal-paste-shortcut` scenario failed intermittently in CI
+    (Konsole received `^V`). It now confirms its preconditions instead of
+    sleeping: Konsole's recorder is running, the clipboard holds the seeded
+    text (read over ext-data-control, which does not take focus), and a
+    plain key reaches the terminal before the shortcut is sent. A failure
+    reports the received bytes and the clipboard's types.
+  - `scripts/test-e2e-scenario-results.sh` checks that every scenario a
+    session script, suite list or CI runner command names has a
+    `scenario_*` function, so a deleted scenario fails there instead of
+    only as "unknown scenario" in one compositor's run.
+  - Strict VTE mode requires every planned repetition by its exact name;
+    one passing round no longer stands in for the others.
+  - A zero `WX_GNOME_VTE_PROBE_ROUNDS` or `E2E_SPARE_RESTARTS` is rejected
+    instead of passing without running the cases it counts.
+  - The GNOME suite restarts ibus-daemon while a VTE terminal holds part of
+    a trigger, through GTK's IBus module and GNOME's own input method, and
+    requires exactly the typed text afterwards: the held prefix is kept,
+    nothing expands, and typing continues through a new engine process.
+- X11 layout verification now also checks the X server's key types. Before
+  typing, WayExpand compared the server's symbols and modifier maps with the
+  layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select
+  each level. Two keymaps can hold the same symbols and still differ there,
+  so the injector could type a different character than it planned. The
+  check now works out, from the server's key types, the keysym each key
+  produces in the active group. It does this for every combination the
+  injector types with (none, Shift, Level3/AltGr, Shift+Level3), with Caps
+  Lock both off and on. Without Caps Lock it requires the same result as
+  the compiled layout. Differences on keys that type no character are still
+  ignored. A difference that appears only with Caps Lock does not reject the
+  layout: the X server and libxkbcommon assign some keys different automatic
+  types. French AltGr+s, for example, gives `ß` in libxkbcommon and `ẞ` on
+  the X server under Caps Lock. While Caps Lock is on, XTEST output avoids
+  those keystrokes and types the characters through a spare keycode instead.
+  Each layout group is verified and cached on its own, so switching between
+  layouts never reuses another group's result. Modifier maps now look up
+  virtual modifiers through the server's compact table; they used to index
+  it by modifier bit, which rejected valid keymaps with sparse virtual
+  modifiers. A new check against a real X server verifies both groups of
+  `us,de`, `de,us` and `fr,us`.
+
+- **X11 output typed lowercase letters in upper case under Caps Lock in two
+  cases.** On a key whose type does not consume Caps Lock (French `é 2`),
+  applications upper-case the symbol, so `é` arrived as `É`; and a letter
+  typed through a spare keycode came out in upper case for the same reason.
+  The injector now plans keys with the Caps Lock transformation applied, and
+  under Caps Lock maps a spare for a lowercase letter as a lower/upper pair
+  typed with Shift. The X11 end-to-end harness now types the shared layout
+  texts on `de`, `fr`, `us(intl)`, `us(altgr-intl)` and `ru`, `ẞ` and French
+  ligatures, French text with Caps Lock on, and eight switches between the
+  groups of `us,de`. Its stand-in application now decodes keys as an
+  XKB-aware client does (group, AltGr level and Caps Lock from the server's
+  XKB map); it used to read group 2 as AltGr and ignore Caps Lock.
+  XTEST output also stops, before the next character, when Caps Lock
+  changes during an expansion: its keystrokes were planned for the earlier
+  state. The injector reads Caps Lock changes from XKB state events it
+  already received, so no character costs an extra round trip to the X
+  server.
 - Terminal expansion on the IBus route is easier to find. Terminals give
   IBus no text before the cursor, so WayExpand works in an editor but not in
   a terminal until experimental terminal support (`ibus_terminal_preedit`)

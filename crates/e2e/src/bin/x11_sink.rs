@@ -2,9 +2,11 @@
 //!
 //! The X11 counterpart of `wx-e2e-sink`: a plain X window whose `WM_CLASS`
 //! is APP_ID and which records exactly the key events the X server
-//! delivered while it had input focus. Keys are decoded the way a core-
-//! protocol (Xlib) client decodes them: through the server's key mapping
-//! (groups and the AltGr level included),
+//! delivered while it had input focus. Keys are decoded the way an
+//! XKB-aware Xlib client decodes them: through the server's key mapping
+//! (groups, the AltGr level and Caps Lock included; the sink enables XKB,
+//! so the server reports the group in the event state, as it does to GTK,
+//! Qt and Xlib),
 //! fetched again only when the next key arrives after a MappingNotify, so a
 //! mapping changed too soon after a key press shows up as a wrong
 //! character here as it would in a real application. After every change it
@@ -14,6 +16,7 @@
 use std::{fs::File, io::Write, path::PathBuf};
 
 use anyhow::{bail, Context, Result};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -34,8 +37,9 @@ struct Sink {
     text: Vec<char>,
     cursor: usize,
     keys: u64,
-    /// The server's mapping as last fetched, and whether it is stale.
-    mapping: Option<(u8, u8, Vec<u32>)>,
+    /// The server's XKB key symbols as last fetched (first keycode and one
+    /// entry per key), or None when stale.
+    mapping: Option<(u8, Vec<xkb::KeySymMap>)>,
 }
 
 impl Sink {
@@ -60,40 +64,93 @@ impl Sink {
 
     fn keysym(&mut self, conn: &RustConnection, keycode: u8, state: KeyButMask) -> Result<u32> {
         if self.mapping.is_none() {
-            let setup = conn.setup();
-            let (min, max) = (setup.min_keycode, setup.max_keycode);
-            let reply = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
-            self.mapping = Some((min, reply.keysyms_per_keycode, reply.keysyms));
+            let reply = conn
+                .xkb_get_map(
+                    xkb::ID::USE_CORE_KBD.into(),
+                    xkb::MapPart::KEY_SYMS,
+                    xkb::MapPart::from(0u16),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    xkb::VMod::from(0u16),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )?
+                .reply()?;
+            let keys = reply.map.syms_rtrn.unwrap_or_default();
+            self.mapping = Some((reply.first_key_sym, keys));
         }
-        let (min, per, keysyms) = self.mapping.as_ref().expect("fetched above");
-        let per = usize::from(*per);
-        let Some(index) = keycode.checked_sub(*min).map(usize::from) else {
+        let (min, keys) = self.mapping.as_ref().expect("fetched above");
+        let Some(key) = keycode
+            .checked_sub(*min)
+            .and_then(|index| keys.get(usize::from(index)))
+        else {
             return Ok(0);
         };
-        let syms = keysyms.get(index * per..(index + 1) * per).unwrap_or(&[]);
-        // With XKB, the core mapping lists group 1 levels 1-2, group 2
-        // levels 1-2, then group 1 levels 3-4 and group 2 levels 3-4, and
-        // the event state carries the group in bits 13-14. Level 3 (AltGr)
-        // is Mod5 in the standard keymaps.
-        let group = usize::from((u16::from(state) >> 13) & 1);
+        // The XKB map lists each group's levels in turn, `width` per group.
+        // The event state carries the group in bits 13-14 (the sink enabled
+        // XKB); a group past the key's own wraps, as XKB's default does.
+        // Level 3 (AltGr) is Mod5 in the standard keymaps.
+        let groups = usize::from(key.group_info & 0x0f);
+        let width = usize::from(key.width);
+        if groups == 0 || width == 0 {
+            return Ok(0);
+        }
+        let group = usize::from((u16::from(state) >> 13) & 0x03) % groups;
         let level3 = state.contains(KeyButMask::MOD5);
-        let column = if level3 { 4 + 2 * group } else { 2 * group };
-        let first = syms.get(column).copied().unwrap_or(0);
-        let second = syms.get(column + 1).copied().unwrap_or(0);
+        let base = if level3 { 2 } else { 0 };
+        let level = |offset: usize| {
+            if base + offset < width {
+                key.syms
+                    .get(group * width + base + offset)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let first = level(0);
+        let second = level(1);
         let shifted = state.contains(KeyButMask::SHIFT);
-        // The core protocol rule: with Shift, the second symbol, or the
-        // upper case of the first when there is none.
-        Ok(match (shifted, second) {
+        let caps_lock = state.contains(KeyButMask::LOCK);
+        // A lower/upper letter pair has an alphabetic key type, where Caps
+        // Lock selects the other level as Shift does and Shift with Caps
+        // Lock gives the first. On any other key Caps Lock is not consumed,
+        // and the client upper-cases a lowercase symbol.
+        let alphabetic = upper(first) != first && (second == 0 || second == upper(first));
+        let level_two = if alphabetic {
+            shifted != caps_lock
+        } else {
+            shifted
+        };
+        let keysym = match (level_two, second) {
             (false, _) => first,
             (true, 0) => upper(first),
             (true, second) => second,
+        };
+        Ok(if caps_lock && !alphabetic {
+            upper(keysym)
+        } else {
+            keysym
         })
     }
 
     fn press(&mut self, conn: &RustConnection, keycode: u8, state: KeyButMask) -> Result<()> {
         let keysym = self.keysym(conn, keycode, state)?;
         let ch = xkeysym::Keysym::new(keysym).key_char();
-        eprintln!("wx-e2e-x11-sink: key {keycode} sym {keysym:#x} text {ch:?}");
+        eprintln!(
+            "wx-e2e-x11-sink: key {keycode} state {:#06x} sym {keysym:#x} text {ch:?}",
+            u16::from(state)
+        );
         match keysym {
             0xff08 => {
                 if self.cursor > 0 {
@@ -146,6 +203,21 @@ fn main() -> Result<()> {
         bail!("usage: wx-e2e-x11-sink APP_ID STATE_FILE");
     };
     let (conn, screen) = RustConnection::connect(None).context("connecting to the X server")?;
+    conn.xkb_use_extension(1, 0)?
+        .reply()
+        .context("the X server has no XKB extension")?;
+    // An XKB client learns of a changed map from XKB's own events, as Xlib
+    // does; the core MappingNotify is kept too.
+    conn.xkb_select_events(
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::EventType::from(0u16),
+        xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+        // MapNotify is delivered only for the map parts named here.
+        xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+        xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+        &xkb::SelectEventsAux::default(),
+    )?
+    .check()?;
     let root = conn.setup().roots[screen].root;
     let window = conn.generate_id()?;
     conn.create_window(
@@ -198,7 +270,17 @@ fn main() -> Result<()> {
                 sink.press(&conn, event.detail, event.state)?;
             }
             // Fetched again at the next key, as Xlib does.
-            Event::MappingNotify(_) => {
+            event @ (Event::MappingNotify(_)
+            | Event::XkbMapNotify(_)
+            | Event::XkbNewKeyboardNotify(_)) => {
+                eprintln!(
+                    "wx-e2e-x11-sink: mapping changed: {}",
+                    match event {
+                        Event::MappingNotify(_) => "core",
+                        Event::XkbMapNotify(_) => "xkb map",
+                        _ => "xkb keyboard",
+                    }
+                );
                 sink.mapping = None;
                 continue;
             }
