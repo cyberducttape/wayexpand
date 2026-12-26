@@ -132,6 +132,7 @@ fn snapshot_for(
         variant: None,
         options: None,
         keymap: Some(Arc::clone(keymap)),
+        x11_caps_lock_mismatches: Vec::new(),
     })
 }
 

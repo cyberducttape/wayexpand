@@ -434,6 +434,7 @@ fn snapshot_for(keyboard: &SwayKeyboard, keymap: &Arc<str>) -> KeyboardLayoutSna
         variant: None,
         options: None,
         keymap: Some(Arc::clone(keymap)),
+        x11_caps_lock_mismatches: Vec::new(),
     }
 }
 

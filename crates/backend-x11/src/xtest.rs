@@ -28,7 +28,11 @@ use x11rb::{
 };
 use xkbcommon_rs::{xkb_state::KeyDirection, Keymap, State};
 
-use crate::{connect, layout::compile_snapshot, X11Error, X11LayoutSnapshot};
+use crate::{
+    connect,
+    layout::{compile_snapshot, keycode_of, CapsLockMismatch},
+    X11Error, X11LayoutSnapshot,
+};
 
 pub const BACKEND_NAME: &str = "xtest";
 const MAX_TEXT_CHARS: usize = 512;
@@ -89,6 +93,9 @@ pub struct XTestInjector {
     /// sync shows every request they made succeeded.
     submitted_units: Vec<(OutputUnit, usize)>,
     unsynced: usize,
+    /// Caps Lock changed after the character map was planned (seen from
+    /// an XKB state event; no round trip per character).
+    caps_lock_changed: bool,
 }
 
 impl XTestInjector {
@@ -107,6 +114,18 @@ impl XTestInjector {
         if !reply.supported {
             return Err(X11Error::MissingExtension("XKEYBOARD"));
         }
+        // Caps Lock decides which keystroke types a letter. Its changes are
+        // read from these events between characters, so output planned for
+        // one Caps Lock state stops when the state changes.
+        conn.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::from(0u16),
+            xkb::EventType::STATE_NOTIFY,
+            xkb::MapPart::from(0u16),
+            xkb::MapPart::from(0u16),
+            &xkb::SelectEventsAux::default(),
+        )?
+        .check()?;
         let spares = spare_keycodes(&conn)?;
         Ok(Self {
             conn,
@@ -119,12 +138,16 @@ impl XTestInjector {
             progress: 0,
             submitted_units: Vec::new(),
             unsynced: 0,
+            caps_lock_changed: false,
         })
     }
 
     /// Bring the character map up to date with the active layout and the
     /// server's Caps Lock state.
     pub(crate) fn ensure_layout(&mut self) -> Result<(), InjectorError> {
+        // Events from before this read describe older states.
+        while self.conn.poll_for_event().map_err(protocol)?.is_some() {}
+        self.caps_lock_changed = false;
         let snapshot =
             (self.layout_source)().ok_or_else(|| error("the active keyboard layout is unknown"))?;
         let locked = self
@@ -162,12 +185,33 @@ impl XTestInjector {
 
     fn check_generation(&mut self, expected: u64) -> Result<(), InjectorError> {
         self.check()?;
+        if self.caps_lock_changed_since_planning()? {
+            return Err(error(
+                "Caps Lock changed during output; remaining text was stopped",
+            ));
+        }
         if (self.layout_source)().map(|snapshot| snapshot.generation) != Some(expected) {
             return Err(error(
                 "keyboard layout or focus changed during output; remaining text was stopped",
             ));
         }
         Ok(())
+    }
+
+    /// Whether a Caps Lock change arrived since the character map was
+    /// planned. Reads only events already received.
+    fn caps_lock_changed_since_planning(&mut self) -> Result<bool, InjectorError> {
+        let Some(planned) = self.layout.as_ref().map(|layout| layout.caps_lock) else {
+            return Ok(false);
+        };
+        while let Some(event) = self.conn.poll_for_event().map_err(protocol)? {
+            if let x11rb::protocol::Event::XkbStateNotify(event) = event {
+                if event.locked_mods.contains(ModMask::LOCK) != planned {
+                    self.caps_lock_changed = true;
+                }
+            }
+        }
+        Ok(self.caps_lock_changed)
     }
 
     fn key(&mut self, keycode: u8, press: bool) -> Result<(), InjectorError> {
@@ -267,13 +311,19 @@ impl XTestInjector {
         Ok(())
     }
 
-    /// A spare keycode typing `ch`, mapping one if needed.
-    fn spare_for(&mut self, ch: char, generation: u64) -> Result<u8, InjectorError> {
+    /// A spare keycode holding `assigned` (see `spare_mapping`), mapping
+    /// one if needed.
+    fn spare_for(
+        &mut self,
+        ch: char,
+        assigned: [u32; 2],
+        generation: u64,
+    ) -> Result<u8, InjectorError> {
         let matching = self
             .spares
             .iter()
             .enumerate()
-            .filter(|(_, spare)| spare.available && spare.ch == Some(ch))
+            .filter(|(_, spare)| spare.available && spare.assigned_mapping == Some(assigned))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         for index in matching {
@@ -326,8 +376,6 @@ impl XTestInjector {
 
             let keycode = self.spares[index].keycode;
             let previous = self.spares[index].assigned_mapping;
-            let keysym = keysym_for(ch);
-            let assigned = [keysym, keysym];
             // Check ownership and remap with the server grabbed, so no other
             // client can change this keycode between the check and the
             // change. The grab covers only these few round trips, never
@@ -429,9 +477,10 @@ impl XTestInjector {
                     if stroke.level3 { level3 } else { None },
                 )?,
                 None => {
-                    let keycode = self.spare_for(ch, generation)?;
+                    let (mapping, with_shift) = spare_mapping(ch, layout.caps_lock);
+                    let keycode = self.spare_for(ch, mapping, generation)?;
                     self.check_generation(generation)?;
-                    self.tap(keycode, None, None)?;
+                    self.tap(keycode, with_shift.then_some(shift), None)?;
                 }
             }
             self.submit(OutputUnit::Inserted);
@@ -615,19 +664,22 @@ fn keysym_for(ch: char) -> u32 {
     xkeysym::Keysym::from_char(ch).raw()
 }
 
-/// The keycode whose first-level symbol in the active group is `keysym`.
-fn keycode_of(keymap: &Keymap, group: usize, keysym: u32) -> Option<u8> {
-    keymap
-        .iter_keycodes()
-        .copied()
-        .filter(|&keycode| keycode <= 255)
-        .filter(|&keycode| {
-            keymap
-                .key_get_syms_by_level(keycode, group, 0)
-                .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == keysym))
-        })
-        .min()
-        .map(|keycode| keycode as u8)
+/// The two symbols a spare keycode gets for `ch`, and whether Shift is held
+/// when it is typed. `[ch, ch]` normally. Under Caps Lock a lowercase letter
+/// with a one-character upper case would come out upper case, because that
+/// key type does not consume Lock; `[ch, upper]` gives the key an alphabetic
+/// type instead, where Shift with Caps Lock selects `ch`.
+fn spare_mapping(ch: char, caps_lock: bool) -> ([u32; 2], bool) {
+    let keysym = keysym_for(ch);
+    if caps_lock && ch.is_lowercase() {
+        let mut upper = ch.to_uppercase();
+        if let (Some(upper), None) = (upper.next(), upper.next()) {
+            if upper != ch {
+                return ([keysym, keysym_for(upper)], true);
+            }
+        }
+    }
+    ([keysym, keysym], false)
 }
 
 fn build_layout(
@@ -665,8 +717,27 @@ fn build_layout(
             if keycode > 255 {
                 continue;
             }
-            for sym in state.key_get_syms(keycode) {
-                let Some(ch) = sym.key_char() else {
+            // The server would type another character with this keystroke
+            // under Caps Lock; such characters go through a spare keycode.
+            if caps_lock
+                && snapshot.caps_lock_mismatches.contains(&CapsLockMismatch {
+                    keycode: keycode as u8,
+                    shift: with_shift,
+                    level3: with_level3,
+                })
+            {
+                continue;
+            }
+            // One symbol, after the Caps Lock transformation clients apply:
+            // where a key's type does not consume Lock (French `é 2`),
+            // Caps Lock upper-cases a lowercase symbol, so that key types
+            // `É`, not `é`. A key with several symbols on a level types
+            // several characters and is not used for any of them.
+            {
+                let Some(ch) = state
+                    .key_get_one_sym(keycode)
+                    .and_then(|sym| sym.key_char())
+                else {
                     continue;
                 };
                 // Return and Tab produce '\r' and '\t'; a newline is typed
@@ -826,8 +897,94 @@ mod tests {
             layout: Some("us".into()),
             variant: Some(String::new()),
             options: None,
+            caps_lock_mismatches: Vec::new(),
         };
         Some((compile_snapshot(&snapshot)?, snapshot))
+    }
+
+    /// A keystroke the server resolves differently under Caps Lock (French
+    /// AltGr+s, WX-1226B-02) is never planned while Caps Lock is on, so its
+    /// characters go through a spare keycode; without Caps Lock it is used.
+    /// French `<AE02>` is `é 2`: its key type does not consume Lock, so
+    /// under Caps Lock clients upper-case its first level to `É`. That key
+    /// must not be planned for `é` then.
+    #[test]
+    fn caps_lock_upper_cases_symbols_on_keys_that_do_not_consume_it() {
+        let snapshot = X11LayoutSnapshot {
+            generation: 1,
+            layout: Some("fr".into()),
+            variant: Some(String::new()),
+            rules: Some("evdev".into()),
+            model: Some("pc105".into()),
+            ..X11LayoutSnapshot::default()
+        };
+        let Some(keymap) = compile_snapshot(&snapshot) else {
+            return;
+        };
+        let unlocked = build_layout(&keymap, &snapshot, false).unwrap();
+        assert_eq!(unlocked.chars[&'é'].keycode, 11);
+        let locked = build_layout(&keymap, &snapshot, true).unwrap();
+        assert!(
+            locked
+                .chars
+                .get(&'é')
+                .is_none_or(|stroke| stroke.keycode != 11),
+            "under Caps Lock <AE02> types É, not é"
+        );
+        let upper = locked.chars[&'É'];
+        assert_eq!(
+            (upper.keycode, upper.shift, upper.level3),
+            (11, false, false)
+        );
+        // Letters keep the inverted Shift level.
+        assert!(locked.chars[&'a'].shift);
+    }
+
+    #[test]
+    fn spares_type_lowercase_letters_exactly_under_caps_lock() {
+        let sym = keysym_for;
+        assert_eq!(spare_mapping('é', false), ([sym('é'), sym('é')], false));
+        assert_eq!(spare_mapping('é', true), ([sym('é'), sym('É')], true));
+        assert_eq!(spare_mapping('É', true), ([sym('É'), sym('É')], false));
+        assert_eq!(spare_mapping('漢', true), ([sym('漢'), sym('漢')], false));
+        // "ß".to_uppercase() is "SS": no one-character pair to use.
+        assert_eq!(spare_mapping('ß', true), ([sym('ß'), sym('ß')], false));
+    }
+
+    #[test]
+    fn caps_lock_mismatches_are_not_planned_under_caps_lock() {
+        let mut snapshot = X11LayoutSnapshot {
+            generation: 1,
+            layout: Some("fr".into()),
+            variant: Some(String::new()),
+            rules: Some("evdev".into()),
+            model: Some("pc105".into()),
+            ..X11LayoutSnapshot::default()
+        };
+        let Some(keymap) = compile_snapshot(&snapshot) else {
+            return;
+        };
+        snapshot.caps_lock_mismatches = vec![CapsLockMismatch {
+            keycode: 39,
+            shift: false,
+            level3: true,
+        }];
+        let unlocked = build_layout(&keymap, &snapshot, false).unwrap();
+        let sharp_s = unlocked.chars[&'ß'];
+        assert_eq!(
+            (sharp_s.keycode, sharp_s.shift, sharp_s.level3),
+            (39, false, true)
+        );
+        let locked = build_layout(&keymap, &snapshot, true).unwrap();
+        assert!(
+            locked
+                .chars
+                .values()
+                .all(|stroke| !(stroke.keycode == 39 && !stroke.shift && stroke.level3)),
+            "the mismatched keystroke is not used under Caps Lock"
+        );
+        // Letters on the same key keep their own keystrokes.
+        assert_eq!(locked.chars[&'s'].keycode, 39);
     }
 
     #[test]
@@ -914,6 +1071,55 @@ mod tests {
             .chars()
             .take(count)
             .collect()
+    }
+
+    /// Output planned without Caps Lock stops at the next character once
+    /// Caps Lock is locked, instead of typing letters at the wrong level.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_caps_lock_change_stops_planned_output() {
+        let (other, _) = crate::connect(None).unwrap();
+        other.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let lock = |locked| {
+            other
+                .xkb_latch_lock_state(
+                    xkb::ID::USE_CORE_KBD.into(),
+                    ModMask::LOCK,
+                    locked,
+                    false,
+                    xkb::Group::M1,
+                    ModMask::default(),
+                    false,
+                    0,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        // Start unlocked whatever an earlier check left behind.
+        lock(ModMask::default());
+        let mut injector = xvfb_injector();
+        let generation = injector.layout().generation;
+        assert!(!injector.layout().caps_lock);
+        injector.check_generation(generation).unwrap();
+        lock(ModMask::LOCK);
+        // The state event reaches the injector's connection; wait for it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stopped = loop {
+            match injector.check_generation(generation) {
+                Err(error) => break error,
+                Ok(()) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(()) => panic!("a Caps Lock change did not stop output"),
+            }
+        };
+        assert!(stopped.message.contains("Caps Lock"), "{}", stopped.message);
+        lock(ModMask::default());
+        // Planning again (the next expansion) reads the current state.
+        injector.layout = None;
+        injector.ensure_layout().unwrap();
+        injector.check_generation(generation).unwrap();
     }
 
     #[test]
