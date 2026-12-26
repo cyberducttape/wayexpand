@@ -2006,9 +2006,13 @@ PY
             log "fail gnome-gtk-after-login IBus did not serve WayExpand again after XWayland started"
             status=1
         else
-            assert_engine_is_build_under_test engine-identity-after-login
             run_gtk_ibus_case after-login ';e2e' expanded false 3
             log "pass gnome-gtk-after-login the reloaded session replaced a verified trigger in GTK"
+            # IBus starts an engine process only when a focused client uses
+            # it, so the identity of the restarted daemon's engine is checked
+            # once the GTK case has used it, not before (with Ubuntu 24.04's
+            # IBus no engine process was running yet).
+            assert_engine_is_build_under_test engine-identity-after-login
         fi
     fi
 fi
