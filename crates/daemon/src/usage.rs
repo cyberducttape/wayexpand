@@ -366,14 +366,14 @@ impl UsageRecorder {
         }
     }
 
-    fn wait_for_worker(&mut self) {
+    fn wait_for_worker(&mut self, limit: Duration) {
         if self.worker.is_none() {
             return;
         }
         let finished = self
             .worker_done
             .as_ref()
-            .is_some_and(|done| done.recv_timeout(SHUTDOWN_WAIT).is_ok());
+            .is_some_and(|done| done.recv_timeout(limit.min(SHUTDOWN_WAIT)).is_ok());
         if finished {
             if let Some(worker) = self.worker.take() {
                 if worker.join().is_err() {
@@ -393,7 +393,7 @@ impl UsageRecorder {
 
     fn stop(&mut self) {
         self.begin_stop();
-        self.wait_for_worker();
+        self.wait_for_worker(SHUTDOWN_WAIT);
     }
 
     /// Start the final asynchronous drain; call `wait_for_shutdown` when
@@ -402,8 +402,10 @@ impl UsageRecorder {
         self.begin_stop();
     }
 
-    pub fn wait_for_shutdown(&mut self) {
-        self.wait_for_worker();
+    /// Wait at most `limit` (and never longer than the recorder's own
+    /// bound) for the drain `request_shutdown` started.
+    pub fn wait_for_shutdown_within(&mut self, limit: Duration) {
+        self.wait_for_worker(limit);
     }
 }
 
@@ -595,7 +597,7 @@ mod tests {
         let mut recorder = UsageRecorder::new(path.clone());
         recorder.collect(&mut engine);
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
 
         assert!(metrics_snapshot().events_recorded_total > recorded_before);
         assert!(metrics_snapshot().events_persisted_total > persisted_before);
@@ -621,7 +623,7 @@ mod tests {
         let mut recorder = UsageRecorder::new(path.clone());
         recorder.pending.record(&event("a"));
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         assert_eq!(UsageStats::load(&path).unwrap().snippets["a"].count, 1);
 
         // A clear (file removed) is respected by the next save.
@@ -629,7 +631,7 @@ mod tests {
         let mut recorder = UsageRecorder::new(path.clone());
         recorder.pending.record(&event("b"));
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         let stats = UsageStats::load(&path).unwrap();
         assert!(!stats.snippets.contains_key("a"));
         assert_eq!(stats.snippets["b"].count, 1);
@@ -670,7 +672,7 @@ mod tests {
         expand(&mut engine);
         recorder.collect(&mut engine);
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
 
         let stats = UsageStats::load(&path).unwrap();
         assert_eq!(stats.snippets[&snippet_id].count, 1);
@@ -705,7 +707,7 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         recorder.collect(&mut engine);
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
 
         assert_eq!(
             UsageStats::load(&path).unwrap().snippets[&snippet_id].count,
@@ -732,7 +734,7 @@ mod tests {
         recorder.pending.record(&event("kept"));
         let started = Instant::now();
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         assert!(started.elapsed() < SHUTDOWN_WAIT);
         assert_eq!(UsageStats::load(&path).unwrap().snippets["kept"].count, 1);
         let _ = std::fs::remove_dir_all(directory);
@@ -763,7 +765,7 @@ mod tests {
         recorder.pending_generation = recorder.generation.lock().unwrap().value;
         recorder.pending.record(&event("after-clear"));
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         let stats = UsageStats::load(&path).unwrap();
         assert!(!stats.snippets.contains_key("persisted-before-clear"));
         assert!(!stats.snippets.contains_key("queued-before-clear"));
@@ -825,7 +827,7 @@ mod tests {
         assert_eq!(recorder.generation.lock().unwrap().value, 0);
         assert_eq!(recorder.pending.snippets["retained"].count, 1);
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -844,7 +846,7 @@ mod tests {
         let mut recorder = UsageRecorder::new(path);
         recorder.pending.record(&event("failure"));
         recorder.request_shutdown();
-        recorder.wait_for_shutdown();
+        recorder.wait_for_shutdown_within(SHUTDOWN_WAIT);
         assert!(metrics_snapshot().flush_failures_total > before);
         assert!(metrics_snapshot().events_dropped_total > dropped_before);
     }
