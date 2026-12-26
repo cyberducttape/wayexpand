@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
+  both in the first session and again after the simulated logout and login.
+  The engine must be a child of the session's own `ibus-daemon` (found
+  through the session's IBus address file), and its executable must be the
+  one named by the first `wayexpand.xml` on the session's IBus component
+  path. The test-only probe engine must also be registered. After the
+  restart, the registration wait now also requires the probe engine, so a
+  daemon that loaded an installed WayExpand instead of the private
+  components can no longer pass.
 - The compositor end-to-end runners (`scripts/test-{x11,sway,kwin,hyprland,niri,cosmic,labwc,wayfire}-e2e.sh`)
   no longer report success when their private session ends part-way. Before,
   only a timeout or an empty results file failed the run, so a session that
