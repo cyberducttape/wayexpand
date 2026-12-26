@@ -26,6 +26,19 @@ All notable changes to WayExpand are documented here.
   modifiers. A new check against a real X server verifies both groups of
   `us,de`, `de,us` and `fr,us`.
 
+- **X11 output typed lowercase letters in upper case under Caps Lock in two
+  cases.** On a key whose type does not consume Caps Lock (French `é 2`),
+  applications upper-case the symbol, so `é` arrived as `É`; and a letter
+  typed through a spare keycode came out in upper case for the same reason.
+  The injector now plans keys with the Caps Lock transformation applied, and
+  under Caps Lock maps a spare for a lowercase letter as a lower/upper pair
+  typed with Shift. The X11 end-to-end harness now types the shared layout
+  texts on `de`, `fr`, `us(intl)`, `us(altgr-intl)` and `ru`, `ẞ` and French
+  ligatures, French text with Caps Lock on, and eight switches between the
+  groups of `us,de`. Its stand-in application now decodes keys as an
+  XKB-aware client does (group, AltGr level and Caps Lock from the server's
+  XKB map); it used to read group 2 as AltGr and ignore Caps Lock.
+
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
   made that check fail, which stopped X11 output: the X server maps the

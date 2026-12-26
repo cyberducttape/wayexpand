@@ -271,13 +271,19 @@ impl XTestInjector {
         Ok(())
     }
 
-    /// A spare keycode typing `ch`, mapping one if needed.
-    fn spare_for(&mut self, ch: char, generation: u64) -> Result<u8, InjectorError> {
+    /// A spare keycode holding `assigned` (see `spare_mapping`), mapping
+    /// one if needed.
+    fn spare_for(
+        &mut self,
+        ch: char,
+        assigned: [u32; 2],
+        generation: u64,
+    ) -> Result<u8, InjectorError> {
         let matching = self
             .spares
             .iter()
             .enumerate()
-            .filter(|(_, spare)| spare.available && spare.ch == Some(ch))
+            .filter(|(_, spare)| spare.available && spare.assigned_mapping == Some(assigned))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         for index in matching {
@@ -330,8 +336,6 @@ impl XTestInjector {
 
             let keycode = self.spares[index].keycode;
             let previous = self.spares[index].assigned_mapping;
-            let keysym = keysym_for(ch);
-            let assigned = [keysym, keysym];
             // Check ownership and remap with the server grabbed, so no other
             // client can change this keycode between the check and the
             // change. The grab covers only these few round trips, never
@@ -433,9 +437,10 @@ impl XTestInjector {
                     if stroke.level3 { level3 } else { None },
                 )?,
                 None => {
-                    let keycode = self.spare_for(ch, generation)?;
+                    let (mapping, with_shift) = spare_mapping(ch, layout.caps_lock);
+                    let keycode = self.spare_for(ch, mapping, generation)?;
                     self.check_generation(generation)?;
-                    self.tap(keycode, None, None)?;
+                    self.tap(keycode, with_shift.then_some(shift), None)?;
                 }
             }
             self.submit(OutputUnit::Inserted);
@@ -619,6 +624,24 @@ fn keysym_for(ch: char) -> u32 {
     xkeysym::Keysym::from_char(ch).raw()
 }
 
+/// The two symbols a spare keycode gets for `ch`, and whether Shift is held
+/// when it is typed. `[ch, ch]` normally. Under Caps Lock a lowercase letter
+/// with a one-character upper case would come out upper case, because that
+/// key type does not consume Lock; `[ch, upper]` gives the key an alphabetic
+/// type instead, where Shift with Caps Lock selects `ch`.
+fn spare_mapping(ch: char, caps_lock: bool) -> ([u32; 2], bool) {
+    let keysym = keysym_for(ch);
+    if caps_lock && ch.is_lowercase() {
+        let mut upper = ch.to_uppercase();
+        if let (Some(upper), None) = (upper.next(), upper.next()) {
+            if upper != ch {
+                return ([keysym, keysym_for(upper)], true);
+            }
+        }
+    }
+    ([keysym, keysym], false)
+}
+
 fn build_layout(
     keymap: &Keymap,
     snapshot: &X11LayoutSnapshot,
@@ -665,8 +688,16 @@ fn build_layout(
             {
                 continue;
             }
-            for sym in state.key_get_syms(keycode) {
-                let Some(ch) = sym.key_char() else {
+            // One symbol, after the Caps Lock transformation clients apply:
+            // where a key's type does not consume Lock (French `é 2`),
+            // Caps Lock upper-cases a lowercase symbol, so that key types
+            // `É`, not `é`. A key with several symbols on a level types
+            // several characters and is not used for any of them.
+            {
+                let Some(ch) = state
+                    .key_get_one_sym(keycode)
+                    .and_then(|sym| sym.key_char())
+                else {
                     continue;
                 };
                 // Return and Tab produce '\r' and '\t'; a newline is typed
@@ -834,6 +865,52 @@ mod tests {
     /// A keystroke the server resolves differently under Caps Lock (French
     /// AltGr+s, WX-1226B-02) is never planned while Caps Lock is on, so its
     /// characters go through a spare keycode; without Caps Lock it is used.
+    /// French `<AE02>` is `é 2`: its key type does not consume Lock, so
+    /// under Caps Lock clients upper-case its first level to `É`. That key
+    /// must not be planned for `é` then.
+    #[test]
+    fn caps_lock_upper_cases_symbols_on_keys_that_do_not_consume_it() {
+        let snapshot = X11LayoutSnapshot {
+            generation: 1,
+            layout: Some("fr".into()),
+            variant: Some(String::new()),
+            rules: Some("evdev".into()),
+            model: Some("pc105".into()),
+            ..X11LayoutSnapshot::default()
+        };
+        let Some(keymap) = compile_snapshot(&snapshot) else {
+            return;
+        };
+        let unlocked = build_layout(&keymap, &snapshot, false).unwrap();
+        assert_eq!(unlocked.chars[&'é'].keycode, 11);
+        let locked = build_layout(&keymap, &snapshot, true).unwrap();
+        assert!(
+            locked
+                .chars
+                .get(&'é')
+                .is_none_or(|stroke| stroke.keycode != 11),
+            "under Caps Lock <AE02> types É, not é"
+        );
+        let upper = locked.chars[&'É'];
+        assert_eq!(
+            (upper.keycode, upper.shift, upper.level3),
+            (11, false, false)
+        );
+        // Letters keep the inverted Shift level.
+        assert!(locked.chars[&'a'].shift);
+    }
+
+    #[test]
+    fn spares_type_lowercase_letters_exactly_under_caps_lock() {
+        let sym = keysym_for;
+        assert_eq!(spare_mapping('é', false), ([sym('é'), sym('é')], false));
+        assert_eq!(spare_mapping('é', true), ([sym('é'), sym('É')], true));
+        assert_eq!(spare_mapping('É', true), ([sym('É'), sym('É')], false));
+        assert_eq!(spare_mapping('漢', true), ([sym('漢'), sym('漢')], false));
+        // "ß".to_uppercase() is "SS": no one-character pair to use.
+        assert_eq!(spare_mapping('ß', true), ([sym('ß'), sym('ß')], false));
+    }
+
     #[test]
     fn caps_lock_mismatches_are_not_planned_under_caps_lock() {
         let mut snapshot = X11LayoutSnapshot {
