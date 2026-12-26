@@ -68,6 +68,7 @@ impl KeyboardLayoutProvider for TestLayoutProvider {
             variant: None,
             options: None,
             keymap: None,
+            x11_caps_lock_mismatches: Vec::new(),
         })
     }
 }
@@ -98,6 +99,7 @@ impl KeyboardLayoutProvider for DeviceSpecificLayoutProvider {
             variant: None,
             options: None,
             keymap: None,
+            x11_caps_lock_mismatches: Vec::new(),
         })
     }
 }
@@ -352,6 +354,7 @@ fn layout_generation_change_resets_matcher_and_replays_held_modifiers() {
         variant: None,
         options: None,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 42, 1));
@@ -365,6 +368,7 @@ fn layout_generation_change_resets_matcher_and_replays_held_modifiers() {
         variant: None,
         options: None,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     });
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
     let events = source.take_pending_events();
@@ -387,6 +391,7 @@ fn keyboard_disconnect_reloads_same_non_default_layout_before_matching() {
         variant: None,
         options: None,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     let (reader_a, _writer_a) = UnixStream::pair().unwrap();
@@ -434,6 +439,7 @@ fn layout_change_preserves_locked_caps_state() {
         variant: Some(",".into()),
         options: None,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 58, 1));
@@ -450,6 +456,7 @@ fn layout_change_preserves_locked_caps_state() {
         variant: Some(",".into()),
         options: None,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     });
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
     let events = source.take_pending_events();
@@ -1625,6 +1632,7 @@ fn compositor_keymap_text_is_used_with_its_active_group() {
         variant: None,
         options: None,
         keymap: Some(Arc::from(text)),
+        x11_caps_lock_mismatches: Vec::new(),
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
 

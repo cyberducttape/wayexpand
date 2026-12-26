@@ -100,8 +100,13 @@ itself, at FocusOut, at Reset, and when the input source is switched to
 another IBus engine mid-trigger (verified with IBus 1.5.35 and CI's Ubuntu
 IBus). Unit tests cover a configuration reload and a field turning into a
 password field while text is held: the held text is committed before the
-next key, in order. Not covered: ibus-daemon exiting while text is held,
-where what happens to the client's preedit depends on the toolkit.
+next key, in order. `scripts/test-gnome-e2e.sh` restarts ibus-daemon
+(`ibus restart`) while a VTE terminal holds part of a trigger, through GTK's
+IBus module and through GNOME's own input method: the held text reaches the
+terminal unchanged, nothing expands, and typing continues through the new
+engine (verified with GNOME Shell 51, IBus 1.5.35 and VTE 0.84). Other
+toolkits, and an ibus-daemon that crashes instead of restarting, are not
+covered.
 
 Limits:
 

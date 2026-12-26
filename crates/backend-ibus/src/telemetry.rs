@@ -117,6 +117,15 @@ pub struct IbusFieldActivity {
     /// emitted expansion from being mistaken for the latest attempt.
     #[serde(default)]
     pub latest_match: IbusLatestMatch,
+    /// `latest_match` is `Unknown` as current evidence, not because the
+    /// status predates `latest_match`: a change in the field's state (its
+    /// content purpose, or terminal preedit through a reload) made the
+    /// previous outcome evidence about another configuration, or the latest
+    /// key was not captured. Classification then ignores the cumulative
+    /// counters instead of reading them as the latest result. Absent
+    /// (false) in older status.
+    #[serde(default)]
+    pub latest_match_cleared: bool,
     /// Keys passed through untouched because capture was off or sensitive.
     pub keys_without_capture: u64,
     /// Keys IBus left to the app-scoped evdev route because the focused app
@@ -518,16 +527,26 @@ impl IbusTelemetry {
             // A content-purpose change makes the prior key outcome historical
             // evidence for a different field state.
             field.latest_match = IbusLatestMatch::Unknown;
+            field.latest_match_cleared = true;
             field.last_refusal = None;
         });
     }
 
     /// Record whether the field is a terminal and, for a terminal, whether
-    /// terminal preedit was on.
+    /// terminal preedit was on. A change (such as a reload turning terminal
+    /// preedit on while the field keeps focus) makes the previous key
+    /// outcome evidence about a different configuration, so it is dropped:
+    /// a refusal recorded with preedit off must not read as preedit failing.
     pub fn terminal_purpose(&self, field: Option<u64>, terminal: bool, preedit_enabled: bool) {
         self.update_field(field, |field| {
+            let preedit = terminal.then_some(preedit_enabled);
+            if field.terminal_purpose != terminal || field.terminal_preedit_active != preedit {
+                field.latest_match = IbusLatestMatch::Unknown;
+                field.latest_match_cleared = true;
+                field.last_refusal = None;
+            }
             field.terminal_purpose = terminal;
-            field.terminal_preedit_active = terminal.then_some(preedit_enabled);
+            field.terminal_preedit_active = preedit;
         });
     }
 
@@ -560,6 +579,9 @@ impl IbusTelemetry {
             } else {
                 IbusLatestMatch::Unknown
             };
+            // An uncaptured key's Unknown is what this engine knows now (for
+            // example a terminal after a reload turned terminal preedit off).
+            field.latest_match_cleared = !captured;
             field.last_refusal = None;
         });
     }
@@ -571,6 +593,7 @@ impl IbusTelemetry {
         self.update_field(field, |field| {
             field.expansions = field.expansions.saturating_add(1);
             field.latest_match = IbusLatestMatch::OutputSubmitted;
+            field.latest_match_cleared = false;
         });
     }
 
@@ -614,6 +637,7 @@ impl IbusTelemetry {
             field.refusals.add(refusal);
             field.last_refusal = Some(refusal);
             field.latest_match = IbusLatestMatch::Refused;
+            field.latest_match_cleared = false;
         });
     }
 
@@ -816,7 +840,7 @@ impl IbusFieldVerdict {
         match field.latest_match {
             IbusLatestMatch::OutputSubmitted => return Self::OutputEmittedUnverified,
             IbusLatestMatch::NoMatch | IbusLatestMatch::Refused => {}
-            IbusLatestMatch::Unknown if field.expansions > 0 => {
+            IbusLatestMatch::Unknown if field.expansions > 0 && !field.latest_match_cleared => {
                 // Older status files contain only cumulative counters and
                 // cannot correlate them with the latest key.
                 return Self::OutputEmittedUnverified;
@@ -974,6 +998,105 @@ mod tests {
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(!serialized.contains("private-trigger"));
         assert!(!serialized.contains("replacement contents"));
+    }
+
+    #[test]
+    fn a_refusal_with_terminal_preedit_off_is_not_blamed_on_preedit_after_a_reload() {
+        let telemetry = IbusTelemetry::new();
+        let field = Some(telemetry.focus_in(None));
+        telemetry.capabilities(field, true);
+        telemetry.content_type(field, false);
+        telemetry.surrounding_text(field, false);
+        telemetry.terminal_purpose(field, true, false);
+        telemetry.key(field, true);
+        telemetry.terminal_purpose(field, true, false);
+        telemetry.refusal(field, IbusRefusal::SurroundingTextEmpty);
+        let off = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(
+            TerminalFieldState::of(&off),
+            Some(TerminalFieldState::PreeditOff)
+        );
+
+        // A reload turns terminal preedit on while the terminal keeps focus.
+        telemetry.terminal_purpose(field, true, true);
+        let reloaded = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(reloaded.last_refusal, None);
+        assert_eq!(reloaded.latest_match, IbusLatestMatch::Unknown);
+        assert_ne!(
+            TerminalFieldState::of(&reloaded),
+            Some(TerminalFieldState::ReplacementRefused)
+        );
+
+        // A refusal under the new configuration is reported as one.
+        telemetry.key(field, true);
+        telemetry.terminal_purpose(field, true, true);
+        telemetry.refusal(field, IbusRefusal::SurroundingTextEmpty);
+        let refused = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(
+            TerminalFieldState::of(&refused),
+            Some(TerminalFieldState::ReplacementRefused)
+        );
+    }
+
+    /// WX-1226F-03: an expansion made with terminal preedit on is not read
+    /// as the latest result after a reload turns it off in the same focus
+    /// interval, while status from an engine without `latest_match` still
+    /// falls back to the cumulative counters.
+    #[test]
+    fn an_earlier_expansion_does_not_hide_terminal_preedit_turned_off() {
+        let telemetry = IbusTelemetry::new();
+        let field = Some(telemetry.focus_in(None));
+        telemetry.capabilities(field, true);
+        telemetry.content_type(field, false);
+        telemetry.surrounding_text(field, false);
+        telemetry.terminal_purpose(field, true, true);
+        telemetry.key(field, true);
+        telemetry.expansion(field);
+        let expanded = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(
+            IbusFieldVerdict::of(&expanded),
+            IbusFieldVerdict::OutputEmittedUnverified
+        );
+
+        // A reload turns terminal preedit off while the terminal keeps focus.
+        telemetry.terminal_purpose(field, true, false);
+        let off = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(off.expansions, 1, "cumulative counters are kept");
+        assert_ne!(
+            IbusFieldVerdict::of(&off),
+            IbusFieldVerdict::OutputEmittedUnverified
+        );
+        assert_eq!(
+            TerminalFieldState::of(&off),
+            Some(TerminalFieldState::PreeditOff)
+        );
+
+        // The next key there is not captured (terminal preedit is off and
+        // a terminal shares no surrounding text): still not the old
+        // expansion.
+        telemetry.key(field, false);
+        let typed_again = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_ne!(
+            IbusFieldVerdict::of(&typed_again),
+            IbusFieldVerdict::OutputEmittedUnverified
+        );
+        assert_eq!(
+            TerminalFieldState::of(&typed_again),
+            Some(TerminalFieldState::PreeditOff)
+        );
+
+        // Status written before latest_match existed: no flag, so the
+        // counters still stand in for the latest result.
+        let mut legacy = serde_json::to_value(&off).unwrap();
+        let legacy = legacy.as_object_mut().unwrap();
+        legacy.remove("latest_match");
+        legacy.remove("latest_match_cleared");
+        let legacy: IbusFieldActivity =
+            serde_json::from_value(serde_json::Value::Object(legacy.clone())).unwrap();
+        assert_eq!(
+            IbusFieldVerdict::of(&legacy),
+            IbusFieldVerdict::OutputEmittedUnverified
+        );
     }
 
     #[test]
