@@ -113,41 +113,106 @@ printf '%s\n' 'e2e runners reject sessions that end before every scenario report
 
 # Every scenario a session or suite names must have a function: a missing
 # one only shows up as "unknown scenario" in a compositor run, which a
-# local run of another compositor never exercises.
-python3 -I - "$project_dir/scripts" <<'NAMES'
-import pathlib, re, sys
+# local run of another compositor never exercises. The names come from a
+# shell tokenizer, so continuation lines, quoted and unquoted lists, case
+# arms and run_backend_conformance_suite arguments all count.
+check_scenario_functions() {
+    python3 -I - "$1" <<'NAMES'
+import pathlib, re, shlex, sys
 scripts = pathlib.Path(sys.argv[1])
 lib = (scripts / "e2e-lib.sh").read_text()
+
+def commands(text):
+    """Yield each simple command's words, with heredoc bodies, comment
+    lines and line continuations removed."""
+    lines, delimiter = [], None
+    for line in text.splitlines():
+        if delimiter is not None:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        heredoc = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+        if heredoc:
+            delimiter = heredoc.group(1)
+            line = line[: heredoc.start()]
+        lines.append(line)
+    lexer = shlex.shlex("\n".join(lines).replace("\\\n", " "), posix=True,
+                        punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
+    words = []
+    for token in lexer:
+        if token and set(token) <= set(";&|()\n"):
+            if words:
+                yield words
+            words = []
+        else:
+            words.append(token)
+    if words:
+        yield words
+
 missing = []
 named = 0
+def need(path, name):
+    global named
+    if not name or "$" in name or name.startswith("-"):
+        return
+    named += 1
+    function = "scenario_" + name.replace("-", "_")
+    pattern = r"^" + re.escape(function) + r"\(\) \{"
+    if not re.search(pattern, lib, re.M) and not re.search(pattern, path.read_text(), re.M):
+        missing.append(f"{path.name}: {name}")
+
 for path in sorted(scripts.glob("*.sh")):
     if path.name in ("test-e2e-scenario-results.sh", "test-backend-conformance-contract.sh"):
         continue
     text = path.read_text()
-    lists = re.findall(r'run_scenarios\s+"([^"]*)"', text)
-    lists += re.findall(r'run_scenarios\s+([A-Za-z0-9-]+)\s*$', text, re.M)
-    lists += re.findall(r"\bsuite='([^']*)'", text)
-    for names in lists:
-        for name in names.split():
-            if "$" in name:
-                continue
-            named += 1
-            function = "scenario_" + name.replace("-", "_")
-            pattern = r"^" + re.escape(function) + r"\(\) \{"
-            if not re.search(pattern, lib, re.M) and not re.search(pattern, text, re.M):
-                missing.append(f"{path.name}: {name}")
+    if not re.search(r"run_scenarios|run_backend_conformance_suite|suite=", text):
+        continue
+    try:
+        parsed = list(commands(text))
+    except ValueError as error:
+        missing.append(f"{path.name}: cannot read its scenario lists ({error})")
+        continue
+    for words in parsed:
+        args = []
+        for i, word in enumerate(words):
+            if word == "run_scenarios":
+                args = words[i + 1 :]
+                break
+            if word == "run_backend_conformance_suite":
+                args = words[i + 2 :]
+                break
+            if word.startswith("suite="):
+                args = [word[len("suite="):]]
+                break
+        for arg in args:
+            if arg.startswith("#"):
+                break
+            for name in arg.split():
+                need(path, name)
 # Scenarios CI names on a runner's command line.
 for path in sorted((scripts.parent / ".github" / "workflows").glob("*.yml")):
     for names in re.findall(r"scripts/test-[a-z0-9-]+-e2e\.sh((?: [a-z0-9-]+)+)", path.read_text()):
         for name in names.split():
-            if name.startswith("-"):
-                continue
-            named += 1
-            function = "scenario_" + name.replace("-", "_")
-            if not re.search(r"^" + re.escape(function) + r"\(\) \{", lib, re.M):
-                missing.append(f"{path.name}: {name}")
-if missing or named < 50:
-    print("scenarios without a function (or too few names found):", *missing, sep="\n  ")
+            need(scripts / "e2e-lib.sh", name)
+if missing or named < 100:
+    print(f"{named} names found;", "scenarios without a function (or too few names found):", *missing, sep="\n  ")
     sys.exit(1)
 NAMES
+}
+check_scenario_functions "$project_dir/scripts"
+# A deleted function must be caught even when only a conformance-suite
+# argument on a continuation line names it.
+(
+    mutated="$root/scenario-functions"
+    mkdir -p "$mutated"
+    cp "$project_dir"/scripts/*.sh "$mutated/"
+    sed -i 's/^scenario_unicode_spare_keys_survive_restarts() {/deleted_scenario() {/' "$mutated/e2e-lib.sh"
+    if grep -q '^scenario_unicode_spare_keys_survive_restarts() {' "$mutated/e2e-lib.sh"; then exit 1; fi
+    if check_scenario_functions "$mutated" >"$mutated/out" 2>&1; then exit 1; fi
+    grep -F 'x11-e2e-session.sh: unicode-spare-keys-survive-restarts' "$mutated/out" >/dev/null
+)
 printf '%s\n' 'every named e2e scenario has a function'
