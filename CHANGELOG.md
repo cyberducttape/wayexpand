@@ -13,6 +13,24 @@ All notable changes to WayExpand are documented here.
   restart, the registration wait now also requires the probe engine, so a
   daemon that loaded an installed WayExpand instead of the private
   components can no longer pass.
+- The compositor end-to-end runners (`scripts/test-{x11,sway,kwin,hyprland,niri,cosmic,labwc,wayfire}-e2e.sh`)
+  no longer report success when their private session ends part-way. Before,
+  only a timeout or an empty results file failed the run, so a session that
+  crashed or exited after a few passing scenarios could pass. Sessions now
+  record each scenario before running it and mark the run complete only on a
+  clean exit. Each runner rejects a run (exit 2) when the session exits with
+  a nonzero status, the completion marker is missing, or a scenario has no
+  result or more than one. KWin's runner, which sees `kwin_wayland`'s status
+  rather than the session's, relies on the marker and the per-scenario check.
+- X11 output works on Fedora 45. WayExpand checks that the X server's key
+  map matches its layout names before typing, and two harmless differences
+  made that check fail, which stopped X11 output: the X server maps the
+  BassBoost media key (`<I217>`) where libxkbcommon leaves it empty, and a
+  spare key WayExpand borrows for a character the layout cannot type
+  (keycode 248) came back with no group after being restored, so output
+  stopped after the first such expansion. Keys that type no character, and
+  keys the layout leaves without symbols, no longer count as a mismatch; a
+  changed character key still does.
 
 - `scripts/test-gnome-e2e.sh` now tests the WayExpand build it was given
   even when WayExpand is installed system-wide. GNOME Shell starts

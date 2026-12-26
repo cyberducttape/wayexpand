@@ -78,7 +78,7 @@ route_ready() {
 # off (the harness default, and WayExpand's recommendation). Wayfire's own
 # default keeps the window under a launcher activated, so the tracker cannot
 # see focus move to the launcher; that run is expected to fail the scenario.
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
