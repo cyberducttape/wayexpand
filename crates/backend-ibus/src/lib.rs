@@ -678,6 +678,9 @@ impl IbusEngineAdapter {
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
         self.refresh_surrounding_window();
+        // The field may stay focused across the reload and type no key that
+        // refreshes it: record the reloaded terminal setting now.
+        self.note_terminal_state();
         Ok(())
     }
 
@@ -697,6 +700,7 @@ impl IbusEngineAdapter {
         }
         self.engine = engine;
         self.refresh_surrounding_window();
+        self.note_terminal_state();
     }
 
     /// A reload can change `max_buffer_chars`; the surrounding-text model
@@ -3368,6 +3372,48 @@ mod terminal_preedit_tests {
             self.sent.push_str(&std::mem::take(&mut self.preedit));
             adapter.reset();
         }
+    }
+
+    /// A reload that turns terminal preedit on or off is recorded for the
+    /// focused terminal at once, without a focus change, a key or an IBus
+    /// restart, through both reload paths (WX-1226B-03).
+    #[test]
+    fn a_reload_updates_the_focused_terminal_preedit_state() {
+        const OFF: &str = "[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n";
+        const ON: &str =
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n";
+        let mut adapter =
+            IbusEngineAdapter::new(ExpansionEngine::new(Config::parse(OFF).unwrap()).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        let preedit = || {
+            telemetry
+                .snapshot()
+                .recent_fields
+                .last()
+                .unwrap()
+                .terminal_preedit_active
+        };
+        assert_eq!(preedit(), Some(false));
+        adapter.replace_config(Config::parse(ON).unwrap()).unwrap();
+        assert_eq!(preedit(), Some(true), "disabled to enabled");
+        adapter.replace_config(Config::parse(OFF).unwrap()).unwrap();
+        assert_eq!(preedit(), Some(false), "enabled to disabled");
+        adapter.replace_validated_config(Arc::new(
+            Config::parse(ON).unwrap().validate_snapshot().unwrap(),
+        ));
+        assert_eq!(preedit(), Some(true), "validated reload, enabled");
+        adapter.replace_validated_config(Arc::new(
+            Config::parse(OFF).unwrap().validate_snapshot().unwrap(),
+        ));
+        assert_eq!(preedit(), Some(false), "validated reload, disabled");
+        assert_eq!(
+            telemetry.snapshot().recent_fields.len(),
+            1,
+            "one focus interval"
+        );
     }
 
     /// Diagnostics tell a terminal apart from a broken route only if the

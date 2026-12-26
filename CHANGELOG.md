@@ -23,8 +23,10 @@ All notable changes to WayExpand are documented here.
   - The GUI agrees: its next step and the Diagnostics field list offer the
     terminal setting when it is off, instead of the Quick Picker.
   - The IBus engine's status now records `terminal_purpose` and
-    `terminal_preedit_active` for each field. Older status files read them
-    as false and unknown.
+    `terminal_preedit_active` for each field, and updates the latter when a
+    configuration reload turns terminal support on or off while the
+    terminal stays focused. Older status files read them as false and
+    unknown.
 
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
