@@ -110,3 +110,44 @@ printf '%s\n' 'pass first ok' >"$partial/results.txt"
     grep -F 'recorded no planned scenarios' "$partial/err" >/dev/null
 )
 printf '%s\n' 'e2e runners reject sessions that end before every scenario reports'
+
+# Every scenario a session or suite names must have a function: a missing
+# one only shows up as "unknown scenario" in a compositor run, which a
+# local run of another compositor never exercises.
+python3 -I - "$project_dir/scripts" <<'NAMES'
+import pathlib, re, sys
+scripts = pathlib.Path(sys.argv[1])
+lib = (scripts / "e2e-lib.sh").read_text()
+missing = []
+named = 0
+for path in sorted(scripts.glob("*.sh")):
+    if path.name in ("test-e2e-scenario-results.sh", "test-backend-conformance-contract.sh"):
+        continue
+    text = path.read_text()
+    lists = re.findall(r'run_scenarios\s+"([^"]*)"', text)
+    lists += re.findall(r'run_scenarios\s+([A-Za-z0-9-]+)\s*$', text, re.M)
+    lists += re.findall(r"\bsuite='([^']*)'", text)
+    for names in lists:
+        for name in names.split():
+            if "$" in name:
+                continue
+            named += 1
+            function = "scenario_" + name.replace("-", "_")
+            pattern = r"^" + re.escape(function) + r"\(\) \{"
+            if not re.search(pattern, lib, re.M) and not re.search(pattern, text, re.M):
+                missing.append(f"{path.name}: {name}")
+# Scenarios CI names on a runner's command line.
+for path in sorted((scripts.parent / ".github" / "workflows").glob("*.yml")):
+    for names in re.findall(r"scripts/test-[a-z0-9-]+-e2e\.sh((?: [a-z0-9-]+)+)", path.read_text()):
+        for name in names.split():
+            if name.startswith("-"):
+                continue
+            named += 1
+            function = "scenario_" + name.replace("-", "_")
+            if not re.search(r"^" + re.escape(function) + r"\(\) \{", lib, re.M):
+                missing.append(f"{path.name}: {name}")
+if missing or named < 50:
+    print("scenarios without a function (or too few names found):", *missing, sep="\n  ")
+    sys.exit(1)
+NAMES
+printf '%s\n' 'every named e2e scenario has a function'

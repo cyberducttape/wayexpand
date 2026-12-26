@@ -913,6 +913,260 @@ replacement = "first line\nsecond line ünïcode"
 EOF
     e2e_extra_settings=''
     out="$case_dir/terminal.bin"
+    : >"$out"
+    recorder="$case_dir/record.sh"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    chmod +x "$recorder"
+    QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
+        >>"$case_dir/konsole.log" 2>&1 &
+    konsole_pid=$!
+    sink_pids="$sink_pids $konsole_pid"
+    sleep 4
+    kill -0 "$konsole_pid" 2>/dev/null || {
+        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+        return 2
+    }
+    printf 'keep-me' | wl-copy --type='text/plain;charset=utf-8' 2>>"$case_dir/clipboard.log"
+    wait_until 30 session_clipboard_is "keep-me" || {
+        printf 'could not seed the session clipboard'
+        return 2
+    }
+    # activate() confirms focus through the test sink, which Konsole is
+    # not; Konsole is the only window, so its focus is best effort here.
+    activate org.kde.konsole || :
+    start_daemon || return 2
+    if ! wait_until 50 terminal_paste_active; then
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-before-input.txt"
+        printf 'WayExpand did not confirm Konsole paste mode before input'
+        return 2
+    fi
+    "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
+    sleep 0.3
+    daemon_sees ";ml" || {
+        printf 'could not deliver the trigger to the simulated capture source'
+        return 2
+    }
+    expected="first line
+second line ünïcode"
+    # Trigger, three DEL bytes erasing it, then the pasted text.
+    expected_len=$(( $(printf '%s' "$expected" | wc -c) + 6 ))
+    if ! wait_until 50 file_has_at_least "$out" "$expected_len"; then
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+        terminal_paste_output_timeout "$out" "$expected_len" "$status"
+        return 1
+    fi
+    sleep 0.5
+    tail -c +7 "$out" >"$case_dir/got.txt"
+    printf '%s' "$expected" >"$case_dir/expected.txt"
+    status=$(daemon_status 2>/dev/null || true)
+    printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+    if ! cmp -s "$case_dir/expected.txt" "$case_dir/got.txt"; then
+        paste_mode=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste=//p')
+        pasted=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')
+        fallbacks=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_fallbacks_total=//p')
+        unread=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_unread_total=//p')
+        printf 'pasted bytes differ: expected=%s got=%s (paste_mode=%s pasted=%s fallbacks=%s unread=%s)' \
+            "$(wc -c <"$case_dir/expected.txt")" "$(wc -c <"$case_dir/got.txt")" \
+            "${paste_mode:-unknown}" "${pasted:-unknown}" "${fallbacks:-unknown}" "${unread:-unknown}"
+        return 1
+    fi
+    wait_until 30 session_clipboard_is "keep-me" || {
+        printf 'the previous clipboard text was not restored'
+        return 1
+    }
+    printf 'pasted=%s bytes; clipboard restored' "$(wc -c <"$case_dir/got.txt")"
+}
+
+# The MIME types of the session clipboard, one per line. Read over
+# ext-data-control when the helper is built: wl-paste 2.2 does not use that
+# protocol, and on KWin it maps a toplevel window to read the clipboard,
+# which takes keyboard focus from the window a scenario is about to type
+# into (and makes the daemon see a different destination).
+session_clipboard_types() {
+    if [ -x "$bin/wx-e2e-secret-clip" ]; then
+        "$bin/wx-e2e-secret-clip" --list-types 2>/dev/null
+    else
+        wl-paste --list-types 2>/dev/null
+    fi
+}
+
+session_clipboard_types_include() {
+    session_clipboard_types | grep -Fxq "$1"
+}
+
+session_clipboard_is_empty() {
+    [ -z "$(session_clipboard_types)" ]
+}
+
+scenario_terminal_paste_over_secret() {
+    # Opt-in: needs Konsole. A password manager left a secret on the
+    # clipboard, flagged with x-kde-passwordManagerHint. Paste must still
+    # deliver the replacement, and the clipboard must end up empty rather
+    # than holding the secret again.
+    if ! command -v konsole >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        printf 'konsole or wl-copy is not installed'
+        return 2
+    fi
+    [ -x "$bin/wx-e2e-secret-clip" ] || {
+        printf 'wx-e2e-secret-clip is not available'
+        return 2
+    }
+    e2e_extra_settings='terminal_apps = ["org.kde.konsole"]
+terminal_paste = "multiline"'
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";ml"
+replacement = "first line\nsecond line"
+EOF
+    e2e_extra_settings=''
+    out="$case_dir/terminal.bin"
+    : >"$out"
+    recorder="$case_dir/record.sh"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    chmod +x "$recorder"
+    QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
+        >>"$case_dir/konsole.log" 2>&1 &
+    konsole_pid=$!
+    sink_pids="$sink_pids $konsole_pid"
+    sleep 4
+    kill -0 "$konsole_pid" 2>/dev/null || {
+        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+        return 2
+    }
+    "$bin/wx-e2e-secret-clip" "not-a-real-secret" >>"$case_dir/secret-clip.log" 2>&1 &
+    secret_pid=$!
+    sink_pids="$sink_pids $secret_pid"
+    activate org.kde.konsole || :
+    start_daemon || return 2
+    if ! wait_until 50 terminal_paste_active; then
+        printf 'WayExpand did not confirm Konsole paste mode before input'
+        return 2
+    fi
+    expected="first line
+second line"
+    expected_bytes=$(printf '%s' "$expected" | wc -c)
+    confirmed_transfer_count=0
+    for iteration in 1 2 3; do
+        if [ "$iteration" -gt 1 ]; then
+            "$bin/wx-e2e-secret-clip" "not-a-real-secret" \
+                >>"$case_dir/secret-clip.log" 2>&1 &
+            secret_pid=$!
+            sink_pids="$sink_pids $secret_pid"
+        fi
+        # Clipboard-manager activity can outlive the previous iteration and
+        # disturb KWin's activation ordering. Reassert the destination for
+        # every transaction rather than treating the first focus as stable
+        # across clipboard-owner changes.
+        activate org.kde.konsole || {
+            printf 'attempt %s: could not refocus Konsole after seeding the clipboard' "$iteration"
+            return 2
+        }
+        wait_until 30 session_clipboard_types_include x-kde-passwordManagerHint || {
+            printf 'attempt %s: could not seed a password-manager clipboard selection' "$iteration"
+            return 2
+        }
+        if ! wait_until 20 focused_app_is org.kde.konsole; then
+            focused=$("$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null || true)
+            printf 'attempt %s: Konsole was not the confirmed focused destination before input (%s)' \
+                "$iteration" "$(printf '%s' "$focused" | cut -c 1-240)"
+            return 1
+        fi
+        if ! wait_until 20 terminal_paste_active; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-before-attempt-$iteration.txt"
+            printf 'attempt %s: terminal paste mode did not become active after Konsole focus (mode=%s destination=%s failure=%s)' \
+                "$iteration" \
+                "$(status_field "$status" terminal_paste)" \
+                "$(status_field "$status" terminal_paste_destination)" \
+                "$(status_field "$status" terminal_paste_last_failure)"
+            return 1
+        fi
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-before-attempt-$iteration.txt"
+        if ! printf '%s\n' "$status" | grep -Fxq 'terminal_paste=multiline'; then
+            printf 'attempt %s: terminal paste mode was not active before input (mode=%s)' \
+                "$iteration" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste=//p')"
+            return 1
+        fi
+        output_before=$(wc -c <"$out")
+        "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
+        sleep 0.3
+        daemon_sees ";ml" || {
+            printf 'attempt %s: could not deliver the trigger to the simulated capture source' \
+                "$iteration"
+            return 2
+        }
+        expected_len=$((output_before + expected_bytes + 6))
+        if ! wait_until 50 file_has_at_least "$out" "$expected_len"; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+            printf 'attempt %s: ' "$iteration"
+            terminal_paste_output_timeout "$out" "$expected_len" "$status"
+            return 1
+        fi
+        sleep 0.5
+        got="$case_dir/got-$iteration.txt"
+        tail -c +$((output_before + 7)) "$out" >"$got"
+        printf '%s' "$expected" >"$case_dir/expected.txt"
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+        if ! cmp -s "$case_dir/expected.txt" "$got"; then
+            failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
+            stage=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_stage=//p')
+            printf 'attempt %s: pasted bytes differ: expected=%s got=%s (terminal_paste_last_stage=%s terminal_paste_last_failure=%s)' \
+                "$iteration" "$expected_bytes" "$(wc -c <"$got")" "${stage:-unknown}" "${failure:-unknown}"
+            return 1
+        fi
+        if wait_until 5 terminal_paste_count_at_least "$iteration"; then
+            transfer_confirmed=yes
+            confirmed_transfer_count=$iteration
+        else
+            transfer_confirmed=no
+        fi
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+        if wait_until 30 session_clipboard_is_empty; then
+            clipboard_empty=yes
+        else
+            clipboard_empty=no
+        fi
+        if kill -0 "$secret_pid" 2>/dev/null; then
+            secret_replaced=no
+        else
+            secret_replaced=yes
+        fi
+        if [ "$clipboard_empty" != yes ] || [ "$secret_replaced" != yes ]; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+            printf 'attempt %s: exact_text=yes transfer_confirmed=%s clipboard_empty=%s secret_owner_replaced=%s (pasted=%s fallback=%s failure=%s clipboard_types=%s)' \
+                "$iteration" "$transfer_confirmed" "$clipboard_empty" "$secret_replaced" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_fallbacks_total=//p')" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')" \
+                "$(session_clipboard_types | tr '\n' ' ')"
+            return 1
+        fi
+    done
+    status=$(daemon_status 2>/dev/null || true)
+    dispatch_window_transfers=$(status_field "$status" terminal_paste_dispatch_window_transfers_total)
+    printf '3/3 exact target insertions delivered %s bytes; each secret selection was replaced and clipboard left empty; daemon confirmed %s/3 post-barrier clipboard transfers and observed %s complete dispatch-window transfers (reader not identifiable; last stage=%s failure=%s)' \
+        "$expected_bytes" "$confirmed_transfer_count" "${dispatch_window_transfers:-unknown}" \
+        "$(status_field "$status" terminal_paste_last_stage)" \
+        "$(status_field "$status" terminal_paste_last_failure)"
+}
+
+scenario_terminal_paste_shortcut() {
+    # Isolate the production libei modifier chord from WayExpand's clipboard
+    # lifetime. If this control fails, the target will receive Ctrl+V (0x16)
+    # instead of pasting, independent of expansion matching or ownership.
+    if ! command -v konsole >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        printf 'konsole or wl-copy is not installed'
+        return 2
+    fi
+    out="$case_dir/terminal.bin"
     ready="$case_dir/recorder.ready"
     : >"$out"
     rm -f "$ready"

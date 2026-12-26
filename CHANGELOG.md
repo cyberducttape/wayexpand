@@ -24,6 +24,12 @@ All notable changes to WayExpand are documented here.
     text (read over ext-data-control, which does not take focus), and a
     plain key reaches the terminal before the shortcut is sent. A failure
     reports the received bytes and the clipboard's types.
+  - `scripts/test-e2e-scenario-results.sh` checks that every scenario a
+    session script, suite list or CI runner command names has a
+    `scenario_*` function, so a deleted scenario fails there instead of
+    only as "unknown scenario" in one compositor's run.
+  - Strict VTE mode requires every planned repetition by its exact name;
+    one passing round no longer stands in for the others.
 
 - `scripts/test-gnome-e2e.sh` now checks which engine IBus actually runs,
   both in the first session and again after the simulated logout and login.

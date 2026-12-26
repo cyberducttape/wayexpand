@@ -2072,10 +2072,19 @@ cat "$runtime_version_result_file" >>"$work/results.txt"
 
 cat "$work/results.txt"
 # One definition of the required VTE checks for both modes.
-vte_required_checks='gnome-vte-wayexpand-ibus gnome-vte-wayexpand-wayland gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland'
+# Every planned repetition by its exact name: one passing round must not
+# stand in for the others.
+vte_required_checks='gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland'
+for vte_round in $(seq "${WX_GNOME_VTE_PROBE_ROUNDS:-3}"); do
+    vte_required_checks="$vte_required_checks gnome-vte-wayexpand-ibus-$vte_round gnome-vte-wayexpand-wayland-$vte_round"
+done
+# A check passed when a result line names exactly it.
+check_passed() {
+    awk -v name="$1" '$1 == "pass" && $2 == name { found = 1 } END { exit !found }' "$work/results.txt"
+}
 first_missing_check() {
     for check in "$@"; do
-        if ! grep -F "pass $check" "$work/results.txt" >/dev/null; then
+        if ! check_passed "$check"; then
             printf '%s' "$check"
             return 0
         fi
@@ -2100,10 +2109,6 @@ grep '^probe gnome-vte' "$work/results.txt" | while IFS= read -r probe_line; do
     printf '::notice title=GNOME VTE probe::%s\n' "$probe_line"
 done
 expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active engine-identity deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login engine-identity-after-login gnome-gtk-after-login'
-if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
-    # Terminal coverage must not disappear with a missing dependency.
-    expected_checks="$expected_checks $vte_required_checks"
-fi
 missing_check=
 for check in $expected_checks; do
     if ! grep -F "pass $check" "$work/results.txt" >/dev/null; then
@@ -2111,6 +2116,12 @@ for check in $expected_checks; do
         break
     fi
 done
+if [ -z "$missing_check" ] && [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
+    # Terminal coverage must not disappear with a missing dependency, and
+    # each repetition counts on its own.
+    # shellcheck disable=SC2086
+    missing_check=$(first_missing_check $vte_required_checks)
+fi
 if ! grep -Eq '^pass gnome-browser-(insertion|safe-passthrough)' "$work/results.txt"; then
     missing_check=${missing_check:-gnome-browser-result}
 fi
