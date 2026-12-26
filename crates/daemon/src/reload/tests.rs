@@ -15,12 +15,18 @@ const WATCHER_DEADLINE: Duration = Duration::from_secs(10);
 
 fn temporary_config() -> PathBuf {
     static NEXT_TEMP_CONFIG: AtomicU64 = AtomicU64::new(0);
-    let nonce = SystemTime::now()
+    // Process, sequence and time, kept apart: XORing the time with the
+    // sequence let two tests (or two parallel test processes, whose
+    // sequences both start at 0) share a directory.
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before epoch")
-        .as_nanos()
-        ^ u128::from(NEXT_TEMP_CONFIG.fetch_add(1, Ordering::Relaxed));
-    std::env::temp_dir().join(format!("wayexpand-reload-test-{nonce}.toml"))
+        .as_nanos();
+    let sequence = NEXT_TEMP_CONFIG.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "wayexpand-reload-test-{}-{sequence}-{nanos}.toml",
+        std::process::id()
+    ))
 }
 
 fn isolated_temporary_config() -> (PathBuf, PathBuf) {
@@ -789,12 +795,15 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
 #[test]
 fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
     let (directory, path, mut config) = watched_test_config();
-    // Without a watcher only the 60 s integrity poll notices the saves.
-    // Say so rather than time out without a reason (WX-1226D-01).
-    assert!(
-        config._watcher.is_some(),
-        "the configuration watcher did not start (inotify instance limit?)"
-    );
+    // Without a watcher (for example with the inotify instance limit
+    // exhausted by parallel test runs) only the integrity poll notices the
+    // saves. Then drive that poll instead: the latest save must still win.
+    let polling = config._watcher.is_none();
+    let poll_now = |config: &mut ReloadableConfig| {
+        if polling {
+            config.last_integrity_check = Instant::now() - INTEGRITY_CHECK_INTERVAL;
+        }
+    };
     for replacement in ["first", "second", "final"] {
         let temporary = directory.join("config.toml.tmp");
         write_config(&temporary, &config_text(replacement));
@@ -803,11 +812,13 @@ fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
         // work can still be in flight. The reload path must not promote an
         // older snapshot over a newer atomic save.
         thread::sleep(Duration::from_millis(20));
+        poll_now(&mut config);
         config.reload_if_changed();
     }
 
     let deadline = Instant::now() + WATCHER_DEADLINE;
     loop {
+        poll_now(&mut config);
         config.reload_if_changed();
         config.finish_pending_reload();
         let result = config
@@ -1139,7 +1150,9 @@ fn reload_does_not_wait_for_a_blocked_command_worker_on_the_reactor() {
     write_config(&path, &config_text("reloaded"));
     config.reload_now();
     let mut slowest_reactor_turn = Duration::ZERO;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The worker's own speed is not under test (a loaded machine can take
+    // seconds); each reactor turn staying short is.
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     while config.in_flight.is_some() {
         let turn_started = Instant::now();
         config.collect_reload();
