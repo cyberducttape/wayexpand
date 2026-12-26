@@ -201,6 +201,14 @@ other character missing from the active layout is refused, not typed. Use
 the optional Fcitx5 direct-commit bridge or the IBus route for those. With
 XTEST on X11 (Xvfb), all four were typed exactly.
 
+The X11 harness also types the shared layout texts on `de`, `fr`, `us(intl)`,
+`us(altgr-intl)` and `ru` (including `ẞ`, `œ`, `æ`, AltGr symbols and dead-key
+punctuation), switches eight times between the groups of a `us,de` keymap,
+and types French text with Caps Lock on, all through XTEST into a client
+that decodes keys from the server's XKB map. On 2026-12-26 every text
+arrived exactly. Layouts that only rearrange keys of these are not separately
+checked, and a hand-written XKB keymap is not covered.
+
 The integration procedure is in
 [`docs/INTEGRATION_TESTING.md`](INTEGRATION_TESTING.md). A passing unit test,
 backend probe, or running systemd process is not certification evidence.
