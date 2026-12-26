@@ -156,6 +156,57 @@ pub fn wait_for_output_workers(workers: &[&OutputWorkerState], deadline: Duratio
     }
 }
 
+/// Owns a started output backend until startup hands it to the daemon. If
+/// startup fails first (a policy rejection, the stdin reader, ...), dropping
+/// the guard tears the backend down within `budget`, as a normal shutdown
+/// would: X11 spare keycodes restored, a portal session closed.
+pub struct StartupOutput {
+    pub injector: Option<Box<dyn TextInjector>>,
+    pub worker: Option<OutputWorkerState>,
+    budget: Duration,
+}
+
+impl StartupOutput {
+    pub fn new(
+        injector: Option<Box<dyn TextInjector>>,
+        worker: Option<OutputWorkerState>,
+        budget: Duration,
+    ) -> Self {
+        Self {
+            injector,
+            worker,
+            budget,
+        }
+    }
+
+    /// Hand the backend over; the guard no longer tears it down.
+    pub fn release(mut self) -> (Option<Box<dyn TextInjector>>, Option<OutputWorkerState>) {
+        (self.injector.take(), self.worker.take())
+    }
+}
+
+impl Drop for StartupOutput {
+    fn drop(&mut self) {
+        let Some(injector) = self.injector.take() else {
+            return;
+        };
+        warn!(
+            event = "startup_output_teardown",
+            "daemon startup failed after the output backend started; tearing it down"
+        );
+        let deadline = std::time::Instant::now() + self.budget;
+        shutdown_injector_within(injector, self.budget);
+        let workers: Vec<&OutputWorkerState> = self.worker.iter().collect();
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !wait_for_output_workers(&workers, remaining) {
+            warn!(
+                event = "output_worker_teardown_deadline_exceeded",
+                "an output worker was still tearing its backend down after failed startup"
+            );
+        }
+    }
+}
+
 /// Shut down an injector without allowing a broken portal implementation to
 /// hold up daemon termination indefinitely. Keeping this policy next to the
 /// output actor makes all backend shutdown paths use the same deadline.
@@ -1748,6 +1799,52 @@ mod tests {
         fn insert(&mut self, _: &str) -> Result<(), InjectorError> {
             Ok(())
         }
+    }
+
+    /// A startup failure after the output backend started still tears it
+    /// down; a successful startup hands it over untouched (WX-1226B-07).
+    #[test]
+    fn a_failed_startup_tears_down_the_started_output_backend() {
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker) = spawn_async_injector(
+            Box::new(SlowTeardownInjector {
+                torn_down: Arc::clone(&torn_down),
+            }),
+            None,
+        )
+        .unwrap();
+        let startup = StartupOutput::new(Some(injector), Some(worker), Duration::from_secs(5));
+        let failed_startup = || -> Result<(), &'static str> {
+            let _owned = startup;
+            Err("organization policy blocks startup")
+        };
+        assert!(failed_startup().is_err());
+        assert!(
+            torn_down.load(Ordering::Acquire),
+            "the backend finished its teardown before startup returned"
+        );
+
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let (injector, _, worker) = spawn_async_injector(
+            Box::new(SlowTeardownInjector {
+                torn_down: Arc::clone(&torn_down),
+            }),
+            None,
+        )
+        .unwrap();
+        let (injector, worker) =
+            StartupOutput::new(Some(injector), Some(worker), Duration::from_secs(5)).release();
+        assert!(injector.is_some() && worker.is_some());
+        assert!(
+            !torn_down.load(Ordering::Acquire),
+            "released, not torn down"
+        );
+        shutdown_injector_within(injector.unwrap(), Duration::from_secs(5));
+        assert!(wait_for_output_workers(
+            &[&worker.unwrap()],
+            Duration::from_secs(5)
+        ));
+        assert!(torn_down.load(Ordering::Acquire));
     }
 
     #[test]

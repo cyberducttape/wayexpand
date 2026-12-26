@@ -504,6 +504,16 @@ fn main() -> Result<()> {
     } else {
         warn!("XDG_RUNTIME_DIR unavailable; control socket disabled");
     }
+    // Validated before any capture or output backend starts, so an invalid
+    // file cannot fail startup with a backend already running.
+    let profile_assignments_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+        .join("applications.toml");
+    let profile_assignments =
+        wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
+            .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;
     let portal_token_path = portal_token_path();
     let input_method = match source_name {
         "input-method" => {
@@ -596,10 +606,18 @@ fn main() -> Result<()> {
         }
     };
 
+    // From here until the daemon owns it, a failed startup step must not
+    // leave the started backend without its teardown.
+    let startup_output = output_loop::StartupOutput::new(injector, output_worker, SHUTDOWN_BUDGET);
     let injector_capabilities = input_method
         .as_ref()
         .map(TextInjector::capabilities)
-        .or_else(|| injector.as_ref().map(|backend| backend.capabilities()))
+        .or_else(|| {
+            startup_output
+                .injector
+                .as_ref()
+                .map(|backend| backend.capabilities())
+        })
         .unwrap_or_else(InjectorCapabilities::default);
     let source_capabilities = input_method
         .as_ref()
@@ -618,7 +636,12 @@ fn main() -> Result<()> {
     let active_backend = input_method
         .as_ref()
         .map(|_| "input-method-v2")
-        .or_else(|| injector.as_ref().map(|backend| backend.name()))
+        .or_else(|| {
+            startup_output
+                .injector
+                .as_ref()
+                .map(|backend| backend.name())
+        })
         .unwrap_or("none");
     let connection_state = if input_method_mode || evdev_mode {
         "connected"
@@ -628,7 +651,7 @@ fn main() -> Result<()> {
     let paused = false;
     counters::mark_initial_connections(
         input_method.is_some() || evdev.is_some(),
-        injector.is_some() || input_method.is_some(),
+        startup_output.injector.is_some() || input_method.is_some(),
     );
     let mut status_publisher = StatusPublisher::default();
     set_daemon_status(
@@ -665,14 +688,6 @@ fn main() -> Result<()> {
     );
     let focus_state = FocusState::new(config.engine.current_window().cloned());
     publish_focus_snapshot(&control, &focus_state);
-    let profile_assignments_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("profiles")
-        .join("applications.toml");
-    let profile_assignments =
-        wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
-            .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;
 
     let stdin_closed = false;
     let logged_queue_rejections = 0;
@@ -680,6 +695,7 @@ fn main() -> Result<()> {
     if let Some(handle) = usage.clear_handle() {
         control.set_usage_clear_handle(handle);
     }
+    let (injector, output_worker) = startup_output.release();
     let mut daemon = Daemon {
         control,
         policy,

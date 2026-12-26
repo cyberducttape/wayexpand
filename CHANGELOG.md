@@ -21,7 +21,10 @@ All notable changes to WayExpand are documented here.
   `wayexpand-input-method`, `wayexpand-control`) now allow 15 seconds to
   stop instead of 5, so systemd no longer kills the daemon mid-cleanup.
   The X11 end-to-end scenario `unicode-spare-keys-are-reused` now checks
-  that the spares are restored after the daemon exits.
+  that the spares are restored after the daemon exits. A startup step that
+  fails after the output backend has started (an organization policy
+  rejection, the stdin reader) now also tears that backend down.
+  `profiles/applications.toml` is validated before any backend starts.
 
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
