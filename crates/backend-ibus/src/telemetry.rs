@@ -148,6 +148,24 @@ pub enum IbusLatestMatch {
     OutputSubmitted,
 }
 
+/// How the IBus engine learns of configuration edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigWatcherState {
+    Active,
+    Partial,
+    Polling,
+}
+
+impl ConfigWatcherState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Partial => "partial",
+            Self::Polling => "polling",
+        }
+    }
+}
+
 /// Terminal state of the most recent IBus configuration reload attempt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -215,8 +233,10 @@ pub struct IbusStatus {
     #[serde(default)]
     pub config_reload_error: Option<String>,
     /// `active` while a filesystem watcher reports configuration edits,
-    /// `polling` while none could be started and the engine checks the
-    /// files every 250 ms instead (a new watcher is tried every 30 s).
+    /// `partial` while it does but some snippet layer directory could not be
+    /// watched (that directory is checked, and its watch retried, every
+    /// 30 s), `polling` while none could be started and the engine checks
+    /// the files every 250 ms instead (a new watcher is tried every 30 s).
     /// Absent in older status and before the watcher was first set up.
     #[serde(default)]
     pub config_watcher: Option<String>,
@@ -423,14 +443,14 @@ impl IbusTelemetry {
         );
     }
 
-    /// Publish a complete reload result without exposing configuration data.
     /// Publish whether configuration edits are watched or polled.
-    pub fn config_watcher(&self, active: bool) {
-        self.update(|state| {
-            state.status.config_watcher = Some(if active { "active" } else { "polling" }.into());
+    pub fn config_watcher(&self, state: ConfigWatcherState) {
+        self.update(|telemetry| {
+            telemetry.status.config_watcher = Some(state.label().into());
         });
     }
 
+    /// Publish a complete reload result without exposing configuration data.
     pub fn config_reload_finished(
         &self,
         outcome: ReloadOutcome,

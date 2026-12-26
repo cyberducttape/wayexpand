@@ -9,8 +9,13 @@ All notable changes to WayExpand are documented here.
   back to checking the files every 250 ms until it was restarted, even
   after the cause (such as an exhausted inotify instance limit) went away.
   The retry runs on the engine's configuration thread only, so typing and
-  expansions in progress are not affected. `wayexpand ibus status` reports
-  `config_watcher` (`active` or `polling`) and prints a line while polling.
+  expansions in progress are not affected. When the watcher starts, the
+  configuration is checked at once, so an edit saved just before is not
+  left waiting another 30 seconds. A snippet layer directory that could not
+  be watched is also retried every 30 seconds; before, it was left to the
+  30-second check for good. `wayexpand ibus status` reports
+  `config_watcher` (`active`, `partial` while a layer directory is not
+  watched, or `polling`) and prints a line when it is not `active`.
 - Terminal expansion on the IBus route is easier to find. Terminals give
   IBus no text before the cursor, so WayExpand works in an editor but not in
   a terminal until experimental terminal support (`ibus_terminal_preedit`)

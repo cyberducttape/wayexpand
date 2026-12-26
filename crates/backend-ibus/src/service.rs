@@ -1,5 +1,5 @@
 use super::{
-    telemetry::{self, IbusTelemetry, ReloadOutcome},
+    telemetry::{self, ConfigWatcherState, IbusTelemetry, ReloadOutcome},
     IbusAction, IbusEngineAdapter,
 };
 use notify::{RecursiveMode, Watcher};
@@ -768,6 +768,111 @@ impl WatcherRecovery {
     }
 }
 
+/// How the configuration thread learns of edits: a filesystem watcher on
+/// the configuration directory (and, with fleet layers, on each layer
+/// directory), or fallback polling while none could be started.
+struct ConfigWatch {
+    path: PathBuf,
+    layer_directories: Option<fn() -> Vec<PathBuf>>,
+    // Filesystem notifications are hints to rescan, not work items. Keep
+    // one wake token and coalesce all changes behind the flag.
+    dirty: Arc<AtomicBool>,
+    wake: mpsc::SyncSender<()>,
+    woken: mpsc::Receiver<()>,
+    watcher: Option<notify::RecommendedWatcher>,
+    recovery: WatcherRecovery,
+    layers: LayerWatches,
+}
+
+impl ConfigWatch {
+    fn start(path: PathBuf, layer_directories: Option<fn() -> Vec<PathBuf>>, now: Instant) -> Self {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (wake, woken) = mpsc::sync_channel(1);
+        let watcher = start_config_watcher(&path, &dirty, &wake);
+        Self {
+            recovery: WatcherRecovery::new(watcher.is_some(), now),
+            path,
+            layer_directories,
+            dirty,
+            wake,
+            woken,
+            watcher,
+            layers: LayerWatches::default(),
+        }
+    }
+
+    fn state(&self) -> ConfigWatcherState {
+        match &self.watcher {
+            None => ConfigWatcherState::Polling,
+            Some(_) if !self.layers.complete() => ConfigWatcherState::Partial,
+            Some(_) => ConfigWatcherState::Active,
+        }
+    }
+
+    /// Try to attach the watches that are missing.
+    ///
+    /// A watcher that could not start (for example with the inotify
+    /// instance limit exhausted) is tried again, so the engine does not poll
+    /// until it is restarted. Only this configuration thread is involved:
+    /// input contexts and an expansion in progress are not touched. An edit
+    /// saved after the last check but before a watch attached produced no
+    /// event, so an attachment is followed by an immediate check rather
+    /// than a 30 s wait: when this returns true, skip [`Self::block`].
+    fn attach(&mut self, now: impl Fn() -> Instant) -> bool {
+        let mut attached = false;
+        let (path, dirty, wake) = (&self.path, &self.dirty, &self.wake);
+        if self.recovery.retry(&mut self.watcher, now(), || {
+            start_config_watcher(path, dirty, wake)
+        }) {
+            info!("IBus configuration watcher started; fallback polling stopped");
+            self.layers = LayerWatches::default();
+            attached = true;
+        }
+        if let (Some(watcher), Some(directories)) = (self.watcher.as_mut(), self.layer_directories)
+        {
+            attached |= self.layers.update(watcher, directories(), now());
+        }
+        if attached {
+            self.dirty.store(false, Ordering::Release);
+            while self.woken.try_recv().is_ok() {}
+        }
+        attached
+    }
+
+    /// Return when the configuration should be checked again: after a
+    /// watch event (debounced), after 30 s with a watcher, or after 250 ms
+    /// without one.
+    fn block(&mut self) {
+        if self.watcher.is_none() {
+            std::thread::sleep(Duration::from_millis(250));
+            return;
+        }
+        if self.woken.recv_timeout(Duration::from_secs(30)).is_ok() {
+            // Debounce bursts, with a ceiling so a continuously active
+            // directory cannot postpone a reload forever.
+            let maximum = Instant::now() + Duration::from_millis(500);
+            self.dirty.swap(false, Ordering::AcqRel);
+            loop {
+                let now = Instant::now();
+                if now >= maximum {
+                    break;
+                }
+                let quiet_until = (now + Duration::from_millis(100)).min(maximum);
+                match self
+                    .woken
+                    .recv_timeout(quiet_until.saturating_duration_since(now))
+                {
+                    Ok(()) => {
+                        self.dirty.swap(false, Ordering::AcqRel);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+    }
+}
+
 fn run_completion_pump(
     wakeups: mpsc::Receiver<OwnedObjectPath>,
     instances: Instances,
@@ -1167,24 +1272,69 @@ impl EngineObject {
 /// Watch each standard snippet-layer root that exists and is not yet watched.
 /// Roots can appear after startup (a first pack install, a new `snippets.d`),
 /// so this runs on every wakeup; the 30 s wait bounds how late that is noticed.
-fn watch_new_layer_dirs(watcher: &mut impl Watcher, watched: &mut HashSet<PathBuf>) {
-    for directory in FleetConfig::standard_source_directories() {
-        if watched.contains(&directory) || !directory.is_dir() {
-            continue;
-        }
-        match watcher.watch(&directory, RecursiveMode::Recursive) {
-            Ok(()) => {
-                watched.insert(directory);
+/// Fleet layer directories under the configuration watcher. A directory
+/// whose registration failed (for example with the inotify watch limit
+/// reached) is tried again on the watcher retry schedule instead of being
+/// left to the 30 s fallback check for good, and makes the watcher partial
+/// until it succeeds.
+#[derive(Default)]
+struct LayerWatches {
+    watched: HashSet<PathBuf>,
+    failed: HashSet<PathBuf>,
+    retry_at: Option<Instant>,
+}
+
+impl LayerWatches {
+    /// Watch each existing directory not yet watched; one that failed
+    /// before is tried only when a retry is due. Returns whether a directory
+    /// was newly attached: an edit inside it before then produced no event,
+    /// so the caller rescans.
+    fn update(
+        &mut self,
+        watcher: &mut impl Watcher,
+        directories: impl IntoIterator<Item = PathBuf>,
+        now: Instant,
+    ) -> bool {
+        let retry_due = self.retry_at.is_none_or(|retry_at| now >= retry_at);
+        let mut attached = false;
+        self.failed.retain(|directory| directory.is_dir());
+        for directory in directories {
+            if self.watched.contains(&directory) || !directory.is_dir() {
+                continue;
             }
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    path = %directory.display(),
-                    "could not watch snippet layer directory; checking it every 30 s"
-                );
-                watched.insert(directory);
+            let failed_before = self.failed.contains(&directory);
+            if failed_before && !retry_due {
+                continue;
+            }
+            match watcher.watch(&directory, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    if failed_before {
+                        info!(path = %directory.display(), "snippet layer directory is now watched");
+                        self.failed.remove(&directory);
+                    }
+                    self.watched.insert(directory);
+                    attached = true;
+                }
+                Err(error) => {
+                    if !failed_before {
+                        warn!(
+                            error = %error,
+                            path = %directory.display(),
+                            "could not watch snippet layer directory; checking it every 30 s and retrying the watch"
+                        );
+                    }
+                    self.failed.insert(directory);
+                }
             }
         }
+        if retry_due || self.retry_at.is_none() {
+            self.retry_at = (!self.failed.is_empty()).then(|| now + WATCHER_RETRY_INTERVAL);
+        }
+        attached
+    }
+
+    fn complete(&self) -> bool {
+        self.failed.is_empty()
     }
 }
 
@@ -1279,64 +1429,25 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     std::thread::Builder::new()
         .name("wayexpand-ibus-config".into())
         .spawn(move || {
-            // Filesystem notifications are hints to rescan, not work items.
-            // Keep one wake token and coalesce all changes behind the flag.
-            let watch_dirty = Arc::new(AtomicBool::new(false));
-            let (watch_sender, watch_receiver) = mpsc::sync_channel(1);
-            let start_watcher = || {
-                start_config_watcher(&config_watch_path, &watch_dirty, &watch_sender)
-            };
-            let mut watcher = start_watcher();
-            let mut recovery = WatcherRecovery::new(watcher.is_some(), Instant::now());
-            reload_telemetry.config_watcher(watcher.is_some());
-            let mut watched_layer_dirs = HashSet::new();
+            let layer_directories: Option<fn() -> Vec<PathBuf>> =
+                fleet.then_some(FleetConfig::standard_source_directories);
+            let mut config_watch =
+                ConfigWatch::start(config_watch_path, layer_directories, Instant::now());
+            let mut published_watcher_state = None;
             // Generations count published configurations, so a layer edit
             // advances them even when the primary file is unchanged.
             let mut generation = initial_snapshot.generation;
             let mut fleet_signature = initial_fleet_signature;
             let mut reload_error = None;
             loop {
-                // A watcher that could not start (for example with the
-                // inotify instance limit exhausted) is tried again, so the
-                // engine does not poll until it is restarted. Only this
-                // configuration thread is involved: input contexts and an
-                // expansion in progress are not touched.
-                if recovery.retry(&mut watcher, Instant::now(), start_watcher) {
-                    info!("IBus configuration watcher started; fallback polling stopped");
-                    watched_layer_dirs.clear();
-                    reload_telemetry.config_watcher(true);
+                let attached = config_watch.attach(Instant::now);
+                let watcher_state = config_watch.state();
+                if published_watcher_state != Some(watcher_state) {
+                    published_watcher_state = Some(watcher_state);
+                    reload_telemetry.config_watcher(watcher_state);
                 }
-                if let Some(active_watcher) = watcher.as_mut().filter(|_| fleet) {
-                    watch_new_layer_dirs(active_watcher, &mut watched_layer_dirs);
-                }
-                if watcher.is_some() {
-                    if watch_receiver
-                        .recv_timeout(Duration::from_secs(30))
-                        .is_ok()
-                    {
-                        // Debounce bursts, with a ceiling so a continuously
-                        // active directory cannot postpone a reload forever.
-                        let maximum = Instant::now() + Duration::from_millis(500);
-                        watch_dirty.swap(false, Ordering::AcqRel);
-                        loop {
-                            let now = Instant::now();
-                            if now >= maximum {
-                                break;
-                            }
-                            let quiet_until = (now + Duration::from_millis(100)).min(maximum);
-                            match watch_receiver
-                                .recv_timeout(quiet_until.saturating_duration_since(now))
-                            {
-                                Ok(()) => {
-                                    watch_dirty.swap(false, Ordering::AcqRel);
-                                }
-                                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            }
-                        }
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(250));
+                if !attached {
+                    config_watch.block();
                 }
                 let mut store_changed = false;
                 match reload_store.reload_if_changed() {
@@ -3026,6 +3137,131 @@ replacement = "signature"
         let mut started = WatcherRecovery::new(true, start);
         let mut present = Some(1);
         assert!(!started.retry(&mut present, start + WATCHER_RETRY_INTERVAL, || Some(2)));
+    }
+
+    /// A watcher that refuses the directories in `refuse`, like inotify at
+    /// its watch limit.
+    #[derive(Default)]
+    struct LimitedWatcher {
+        refuse: HashSet<PathBuf>,
+        attempts: Vec<PathBuf>,
+    }
+
+    impl Watcher for LimitedWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &std::path::Path, _: RecursiveMode) -> notify::Result<()> {
+            self.attempts.push(path.to_path_buf());
+            if self.refuse.contains(path) {
+                Err(notify::Error::generic("watch limit reached"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn unwatch(&mut self, _: &std::path::Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    fn temporary_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    /// WX-1226G-02: a layer directory whose watch failed was recorded as
+    /// watched and never tried again, leaving it to the 30 s check for
+    /// good. It is retried on the watcher schedule, the watcher reads as
+    /// partial meanwhile, and success asks for a rescan.
+    #[test]
+    fn a_layer_directory_that_could_not_be_watched_is_retried() {
+        let root = temporary_directory("layer-retry");
+        let (user, pack) = (root.join("user"), root.join("pack"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        let directories = || vec![user.clone(), pack.clone()];
+        let mut watcher = LimitedWatcher {
+            refuse: HashSet::from([pack.clone()]),
+            ..LimitedWatcher::default()
+        };
+        let mut layers = LayerWatches::default();
+        let start = Instant::now();
+
+        assert!(layers.update(&mut watcher, directories(), start));
+        assert!(!layers.complete(), "one directory is not watched");
+        assert_eq!(watcher.attempts, directories());
+
+        // Not before the retry interval: no repeated attempts or warnings.
+        let soon = start + WATCHER_RETRY_INTERVAL / 2;
+        assert!(!layers.update(&mut watcher, directories(), soon));
+        assert_eq!(watcher.attempts.len(), 2);
+
+        // Due, still refused: tried once more and rescheduled.
+        let due = start + WATCHER_RETRY_INTERVAL;
+        assert!(!layers.update(&mut watcher, directories(), due));
+        assert_eq!(watcher.attempts.len(), 3);
+        assert!(!layers.update(&mut watcher, directories(), due));
+        assert_eq!(watcher.attempts.len(), 3);
+
+        // Resources are back: the next due attempt attaches it.
+        watcher.refuse.clear();
+        let next = due + WATCHER_RETRY_INTERVAL;
+        assert!(layers.update(&mut watcher, directories(), next));
+        assert!(layers.complete());
+        assert_eq!(watcher.attempts.last(), Some(&pack));
+        assert!(!layers.update(&mut watcher, directories(), next + WATCHER_RETRY_INTERVAL));
+        assert_eq!(watcher.attempts.len(), 4);
+
+        // A refused directory that is removed no longer makes it partial.
+        let mut layers = LayerWatches::default();
+        watcher.refuse.insert(pack.clone());
+        layers.update(&mut watcher, directories(), start);
+        assert!(!layers.complete());
+        std::fs::remove_dir_all(&pack).unwrap();
+        layers.update(&mut watcher, directories(), start);
+        assert!(layers.complete());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// WX-1226G-03: an edit saved while the engine was between fallback
+    /// checks and its watcher was missing produced no event. When the
+    /// watcher attaches, the configuration is checked at once instead of
+    /// after the next 30 s wait.
+    #[test]
+    fn a_recovered_watcher_asks_for_an_immediate_rescan() {
+        let root = temporary_directory("watch-recovery");
+        let directory = root.join("wayexpand");
+        let path = directory.join("expansions.toml");
+        let start = Instant::now();
+        let mut watch = ConfigWatch::start(path.clone(), None, start);
+        assert_eq!(watch.state(), ConfigWatcherState::Polling);
+
+        // The snippet is saved while nothing is watched.
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, "[[expansions]]\n").unwrap();
+        assert!(!watch.attach(|| start), "not due yet");
+        assert_eq!(watch.state(), ConfigWatcherState::Polling);
+
+        assert!(
+            watch.attach(|| start + WATCHER_RETRY_INTERVAL),
+            "the configuration must be checked now, not after the 30 s wait"
+        );
+        assert_eq!(watch.state(), ConfigWatcherState::Active);
+        // Nothing more to attach: the loop then waits for events.
+        assert!(!watch.attach(|| start + WATCHER_RETRY_INTERVAL * 2));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

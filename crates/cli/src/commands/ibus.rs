@@ -329,6 +329,13 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
             "Configuration watcher: UNAVAILABLE; the IBus engine checks for edits every 250 ms and tries to start a watcher every 30 s. A lasting failure usually means the inotify instance limit (fs.inotify.max_user_instances) is exhausted."
         );
     }
+    if report.activity.as_ref().is_some_and(|reading| {
+        reading.live && reading.status.config_watcher.as_deref() == Some("partial")
+    }) {
+        println!(
+            "Configuration watcher: PARTIAL; a snippet layer directory could not be watched, so edits there are noticed within 30 s while the IBus engine retries the watch. A lasting failure usually means the inotify watch limit (fs.inotify.max_user_watches) is reached."
+        );
+    }
     match &report.activity {
         Some(reading) if !reading.status.recent_fields.is_empty() => {
             println!("Recent fields (newest last; no text is recorded):");
