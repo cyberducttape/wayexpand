@@ -801,6 +801,21 @@ fn main() -> Result<()> {
     if let Some(injector) = daemon.injector.take() {
         shutdown_injector(injector);
     }
+    // Shutting down a serialized output actor only asks its worker to stop;
+    // let the worker finish tearing its backend down (restoring X11 spare
+    // keycodes, closing a portal session) before the process ends, within
+    // the same bound as the shutdown itself.
+    let workers: Vec<&OutputWorkerState> = daemon
+        .output_worker
+        .iter()
+        .chain(daemon.retiring_output_workers.iter())
+        .collect();
+    if !output_loop::wait_for_output_workers(&workers, Duration::from_secs(5)) {
+        warn!(
+            event = "output_worker_teardown_deadline_exceeded",
+            "an output worker was still tearing its backend down at exit"
+        );
+    }
     daemon.usage.wait_for_shutdown();
     Ok(())
 }
