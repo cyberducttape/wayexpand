@@ -140,6 +140,7 @@ printf '%s\n' '# suite scenario' 'demo-stdin first' 'demo-stdin second' 'other-s
 # Each runner checks its suite on a full default source-build run, and the
 # suites it can name are listed in the real manifest.
 for runner in kwin sway labwc wayfire niri cosmic x11; do
+    # shellcheck disable=SC2016 # the runner's literal text
     grep -F 'e2e_require_scenarios "$results"' "$project_dir/scripts/test-$runner-e2e.sh" >/dev/null || {
         printf 'error: test-%s-e2e.sh does not check required scenarios\n' "$runner" >&2
         exit 1
