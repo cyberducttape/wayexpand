@@ -370,10 +370,7 @@ fn xkb_symbols_match(keymap: &Keymap, first: u8, server: &[xkb::KeySymMap]) -> b
         // layout names are stale. Comparing them would make WayExpand's own
         // temporary mapping withhold the layout in the middle of an
         // expansion.
-        if keymap
-            .num_layouts_for_key(keycode)
-            .is_none_or(|compiled_groups| compiled_groups == 0)
-        {
+        if layout_leaves_key_empty(keymap, keycode) {
             return true;
         }
         let groups = usize::from(mapping.group_info & 0x0f);
@@ -412,13 +409,45 @@ fn xkb_symbols_match(keymap: &Keymap, first: u8, server: &[xkb::KeySymMap]) -> b
                         _ => return false,
                     }
                 };
-                if expected != mapping.syms[server_index] {
+                let server_symbol = mapping.syms[server_index];
+                if expected == 0 && !produces_character(server_symbol) {
+                    // The compiled layout leaves this level empty and the
+                    // server holds a key that types no character (a media
+                    // or function key). It cannot change how any character
+                    // types, and keymap compilers disagree on such keys:
+                    // libxkbcommon leaves `<I217>` (KEY_BASSBOOST) empty in
+                    // `inet(evdev)` where xkbcomp maps XF86AudioBassBoost.
+                    continue;
+                }
+                if expected != server_symbol {
                     return false;
                 }
             }
         }
         true
     })
+}
+
+/// Whether the layout gives a key no symbol at all: no group, or groups
+/// whose levels are all NoSymbol. XTEST output borrows such keys as spares,
+/// and restoring one through the core protocol leaves it with no group, so
+/// both forms must count as the same empty key (Fedora's `evdev` keymap
+/// defines keycode 248 with one empty level).
+fn layout_leaves_key_empty(keymap: &Keymap, keycode: u32) -> bool {
+    let groups = keymap.num_layouts_for_key(keycode).unwrap_or(0);
+    (0..groups).all(|group| {
+        (0..keymap.num_levels_for_key(keycode, group)).all(|level| {
+            keymap
+                .key_get_syms_by_level(keycode, group, level)
+                .map_or(true, |symbols| symbols.is_empty())
+        })
+    })
+}
+
+/// Whether a keysym types a character (Return and Tab included), as the
+/// injector judges the keys it uses.
+fn produces_character(keysym: u32) -> bool {
+    xkeysym::Keysym::new(keysym).key_char().is_some()
 }
 
 /// Verify that the modifier keycodes used by the injector are actually
@@ -614,6 +643,112 @@ mod tests {
         let letter = usize::try_from(24 - 8).unwrap();
         changed[letter].syms[0] = 0x52;
         assert!(!xkb_symbols_match(&keymap, 8, &changed));
+    }
+
+    /// Fedora 45's Xorg/Xvfb map XF86AudioBassBoost on `<I217>`, which
+    /// libxkbcommon compiles as an empty level from the same names. A key
+    /// that types no character must not make the layout unverifiable; a
+    /// character (or Return) on an empty level still must.
+    #[test]
+    fn non_character_keysyms_on_empty_levels_do_not_fail_verification() {
+        let names = parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap();
+        let Some(keymap) = compile(&names) else {
+            return;
+        };
+        let server: Vec<xkb::KeySymMap> = (8u32..=255)
+            .map(|keycode| {
+                let groups = keymap.num_layouts_for_key(keycode).unwrap_or(0);
+                let width = (0..groups)
+                    .map(|group| keymap.num_levels_for_key(keycode, group))
+                    .max()
+                    .unwrap_or(0);
+                let mut syms = Vec::new();
+                for group in 0..groups {
+                    for level in 0..width {
+                        let compiled = keymap
+                            .key_get_syms_by_level(keycode, group, level)
+                            .unwrap_or_default();
+                        syms.push(compiled.first().map_or(0, |sym| sym.raw()));
+                    }
+                }
+                xkb::KeySymMap {
+                    kt_index: [0; 4],
+                    group_info: u8::try_from(groups).unwrap(),
+                    width: u8::try_from(width).unwrap(),
+                    syms,
+                }
+            })
+            .collect();
+        // A key the layout defines with an empty level.
+        let (index, level) = server
+            .iter()
+            .enumerate()
+            .find_map(|(index, mapping)| {
+                (mapping.group_info & 0x0f != 0)
+                    .then(|| mapping.syms.iter().position(|&sym| sym == 0))
+                    .flatten()
+                    .map(|level| (index, level))
+            })
+            .expect("the US keymap defines a key with an empty level");
+        let with = |symbol: u32| {
+            let mut map = server.clone();
+            map[index].syms[level] = symbol;
+            map
+        };
+        assert!(
+            xkb_symbols_match(&keymap, 8, &with(0x1008_10d1)),
+            "XF86AudioBassBoost"
+        );
+        assert!(
+            xkb_symbols_match(&keymap, 8, &with(0x1008_ff14)),
+            "XF86AudioPlay"
+        );
+        assert!(
+            !xkb_symbols_match(&keymap, 8, &with(0xe9)),
+            "eacute types a character"
+        );
+        assert!(
+            !xkb_symbols_match(&keymap, 8, &with(0xff0d)),
+            "Return types a character"
+        );
+    }
+
+    /// XTEST output borrows keys the layout leaves without symbols, and the
+    /// core-protocol restore leaves them with no group. A key the layout
+    /// defines with only empty levels (keycode 248 in Fedora's `evdev` US
+    /// keymap) must verify in that restored form too.
+    #[test]
+    fn a_restored_spare_with_only_empty_levels_still_verifies() {
+        let names = parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap();
+        let Some(keymap) = compile(&names) else {
+            return;
+        };
+        let restored = xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 0,
+            width: 2,
+            syms: Vec::new(),
+        };
+        let empty_levels_only = keymap.iter_keycodes().copied().find(|&keycode| {
+            keycode <= 255
+                && keymap.num_layouts_for_key(keycode).unwrap_or(0) > 0
+                && layout_leaves_key_empty(&keymap, keycode)
+        });
+        if let Some(keycode) = empty_levels_only {
+            assert!(xkb_symbols_match(
+                &keymap,
+                keycode as u8,
+                std::slice::from_ref(&restored)
+            ));
+        }
+        // A key with real symbols restored as empty is still a mismatch.
+        let letter = 38; // <AC01>, `a` on US
+        assert!(!layout_leaves_key_empty(&keymap, letter));
+        assert!(!xkb_symbols_match(
+            &keymap,
+            letter as u8,
+            std::slice::from_ref(&restored)
+        ));
     }
 
     #[test]
