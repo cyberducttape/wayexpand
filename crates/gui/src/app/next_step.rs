@@ -41,6 +41,9 @@ pub(crate) enum Problem {
     RouteFailed,
     Unsupported,
     FieldCannotReplace,
+    /// The focused field is a terminal and experimental terminal preedit
+    /// is off, so it cannot expand there; not a fault.
+    TerminalPreeditOff,
     FieldTextMismatch,
     FieldPolicyRefusal,
     SensitiveField,
@@ -83,6 +86,8 @@ pub(crate) enum Action {
     TestInApplication,
     InspectText,
     ReviewSnippet,
+    /// Open the settings tab with "Expand in terminals through IBus".
+    OpenTerminalSetting,
 }
 
 fn test_in_another_application_is_useful(problem: Problem) -> bool {
@@ -93,6 +98,24 @@ fn test_in_another_application_is_useful(problem: Problem) -> bool {
             | Problem::FieldTextMismatch
             | Problem::FieldCannotReplace
     )
+}
+
+/// The next step for a terminal field, kept in line with `wayexpand why`:
+/// suggest terminal support only when it is known to be off.
+fn terminal_next_step(
+    state: wayexpand_backend_ibus::TerminalFieldState,
+) -> Option<(Problem, Action)> {
+    use wayexpand_backend_ibus::TerminalFieldState as T;
+    match state {
+        T::PreeditOff => Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting)),
+        T::ReplacementRefused => Some((Problem::FieldTextMismatch, Action::TestInApplication)),
+        T::PreeditReady => Some((
+            Problem::ApplicationDeliveryUnverified,
+            Action::TestInApplication,
+        )),
+        // Not known to be off: the field's ordinary verdict applies.
+        T::PreeditUnknown => None,
+    }
 }
 
 fn application_scope_recovery(raw_capture_fallback_enabled: bool) -> Action {
@@ -183,6 +206,9 @@ pub(crate) struct Situation {
     /// Fresh, content-free verdict for the currently focused IBus field that
     /// received input. The text, trigger, and replacement are never retained.
     pub ibus_field_verdict: Option<wayexpand_backend_ibus::IbusFieldVerdict>,
+    /// For the same field, when it is a terminal: whether terminal preedit
+    /// was on decides what its lack of replacement means.
+    pub ibus_terminal_state: Option<wayexpand_backend_ibus::TerminalFieldState>,
     /// A user-confirmed insertion in an application still covers this
     /// desktop session, build, and route. Matcher previews and backend
     /// acknowledgements do not satisfy this condition.
@@ -355,6 +381,12 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 || s.ibus_latest_match.is_some())
         {
             Some((Problem::NoEnabledExpansions, Action::ReviewSnippet))
+        } else if let Some(step) = s
+            .ibus_field_verdict
+            .and(s.ibus_terminal_state)
+            .and_then(terminal_next_step)
+        {
+            Some(step)
         } else if let Some(verdict) = s.ibus_field_verdict {
             use wayexpand_backend_ibus::IbusFieldVerdict as V;
             match verdict {
@@ -868,7 +900,7 @@ impl GuiApp {
         // keys, and only while its engine diagnostics still belong to the live
         // process. A formerly focused field is historical evidence, not the
         // current field's diagnosis.
-        let latest_ibus_field_verdict = (self.ibus_diagnostics_fresh() == Some(true))
+        let latest_ibus_field = (self.ibus_diagnostics_fresh() == Some(true))
             .then_some(self.ibus_route.as_ref())
             .flatten()
             .and_then(|report| report.activity.as_ref())
@@ -880,8 +912,11 @@ impl GuiApp {
                     .iter()
                     .rev()
                     .find(|field| field.focused && field.keys > 0)
-            })
-            .map(wayexpand_backend_ibus::IbusFieldVerdict::of);
+            });
+        let latest_ibus_field_verdict =
+            latest_ibus_field.map(wayexpand_backend_ibus::IbusFieldVerdict::of);
+        let latest_ibus_terminal_state =
+            latest_ibus_field.and_then(wayexpand_backend_ibus::TerminalFieldState::of);
         let ibus_latest_match = (ibus_route && self.ibus_diagnostics_fresh() == Some(true))
             .then_some(self.ibus_route.as_ref())
             .flatten()
@@ -962,6 +997,7 @@ impl GuiApp {
             build: daemon_running.then(|| runtime::daemon_build_state(&self.daemon_status)),
             replacement_allowed,
             ibus_field_verdict: ibus_route.then_some(latest_ibus_field_verdict).flatten(),
+            ibus_terminal_state: ibus_route.then_some(latest_ibus_terminal_state).flatten(),
             application_delivery_verified: self.expansion_observed(),
             terminal_apps_only: terminal_route_is_scoped(&self.daemon_status),
             terminal_focus_unknown: runtime::status_field(
@@ -1072,7 +1108,7 @@ impl GuiApp {
             Action::SelectInputSource => self.retry_gnome_source_activation(),
             Action::CheckAgain => self.refresh_diagnostics(true),
             Action::QuickPicker => self.open_copy_only_picker(),
-            Action::EditRawCaptureApps => {
+            Action::EditRawCaptureApps | Action::OpenTerminalSetting => {
                 self.open_compatibility_settings();
                 self.diagnostics_open = false;
             }
@@ -1851,6 +1887,64 @@ mod tests {
             }),
             Some((Problem::FieldCannotReplace, Action::QuickPicker))
         );
+    }
+
+    /// The GUI and `wayexpand why` agree on terminals: suggest terminal
+    /// support only when it is known to be off (WX-1226A-05).
+    #[test]
+    fn a_terminal_field_suggests_terminal_support_only_while_it_is_off() {
+        use wayexpand_backend_ibus::{IbusFieldVerdict as V, TerminalFieldState as T};
+        let selected = Situation {
+            gnome_ibus: true,
+            ibus_active: true,
+            source_registered: IbusCheckState::Pass,
+            ibus_engine_registered: IbusCheckState::Pass,
+            ibus_manifest_scope: IbusCheckState::Pass,
+            source_active: IbusCheckState::Pass,
+            engine_state: IbusCheckState::Pass,
+            consent_state: IbusCheckState::Pass,
+            replacement_allowed: true,
+            diagnostics_fresh: Some(true),
+            application_delivery_verified: true,
+            ..Situation::default()
+        };
+        let terminal = |state| Situation {
+            ibus_field_verdict: Some(V::NoSurroundingText),
+            ibus_terminal_state: Some(state),
+            ..selected
+        };
+        assert_eq!(
+            next_step(&terminal(T::PreeditOff)),
+            Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting))
+        );
+        assert_eq!(
+            next_step(&terminal(T::ReplacementRefused)),
+            Some((Problem::FieldTextMismatch, Action::TestInApplication))
+        );
+        assert_eq!(
+            next_step(&terminal(T::PreeditReady)),
+            Some((
+                Problem::ApplicationDeliveryUnverified,
+                Action::TestInApplication
+            ))
+        );
+        // Not known to be off: the ordinary field verdict applies.
+        assert_eq!(
+            next_step(&terminal(T::PreeditUnknown)),
+            Some((Problem::FieldCannotReplace, Action::QuickPicker))
+        );
+        // Every language names the setting the Settings page shows.
+        for lang in [
+            crate::lang::Language::English,
+            crate::lang::Language::German,
+            crate::lang::Language::Indonesian,
+        ] {
+            let strings = crate::lang::Strings::new(lang);
+            assert!(strings
+                .next_step_instruction(Problem::TerminalPreeditOff, true)
+                .contains(strings.ibus_terminal_preedit_label()));
+            assert!(!strings.problem_text(Problem::TerminalPreeditOff).is_empty());
+        }
     }
 
     #[test]

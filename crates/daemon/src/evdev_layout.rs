@@ -286,6 +286,7 @@ fn snapshot_for_configured_xkb(
         variant: Some(variant.into()),
         options: (!options.is_empty()).then(|| options.to_owned()),
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })
 }
 
@@ -302,16 +303,7 @@ struct X11LayoutProvider(wayexpand_backend_x11::X11KeyboardLayout);
 
 impl KeyboardLayoutProvider for X11LayoutProvider {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
-        self.0.snapshot().map(|snapshot| KeyboardLayoutSnapshot {
-            generation: snapshot.generation,
-            group: snapshot.group,
-            rules: snapshot.rules,
-            model: snapshot.model,
-            layout: snapshot.layout,
-            variant: snapshot.variant,
-            options: snapshot.options,
-            keymap: None,
-        })
+        self.0.snapshot().map(shared_from_x11)
     }
 }
 
@@ -319,19 +311,51 @@ impl KeyboardLayoutProvider for X11LayoutProvider {
 /// always agree on the layout and its generation.
 pub(crate) fn x11_layout_source() -> wayexpand_backend_x11::LayoutSource {
     let mut provider = provider();
-    Box::new(move || {
-        provider
-            .snapshot()
-            .map(|snapshot| wayexpand_backend_x11::X11LayoutSnapshot {
-                generation: snapshot.generation,
-                group: snapshot.group,
-                rules: snapshot.rules,
-                model: snapshot.model,
-                layout: snapshot.layout,
-                variant: snapshot.variant,
-                options: snapshot.options,
-            })
-    })
+    Box::new(move || provider.snapshot().map(x11_from_shared))
+}
+
+fn shared_from_x11(snapshot: wayexpand_backend_x11::X11LayoutSnapshot) -> KeyboardLayoutSnapshot {
+    KeyboardLayoutSnapshot {
+        generation: snapshot.generation,
+        group: snapshot.group,
+        rules: snapshot.rules,
+        model: snapshot.model,
+        layout: snapshot.layout,
+        variant: snapshot.variant,
+        options: snapshot.options,
+        keymap: None,
+        x11_caps_lock_mismatches: snapshot
+            .caps_lock_mismatches
+            .iter()
+            .map(|mismatch| (mismatch.keycode, mismatch.shift, mismatch.level3))
+            .collect(),
+    }
+}
+
+/// The shared snapshot back as XTEST output reads it. The Caps Lock
+/// mismatches must survive the round trip, or output would type the
+/// server's other character under Caps Lock.
+fn x11_from_shared(snapshot: KeyboardLayoutSnapshot) -> wayexpand_backend_x11::X11LayoutSnapshot {
+    wayexpand_backend_x11::X11LayoutSnapshot {
+        generation: snapshot.generation,
+        group: snapshot.group,
+        rules: snapshot.rules,
+        model: snapshot.model,
+        layout: snapshot.layout,
+        variant: snapshot.variant,
+        options: snapshot.options,
+        caps_lock_mismatches: snapshot
+            .x11_caps_lock_mismatches
+            .iter()
+            .map(
+                |&(keycode, shift, level3)| wayexpand_backend_x11::CapsLockMismatch {
+                    keycode,
+                    shift,
+                    level3,
+                },
+            )
+            .collect(),
+    }
 }
 
 /// Used where no compositor-backed layout source is known: every key stays
@@ -702,6 +726,7 @@ fn snapshot_for_gnome_source(
         variant: Some(variant.into()),
         options: config.options,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })
 }
 
@@ -1001,6 +1026,7 @@ fn snapshot_for_hyprland_keyboard(
         variant: Some(keyboard.variant.clone()),
         options: Some(keyboard.options.clone()),
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })
 }
 
@@ -1488,6 +1514,7 @@ fn snapshot_for_config(
         variant: Some(config.variants.join(",")),
         options: config.options,
         keymap: None,
+        x11_caps_lock_mismatches: Vec::new(),
     })
 }
 
@@ -1617,6 +1644,27 @@ fn valid_options(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// XTEST output reads the X11 layout through the shared snapshot; the
+    /// Caps Lock mismatches must survive both conversions (WX-1226B-02).
+    #[test]
+    fn x11_caps_lock_mismatches_survive_the_shared_snapshot() {
+        let x11 = wayexpand_backend_x11::X11LayoutSnapshot {
+            generation: 7,
+            group: 1,
+            layout: Some("us,fr".into()),
+            caps_lock_mismatches: vec![wayexpand_backend_x11::CapsLockMismatch {
+                keycode: 39,
+                shift: false,
+                level3: true,
+            }],
+            ..wayexpand_backend_x11::X11LayoutSnapshot::default()
+        };
+        assert_eq!(
+            super::x11_from_shared(super::shared_from_x11(x11.clone())),
+            x11
+        );
+    }
+
     use super::*;
 
     #[test]

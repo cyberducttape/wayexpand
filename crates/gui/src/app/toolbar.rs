@@ -869,6 +869,7 @@ impl GuiApp {
                 P::InstallationIncomplete => (S::NeedsSetup, palette.warning),
                 P::NoEnabledExpansions => (S::NotSetUp, palette.warning),
                 P::FieldCannotReplace
+                | P::TerminalPreeditOff
                 | P::SensitiveField
                 | P::TerminalRouteNoInput
                 | P::ApplicationOutsideScope

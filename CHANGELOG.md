@@ -4,6 +4,69 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- X11 layout verification now also checks the X server's key types. Before
+  typing, WayExpand compared the server's symbols and modifier maps with the
+  layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select
+  each level. Two keymaps can hold the same symbols and still differ there,
+  so the injector could type a different character than it planned. The
+  check now works out, from the server's key types, the keysym each key
+  produces in the active group. It does this for every combination the
+  injector types with (none, Shift, Level3/AltGr, Shift+Level3), with Caps
+  Lock both off and on. Without Caps Lock it requires the same result as
+  the compiled layout. Differences on keys that type no character are still
+  ignored. A difference that appears only with Caps Lock does not reject the
+  layout: the X server and libxkbcommon assign some keys different automatic
+  types. French AltGr+s, for example, gives `ß` in libxkbcommon and `ẞ` on
+  the X server under Caps Lock. While Caps Lock is on, XTEST output avoids
+  those keystrokes and types the characters through a spare keycode instead.
+  Each layout group is verified and cached on its own, so switching between
+  layouts never reuses another group's result. Modifier maps now look up
+  virtual modifiers through the server's compact table; they used to index
+  it by modifier bit, which rejected valid keymaps with sparse virtual
+  modifiers. A new check against a real X server verifies both groups of
+  `us,de`, `de,us` and `fr,us`.
+
+- **X11 output typed lowercase letters in upper case under Caps Lock in two
+  cases.** On a key whose type does not consume Caps Lock (French `é 2`),
+  applications upper-case the symbol, so `é` arrived as `É`; and a letter
+  typed through a spare keycode came out in upper case for the same reason.
+  The injector now plans keys with the Caps Lock transformation applied, and
+  under Caps Lock maps a spare for a lowercase letter as a lower/upper pair
+  typed with Shift. The X11 end-to-end harness now types the shared layout
+  texts on `de`, `fr`, `us(intl)`, `us(altgr-intl)` and `ru`, `ẞ` and French
+  ligatures, French text with Caps Lock on, and eight switches between the
+  groups of `us,de`. Its stand-in application now decodes keys as an
+  XKB-aware client does (group, AltGr level and Caps Lock from the server's
+  XKB map); it used to read group 2 as AltGr and ignore Caps Lock.
+  XTEST output also stops, before the next character, when Caps Lock
+  changes during an expansion: its keystrokes were planned for the earlier
+  state. The injector reads Caps Lock changes from XKB state events it
+  already received, so no character costs an extra round trip to the X
+  server.
+- Terminal expansion on the IBus route is easier to find. Terminals give
+  IBus no text before the cursor, so WayExpand works in an editor but not in
+  a terminal until experimental terminal support (`ibus_terminal_preedit`)
+  is on, and nothing said so. Now:
+  - The GUI settings have an "Expand in terminals through IBus
+    (experimental)" option, with its limits explained.
+  - `wayexpand setup --backend ibus` ends with this optional step while the
+    option is off.
+  - `wayexpand why` answers `terminal_preedit_off` for a terminal that
+    refused replacement while terminal support is off, instead of the
+    generic "no surrounding text". It says this is the terminal's limit,
+    not a broken installation, and how to opt in. With terminal support
+    on, it never suggests enabling it: it reports
+    `terminal_replacement_refused` (the held text did not confirm the
+    trigger) or `terminal_preedit_ready`, and `terminal_preedit_unknown`
+    when the engine's status does not say.
+  - The GUI agrees: its next step and the Diagnostics field list offer the
+    terminal setting when it is off, instead of the Quick Picker.
+  - The IBus engine's status now records `terminal_purpose` and
+    `terminal_preedit_active` for each field, and updates the latter when a
+    configuration reload turns terminal support on or off while the
+    terminal stays focused. Older status files read them as false and
+    unknown.
+
 - The daemon now lets its output backend finish shutting down before it
   exits. With stdin or evdev capture, output runs on a worker thread, and
   stopping the daemon only asked that worker to stop, so the process ended
