@@ -21,7 +21,9 @@ RestartSec=2s
 SuccessExitStatus=SIGTERM
 KillSignal=SIGTERM
 KillMode=control-group
-TimeoutStopSec=5s
+# The daemon bounds its whole teardown to 8 s (X11 keycode restore,
+# portal session close, usage drain); leave headroom above it.
+TimeoutStopSec=15s
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=wayexpand-input-method
