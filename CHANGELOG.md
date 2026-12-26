@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A configuration file watcher that could not be started is now tried
+  again every 30 seconds. Before, a temporary failure (such as an
+  exhausted inotify instance limit) left the daemon picking up edits only
+  through its 60-second integrity poll until it was restarted. When a new
+  watcher starts, the daemon rescans at once. `wayexpand status` reports
+  `config_watcher` (`active` or `polling`), and `wayexpand doctor` says so
+  while it is `polling`, without marking the machine unhealthy.
 - Terminal expansion on the IBus route is easier to find. Terminals give
   IBus no text before the cursor, so WayExpand works in an editor but not in
   a terminal until experimental terminal support (`ibus_terminal_preedit`)

@@ -919,6 +919,66 @@ fn watched_test_config() -> (PathBuf, PathBuf, ReloadableConfig) {
     (directory, path, config)
 }
 
+/// WX-1226E-04: a watcher that could not be started (for example with the
+/// inotify instance limit exhausted) is tried again, so reloads do not stay
+/// on the 60-second integrity poll until the daemon restarts.
+#[test]
+fn a_configuration_watcher_that_could_not_start_is_started_again() {
+    let (directory, path, mut config) = watched_test_config();
+    assert!(
+        config._watcher.is_some(),
+        "the configuration watcher did not start"
+    );
+    // Model a failed start whose retry is not due yet: nothing is tried.
+    config._watcher = None;
+    config.watcher_retry_at = Some(Instant::now() + Duration::from_secs(3600));
+    config.reload_if_changed();
+    assert!(config.watcher_update.is_none());
+    assert!(config._watcher.is_none());
+
+    // Once due, a new watcher is started off the reactor.
+    config.watcher_retry_at = Some(Instant::now());
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    while config._watcher.is_none() {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        assert!(
+            Instant::now() < deadline,
+            "the configuration watcher was not started again"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(config.watcher_retry_at, None);
+    thread::sleep(Duration::from_millis(200));
+    config.reload_if_changed();
+    config.finish_pending_reload();
+
+    // The new watcher, not the integrity poll, delivers the next save.
+    config.last_integrity_check = Instant::now();
+    let temporary = directory.join("config.toml.tmp");
+    write_config(&temporary, &config_text("rewatched"));
+    fs::rename(&temporary, &path).unwrap();
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    loop {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        let result = config
+            .engine
+            .process(InputEvent::Text(":x".into()))
+            .pop()
+            .unwrap();
+        if result.insert == "rewatched" && config.healthy() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restarted watcher did not deliver the save"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = fs::remove_dir_all(directory);
+}
+
 #[test]
 fn reading_the_watched_config_does_not_mark_it_dirty() {
     let (directory, path, config) = watched_test_config();

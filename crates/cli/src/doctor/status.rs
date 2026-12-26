@@ -831,6 +831,11 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
             snapshot["command_cleanup_failed_attempts"].as_u64().unwrap_or(0)
         );
     }
+    if snapshot["config_watcher"].as_str() == Some("polling") {
+        println!(
+            "Configuration watcher: UNAVAILABLE; edits are picked up within 60 seconds (run `wayexpand reload` to apply one now). The daemon retries every 30 seconds; a lasting failure usually means the inotify instance limit (fs.inotify.max_user_instances) is exhausted."
+        );
+    }
     let route = runtime_route_summary(&snapshot);
     let companion = is_ibus_control_companion(&snapshot);
     print_session_capabilities(&snapshot);
