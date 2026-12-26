@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- X11 layout verification now also checks the X server's key types. Before
+  typing, WayExpand compared the server's symbols and modifier maps with the
+  layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select
+  each level. Two keymaps can hold the same symbols and still differ there,
+  so the injector could type a different character than it planned. The
+  check now works out, from the server's key types, the keysym each key
+  produces in the active group. It does this for every combination the
+  injector types with (none, Shift, Level3/AltGr, Shift+Level3), with Caps
+  Lock both off and on, and requires the same result as the compiled
+  layout. Differences on keys that type no character are still ignored.
+
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
   made that check fail, which stopped X11 output: the X server maps the

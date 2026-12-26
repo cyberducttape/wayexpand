@@ -28,7 +28,11 @@ use x11rb::{
 };
 use xkbcommon_rs::{xkb_state::KeyDirection, Keymap, State};
 
-use crate::{connect, layout::compile_snapshot, X11Error, X11LayoutSnapshot};
+use crate::{
+    connect,
+    layout::{compile_snapshot, keycode_of},
+    X11Error, X11LayoutSnapshot,
+};
 
 pub const BACKEND_NAME: &str = "xtest";
 const MAX_TEXT_CHARS: usize = 512;
@@ -613,21 +617,6 @@ fn mapping_is_owned(current: &[u32], assigned: [u32; 2]) -> bool {
 
 fn keysym_for(ch: char) -> u32 {
     xkeysym::Keysym::from_char(ch).raw()
-}
-
-/// The keycode whose first-level symbol in the active group is `keysym`.
-fn keycode_of(keymap: &Keymap, group: usize, keysym: u32) -> Option<u8> {
-    keymap
-        .iter_keycodes()
-        .copied()
-        .filter(|&keycode| keycode <= 255)
-        .filter(|&keycode| {
-            keymap
-                .key_get_syms_by_level(keycode, group, 0)
-                .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == keysym))
-        })
-        .min()
-        .map(|keycode| keycode as u8)
 }
 
 fn build_layout(
