@@ -29,7 +29,7 @@ use x11rb::{
     },
     rust_connection::RustConnection,
 };
-use xkbcommon_rs::{xkb_keymap::RuleNames, Context, Keymap};
+use xkbcommon_rs::{xkb_keymap::RuleNames, xkb_state::KeyDirection, Context, Keymap, State};
 
 use crate::{connect, intern, next_event, X11Error};
 
@@ -349,9 +349,28 @@ impl Watcher {
         ) else {
             return Ok(false);
         };
+        let Some(types) = actual.map.types_rtrn.as_deref() else {
+            return Ok(false);
+        };
+        let virtual_to_real = VirtualToReal {
+            present: u16::from(actual.virtual_mods),
+            real: vmods,
+        };
         Ok(
             xkb_symbols_match(&keymap, actual.first_key_sym, server_symbols)
-                && modifier_maps_match(&keymap, modmap, vmodmap, vmods),
+                && modifier_maps_match(&keymap, modmap, vmodmap, vmods)
+                && key_types_match(
+                    &keymap,
+                    group as usize,
+                    actual.first_key_sym,
+                    server_symbols,
+                    types,
+                    &ServerModifiers {
+                        real: modmap,
+                        virtual_map: vmodmap,
+                        virtual_to_real,
+                    },
+                ),
         )
     }
 }
@@ -448,6 +467,190 @@ fn layout_leaves_key_empty(keymap: &Keymap, keycode: u32) -> bool {
 /// injector judges the keys it uses.
 fn produces_character(keysym: u32) -> bool {
     xkeysym::Keysym::new(keysym).key_char().is_some()
+}
+
+/// The keycode whose first-level symbol in `group` is `keysym`: the key the
+/// injector holds for Shift and Level3, so verification checks those keys.
+pub(crate) fn keycode_of(keymap: &Keymap, group: usize, keysym: u32) -> Option<u8> {
+    keymap
+        .iter_keycodes()
+        .copied()
+        .filter(|&keycode| keycode <= 255)
+        .filter(|&keycode| {
+            keymap
+                .key_get_syms_by_level(keycode, group, 0)
+                .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == keysym))
+        })
+        .min()
+        .map(|keycode| keycode as u8)
+}
+
+/// The server's virtual-to-real modifier table: `real` holds one mask for
+/// each bit set in `present`, in bit order.
+struct VirtualToReal<'a> {
+    present: u16,
+    real: &'a [ModMask],
+}
+
+impl VirtualToReal<'_> {
+    fn resolve(&self, virtual_mods: u16) -> u16 {
+        let mut slot = 0;
+        let mut mask = 0;
+        for index in 0..16 {
+            if self.present & (1 << index) == 0 {
+                continue;
+            }
+            if virtual_mods & (1 << index) != 0 {
+                mask |= self.real.get(slot).map_or(0, |real| u16::from(*real));
+            }
+            slot += 1;
+        }
+        mask
+    }
+}
+
+struct ServerModifiers<'a> {
+    real: &'a [xkb::KeyModMap],
+    virtual_map: &'a [xkb::KeyVModMap],
+    virtual_to_real: VirtualToReal<'a>,
+}
+
+impl ServerModifiers<'_> {
+    /// Real modifiers the server sets while `keycode` is held.
+    fn real_mask_of(&self, keycode: u8) -> u16 {
+        let real = self
+            .real
+            .iter()
+            .filter(|mapping| mapping.keycode == keycode)
+            .fold(0, |mask, mapping| mask | u16::from(mapping.mods));
+        let virtual_mods = self
+            .virtual_map
+            .iter()
+            .filter(|mapping| mapping.keycode == keycode)
+            .fold(0, |mask, mapping| mask | u16::from(mapping.vmods));
+        real | self.virtual_to_real.resolve(virtual_mods)
+    }
+}
+
+const REAL_SHIFT: u16 = 0x01;
+const REAL_LOCK: u16 = 0x02;
+
+/// The keysym the server's XKB map yields for a key in `group` with the
+/// real modifiers `active`: the key's type for that group selects the level,
+/// as XkbTranslateKeyCode does. NoSymbol (0) when there is none.
+fn server_keysym(
+    mapping: &xkb::KeySymMap,
+    types: &[xkb::KeyType],
+    group: usize,
+    active: u16,
+) -> u32 {
+    let groups = usize::from(mapping.group_info & 0x0f);
+    if groups == 0 {
+        return 0;
+    }
+    let group = if group < groups {
+        group
+    } else {
+        // Out-of-range group handling from the key's group info.
+        match mapping.group_info & 0xc0 {
+            0x40 => groups - 1,
+            0x80 => {
+                let redirect = usize::from((mapping.group_info >> 4) & 0x03);
+                if redirect < groups {
+                    redirect
+                } else {
+                    0
+                }
+            }
+            _ => group % groups,
+        }
+    };
+    let Some(key_type) = mapping
+        .kt_index
+        .get(group)
+        .and_then(|&index| types.get(usize::from(index)))
+    else {
+        return 0;
+    };
+    let selecting = active & u16::from(key_type.mods_mask);
+    let level = key_type
+        .map
+        .iter()
+        .find(|entry| entry.active && u16::from(entry.mods_mask) == selecting)
+        .map_or(0, |entry| usize::from(entry.level));
+    let width = usize::from(mapping.width);
+    if level >= width {
+        return 0;
+    }
+    mapping
+        .syms
+        .get(group * width + level)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Check that the server's key types select the same symbols as the
+/// compiled layout for every modifier combination the injector types with
+/// (none, Shift, Level3, Shift+Level3), with Caps Lock off and on, in the
+/// active group. Matching symbols per level is not enough: two keymaps with
+/// the same symbols can differ in which modifiers select each level, and the
+/// injector would then type a different character than it planned.
+fn key_types_match(
+    keymap: &Keymap,
+    group: usize,
+    first: u8,
+    server: &[xkb::KeySymMap],
+    types: &[xkb::KeyType],
+    modifiers: &ServerModifiers<'_>,
+) -> bool {
+    let Some(shift) = keycode_of(keymap, group, 0xffe1) else {
+        return false;
+    };
+    let level3 = keycode_of(keymap, group, 0xfe03);
+    let level3_mask = level3.map(|keycode| modifiers.real_mask_of(keycode));
+    if level3_mask == Some(0) {
+        return false;
+    }
+    let min = u32::from(first);
+    for caps_lock in [false, true] {
+        for (with_shift, with_level3) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            if with_level3 && level3.is_none() {
+                continue;
+            }
+            let mut state = State::new(keymap.clone());
+            // xkbcommon's Lock is modifier index 1, bit 0x02 as in X.
+            let locked = if caps_lock { u32::from(REAL_LOCK) } else { 0 };
+            state.update_mask(0, 0, locked, 0, 0, group);
+            let mut active = if caps_lock { REAL_LOCK } else { 0 };
+            if with_shift {
+                state.update_key(u32::from(shift), KeyDirection::Down);
+                active |= REAL_SHIFT;
+            }
+            if let (true, Some(level3), Some(mask)) = (with_level3, level3, level3_mask) {
+                state.update_key(u32::from(level3), KeyDirection::Down);
+                active |= mask;
+            }
+            for (offset, mapping) in server.iter().enumerate() {
+                let keycode = min + offset as u32;
+                if layout_leaves_key_empty(keymap, keycode) {
+                    continue;
+                }
+                let expected = state
+                    .key_get_syms(keycode)
+                    .first()
+                    .map_or(0, |symbol| symbol.raw());
+                let actual = server_keysym(mapping, types, group, active);
+                if expected != actual
+                    && (produces_character(expected) || produces_character(actual))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Verify that the modifier keycodes used by the injector are actually
@@ -749,6 +952,280 @@ mod tests {
             letter as u8,
             std::slice::from_ref(&restored)
         ));
+    }
+
+    const TEST_LEVEL3_REAL: u16 = 0x80; // Mod5, as Xorg binds ISO_Level3_Shift
+
+    /// The real modifier mask a combination sets on the server.
+    fn combo_mask(shift: bool, lock: bool, level3: bool) -> u16 {
+        (if shift { REAL_SHIFT } else { 0 })
+            | (if lock { REAL_LOCK } else { 0 })
+            | (if level3 { TEST_LEVEL3_REAL } else { 0 })
+    }
+
+    /// Describe `keymap` in `group` as an X server's XKB map would: per key,
+    /// one keysym per level, and a key type whose entries say which level
+    /// each Shift/Lock/Level3 combination selects (taken from xkbcommon's
+    /// own state, so a faithful server verifies).
+    fn server_description(
+        keymap: &Keymap,
+        group: usize,
+    ) -> (Vec<xkb::KeySymMap>, Vec<xkb::KeyType>, Vec<xkb::KeyModMap>) {
+        let shift = keycode_of(keymap, group, 0xffe1).unwrap();
+        let level3 = keycode_of(keymap, group, 0xfe03);
+        let mut types: Vec<xkb::KeyType> = Vec::new();
+        let mut maps = Vec::new();
+        for keycode in 8u32..=255 {
+            let groups = keymap.num_layouts_for_key(keycode).unwrap_or(0);
+            let width = (0..groups)
+                .map(|g| keymap.num_levels_for_key(keycode, g))
+                .max()
+                .unwrap_or(0);
+            let mut syms = Vec::new();
+            let mut kt_index = [0u8; 4];
+            for g in 0..groups {
+                for level in 0..width {
+                    let compiled = keymap
+                        .key_get_syms_by_level(keycode, g, level)
+                        .unwrap_or_default();
+                    syms.push(compiled.first().map_or(0, |sym| sym.raw()));
+                }
+                let mut entries = Vec::new();
+                for lock in [false, true] {
+                    for with_shift in [false, true] {
+                        for with_level3 in [false, true] {
+                            if with_level3 && level3.is_none() {
+                                continue;
+                            }
+                            let mut state = State::new(keymap.clone());
+                            state.update_mask(0, 0, if lock { 2 } else { 0 }, 0, 0, g);
+                            if with_shift {
+                                state.update_key(u32::from(shift), KeyDirection::Down);
+                            }
+                            if with_level3 {
+                                state.update_key(u32::from(level3.unwrap()), KeyDirection::Down);
+                            }
+                            let level = state.key_get_level(keycode, g).unwrap_or(0);
+                            entries.push((combo_mask(with_shift, lock, with_level3), level as u8));
+                        }
+                    }
+                }
+                let key_type = test_key_type(&entries);
+                let index = types
+                    .iter()
+                    .position(|existing| same_type(existing, &key_type))
+                    .unwrap_or_else(|| {
+                        types.push(key_type);
+                        types.len() - 1
+                    });
+                if let Some(slot) = kt_index.get_mut(g) {
+                    *slot = u8::try_from(index).unwrap();
+                }
+            }
+            maps.push(xkb::KeySymMap {
+                kt_index,
+                group_info: u8::try_from(groups).unwrap(),
+                width: u8::try_from(width).unwrap(),
+                syms,
+            });
+        }
+        let mut modmap = vec![xkb::KeyModMap {
+            keycode: shift,
+            mods: ModMask::from(REAL_SHIFT),
+        }];
+        if let Some(level3) = level3 {
+            modmap.push(xkb::KeyModMap {
+                keycode: level3,
+                mods: ModMask::from(TEST_LEVEL3_REAL),
+            });
+        }
+        (maps, types, modmap)
+    }
+
+    fn test_key_type(entries: &[(u16, u8)]) -> xkb::KeyType {
+        xkb::KeyType {
+            mods_mask: ModMask::from(REAL_SHIFT | REAL_LOCK | TEST_LEVEL3_REAL),
+            mods_mods: ModMask::from(REAL_SHIFT | REAL_LOCK | TEST_LEVEL3_REAL),
+            mods_vmods: xkb::VMod::from(0u16),
+            num_levels: entries
+                .iter()
+                .map(|&(_, level)| level + 1)
+                .max()
+                .unwrap_or(1),
+            has_preserve: false,
+            map: entries
+                .iter()
+                .filter(|&&(_, level)| level != 0)
+                .map(|&(mask, level)| xkb::KTMapEntry {
+                    active: true,
+                    mods_mask: ModMask::from(mask),
+                    level,
+                    mods_mods: ModMask::from(mask),
+                    mods_vmods: xkb::VMod::from(0u16),
+                })
+                .collect(),
+            preserve: Vec::new(),
+        }
+    }
+
+    fn same_type(a: &xkb::KeyType, b: &xkb::KeyType) -> bool {
+        a.map.len() == b.map.len()
+            && a.map.iter().zip(&b.map).all(|(x, y)| {
+                u16::from(x.mods_mask) == u16::from(y.mods_mask) && x.level == y.level
+            })
+    }
+
+    fn types_verify(
+        keymap: &Keymap,
+        maps: &[xkb::KeySymMap],
+        types: &[xkb::KeyType],
+        modmap: &[xkb::KeyModMap],
+    ) -> bool {
+        key_types_match(
+            keymap,
+            0,
+            8,
+            maps,
+            types,
+            &ServerModifiers {
+                real: modmap,
+                virtual_map: &[],
+                virtual_to_real: VirtualToReal {
+                    present: 0,
+                    real: &[],
+                },
+            },
+        )
+    }
+
+    /// Give `keycode` its own copy of its type with `edit` applied, so the
+    /// change reaches only that key.
+    fn retype(
+        maps: &mut [xkb::KeySymMap],
+        types: &mut Vec<xkb::KeyType>,
+        keycode: usize,
+        edit: impl FnOnce(&mut xkb::KeyType),
+    ) {
+        let mapping = &mut maps[keycode - 8];
+        let mut key_type = types[usize::from(mapping.kt_index[0])].clone();
+        edit(&mut key_type);
+        types.push(key_type);
+        mapping.kt_index[0] = u8::try_from(types.len() - 1).unwrap();
+    }
+
+    /// The server's key types, not just its symbols, decide which character
+    /// a synthetic Shift/AltGr/Caps Lock keystroke types (WX-1226-03).
+    #[test]
+    fn key_types_that_change_shift_level3_or_lock_selection_fail_verification() {
+        for layout in [
+            &b"evdev\0pc105\0us\0\0\0"[..],
+            &b"evdev\0pc105\0de\0\0\0"[..],
+        ] {
+            let names = parse_rules_names(layout).unwrap();
+            let Some(keymap) = compile(&names) else {
+                return;
+            };
+            let (maps, types, modmap) = server_description(&keymap, 0);
+            assert!(
+                types_verify(&keymap, &maps, &types, &modmap),
+                "a faithful server verifies"
+            );
+
+            // <AC01> is `a` on both: Shift no longer selects `A`.
+            let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+            retype(&mut changed, &mut changed_types, 38, |key_type| {
+                key_type
+                    .map
+                    .retain(|entry| u16::from(entry.mods_mask) != REAL_SHIFT);
+            });
+            assert!(
+                !types_verify(&keymap, &changed, &changed_types, &modmap),
+                "Shift selection"
+            );
+
+            // Caps Lock no longer selects `A` for <AC01>.
+            let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+            retype(&mut changed, &mut changed_types, 38, |key_type| {
+                key_type
+                    .map
+                    .retain(|entry| u16::from(entry.mods_mask) != REAL_LOCK);
+            });
+            assert!(
+                !types_verify(&keymap, &changed, &changed_types, &modmap),
+                "Lock selection"
+            );
+
+            // F1 types no character on any level: its type may differ.
+            let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+            retype(&mut changed, &mut changed_types, 67, |key_type| {
+                key_type.map.clear()
+            });
+            assert!(
+                types_verify(&keymap, &changed, &changed_types, &modmap),
+                "F1 is harmless"
+            );
+        }
+
+        // German: AltGr+q types `@`. A type where Level3 selects nothing
+        // would make the injector's `@` arrive as `q`.
+        let names = parse_rules_names(b"evdev\0pc105\0de\0\0\0").unwrap();
+        let Some(keymap) = compile(&names) else {
+            return;
+        };
+        let (maps, types, modmap) = server_description(&keymap, 0);
+        let q = 24;
+        assert!(maps[q - 8].syms.contains(&0x40), "de has @ on <AD01>");
+        let (mut changed, mut changed_types) = (maps.clone(), types.clone());
+        retype(&mut changed, &mut changed_types, q, |key_type| {
+            key_type
+                .map
+                .retain(|entry| u16::from(entry.mods_mask) & TEST_LEVEL3_REAL == 0);
+        });
+        assert!(
+            !types_verify(&keymap, &changed, &changed_types, &modmap),
+            "Level3 selection"
+        );
+        // A Level3 key bound to no real modifier cannot type its level.
+        assert!(!types_verify(&keymap, &maps, &types, &modmap[..1]));
+    }
+
+    #[test]
+    fn server_keysym_follows_the_key_type_and_out_of_range_groups() {
+        let key_type = test_key_type(&[(REAL_SHIFT, 1)]);
+        let mapping = xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 1,
+            width: 2,
+            syms: vec![0x61, 0x41],
+        };
+        let types = [key_type];
+        assert_eq!(server_keysym(&mapping, &types, 0, 0), 0x61);
+        assert_eq!(server_keysym(&mapping, &types, 0, REAL_SHIFT), 0x41);
+        // Modifiers outside the type's mask are ignored; unmapped
+        // combinations fall back to level 0.
+        assert_eq!(server_keysym(&mapping, &types, 0, REAL_SHIFT | 0x08), 0x41);
+        assert_eq!(server_keysym(&mapping, &types, 0, REAL_LOCK), 0x61);
+        // Group 1 on a one-group key wraps to group 0.
+        assert_eq!(server_keysym(&mapping, &types, 1, REAL_SHIFT), 0x41);
+        let no_groups = xkb::KeySymMap {
+            group_info: 0,
+            syms: Vec::new(),
+            ..mapping
+        };
+        assert_eq!(server_keysym(&no_groups, &types, 0, 0), 0);
+    }
+
+    #[test]
+    fn virtual_modifiers_resolve_through_the_reply_table() {
+        // Only vmods 0 and 3 are present: their real masks are 0x08, 0x80.
+        let real = [ModMask::from(0x08u16), ModMask::from(0x80u16)];
+        let table = VirtualToReal {
+            present: 0b1001,
+            real: &real,
+        };
+        assert_eq!(table.resolve(0b1000), 0x80);
+        assert_eq!(table.resolve(0b0001), 0x08);
+        assert_eq!(table.resolve(0b0110), 0);
     }
 
     #[test]
