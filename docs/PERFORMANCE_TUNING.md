@@ -55,6 +55,13 @@ never kept, so the engine cannot confirm a word boundary and expands it only at
 the start of input. Keep `max_buffer_chars` at least one character longer than
 your longest word-boundary trigger.
 
+After an apostrophe (`don't`, `l'été`) a word-boundary trigger needs one more
+character: the one before the apostrophe, which tells a new word from a word
+that continues. With `max_buffer_chars` exactly one longer than the trigger,
+it expands normally but not right after an apostrophe. `wayexpand validate`
+prints this as a `trigger note` (and lists it in `trigger_notes` with
+`--json`); notes are informational and do not fail `--deny-risks`.
+
 ## Large snippet libraries
 
 The supported ceiling is 10,000 expansions. For a large library:

@@ -120,6 +120,13 @@ impl IbusCheckState {
     }
 }
 
+/// Checks that observe recent fields rather than the route: whether keys
+/// reached a normal field, whether it supplied surrounding text, and how the
+/// last replacement ended. Their result depends on which application was
+/// focused, so setup does not treat them as route failures.
+pub const FIELD_OBSERVATION_CHECKS: [&str; 3] =
+    ["field-input", "surrounding-text", "target-insertion"];
+
 /// One link in the IBus route.
 #[derive(Debug, Clone)]
 pub struct IbusCheck {
@@ -335,6 +342,17 @@ impl IbusChainReport {
         self.checks
             .iter()
             .find(|check| check.state == IbusCheckState::Fail)
+    }
+
+    /// The first failed check about the route itself, ignoring the checks
+    /// that describe whichever field was focused or typed in most recently
+    /// ([`FIELD_OBSERVATION_CHECKS`]). Setup runs from a terminal or the
+    /// settings window, which is then the focused field; it is not a target,
+    /// and the first-run test checks a real text field explicitly.
+    pub fn first_route_failure(&self) -> Option<&IbusCheck> {
+        self.checks.iter().find(|check| {
+            check.state == IbusCheckState::Fail && !FIELD_OBSERVATION_CHECKS.contains(&check.id)
+        })
     }
 
     pub fn check(&self, id: &str) -> Option<&IbusCheck> {
