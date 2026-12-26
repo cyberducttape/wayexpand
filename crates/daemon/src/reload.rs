@@ -58,16 +58,21 @@ pub(crate) struct ConfigDiagnostics {
     pub validation_errors: String,
     /// `active` while a filesystem watcher reports edits, `polling` while
     /// none could be started and only the integrity poll sees them (a new
-    /// watcher is tried every WATCHER_RETRY_INTERVAL), empty before the
-    /// first configuration load.
+    /// watcher is tried every WATCHER_RETRY_INTERVAL), `starting` while the
+    /// watcher for a newly selected library is being installed, empty before
+    /// the first configuration load.
     pub watcher: &'static str,
 }
 
 fn publish_watcher_state(active: bool) {
+    publish_watcher_label(if active { "active" } else { "polling" });
+}
+
+fn publish_watcher_label(label: &'static str) {
     diagnostics_store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .watcher = if active { "active" } else { "polling" };
+        .watcher = label;
 }
 
 fn diagnostics_store() -> &'static Mutex<ConfigDiagnostics> {
@@ -680,6 +685,8 @@ impl ReloadableConfig {
         self.watch_check_after = None;
         self.last_integrity_check = Instant::now();
         self._watcher = None;
+        // Not the old library's watcher any more, and not yet the new one.
+        publish_watcher_label("starting");
         self.start_watcher_update();
         if self.in_flight.is_some() {
             self.rebuild_after_in_flight = true;
@@ -735,15 +742,18 @@ impl ReloadableConfig {
                     let active = watcher.is_some();
                     self._watcher = watcher;
                     publish_watcher_state(active);
-                    if !active {
-                        self.watcher_retry_at = Some(Instant::now() + WATCHER_RETRY_INTERVAL);
-                    } else if self.watcher_retry_at.take().is_some() {
-                        // Edits made while there was no watcher may not have
-                        // reached the integrity poll yet.
+                    if active {
+                        // Any watcher that attaches after the source was read
+                        // (a library switch as much as a recovery) can have
+                        // missed an edit made before it attached: rescan.
                         self.watch_dirty.store(true, Ordering::Release);
-                        info!(
-                            "configuration watcher started; edits are picked up immediately again"
-                        );
+                        if self.watcher_retry_at.take().is_some() {
+                            info!(
+                                "configuration watcher started; edits are picked up immediately again"
+                            );
+                        }
+                    } else {
+                        self.watcher_retry_at = Some(Instant::now() + WATCHER_RETRY_INTERVAL);
                     }
                 }
             }

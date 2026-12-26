@@ -686,6 +686,7 @@ fn config_watcher_report(daemon: &serde_json::Value) -> serde_json::Value {
         "degraded": state == "polling",
         "detail": match state {
             "active" => "Configuration edits are picked up immediately.",
+            "starting" => "The daemon is installing the watcher for a newly selected snippet library.",
             "polling" => "No configuration file watcher could be started (for example, the inotify instance limit is exhausted). Edits are picked up within 60 seconds, or at once with `wayexpand reload`; the daemon tries to start a watcher again every 30 seconds.",
             _ => "The daemon did not report whether configuration edits are watched.",
         },
