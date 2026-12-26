@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A configuration file watcher that could not be started is now tried
+  again every 30 seconds. Before, a temporary failure (such as an
+  exhausted inotify instance limit) left the daemon picking up edits only
+  through its 60-second integrity poll until it was restarted. Whenever a
+  watcher attaches, after a recovery or after switching snippet libraries,
+  the daemon rescans at once, so an edit saved before it attached is not
+  left for the poll. `wayexpand status` reports `config_watcher` (`active`,
+  `polling`, or `starting` while a switched library's watcher is
+  installed), and `wayexpand doctor` says so while it is `polling`,
+  without marking the machine unhealthy.
 - Terminal diagnostics no longer blame terminal support for an older
   refusal. Turning `ibus_terminal_preedit` on while a terminal kept focus
   left the earlier refusal (recorded with the option off) on the field, so

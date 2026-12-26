@@ -36,6 +36,10 @@ const RELOAD_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RELOAD_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 /// How often command workers that could not start are tried again.
 const WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often to try again to start a configuration watcher that could not
+/// be started, for example while the inotify instance limit was exhausted.
+/// Until one starts, only the integrity poll sees edits.
+const WATCHER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConfigDiagnostics {
@@ -52,6 +56,23 @@ pub(crate) struct ConfigDiagnostics {
     pub generate_only_expansions: usize,
     pub last_reload_failure: String,
     pub validation_errors: String,
+    /// `active` while a filesystem watcher reports edits, `polling` while
+    /// none could be started and only the integrity poll sees them (a new
+    /// watcher is tried every WATCHER_RETRY_INTERVAL), `starting` while the
+    /// watcher for a newly selected library is being installed, empty before
+    /// the first configuration load.
+    pub watcher: &'static str,
+}
+
+fn publish_watcher_state(active: bool) {
+    publish_watcher_label(if active { "active" } else { "polling" });
+}
+
+fn publish_watcher_label(label: &'static str) {
+    diagnostics_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .watcher = label;
 }
 
 fn diagnostics_store() -> &'static Mutex<ConfigDiagnostics> {
@@ -135,6 +156,8 @@ pub struct ReloadableConfig {
     watch_dirty: Arc<AtomicBool>,
     watch_check_after: Option<Instant>,
     _watcher: Option<RecommendedWatcher>,
+    /// When to try again to start a watcher, while there is none.
+    watcher_retry_at: Option<Instant>,
     watcher_update: Option<Receiver<(PathBuf, Option<RecommendedWatcher>)>>,
     fleet: bool,
     policy: OrganizationPolicy,
@@ -451,6 +474,10 @@ impl ReloadableConfig {
             })?;
         let watch_dirty = Arc::new(AtomicBool::new(false));
         let watcher = start_config_watcher(&path, fleet, Arc::clone(&watch_dirty));
+        publish_watcher_state(watcher.is_some());
+        let watcher_retry_at = watcher
+            .is_none()
+            .then(|| Instant::now() + WATCHER_RETRY_INTERVAL);
         Ok(Self {
             path,
             source_revision: Some(initial_revision),
@@ -463,6 +490,7 @@ impl ReloadableConfig {
             watch_dirty,
             watch_check_after: None,
             _watcher: watcher,
+            watcher_retry_at,
             watcher_update: None,
             fleet,
             policy,
@@ -568,6 +596,7 @@ impl ReloadableConfig {
         self.collect_watcher_update();
         self.retry_async_workers();
         let now = Instant::now();
+        self.retry_watcher(now);
         if self.watch_dirty.swap(false, Ordering::AcqRel) {
             if self.in_flight.is_some() {
                 // The active worker's snapshot may now be stale. Drop its
@@ -656,6 +685,8 @@ impl ReloadableConfig {
         self.watch_check_after = None;
         self.last_integrity_check = Instant::now();
         self._watcher = None;
+        // Not the old library's watcher any more, and not yet the new one.
+        publish_watcher_label("starting");
         self.start_watcher_update();
         if self.in_flight.is_some() {
             self.rebuild_after_in_flight = true;
@@ -679,9 +710,25 @@ impl ReloadableConfig {
             }) {
             Ok(_) => self.watcher_update = Some(receiver),
             Err(error) => {
+                self.watcher_retry_at = Some(Instant::now() + WATCHER_RETRY_INTERVAL);
+                publish_watcher_state(false);
                 warn!(%error, "could not start configuration watcher worker; integrity polling remains enabled")
             }
         }
+    }
+
+    /// Try again to start a watcher that could not be started, so a
+    /// temporary shortage (such as the inotify instance limit) does not
+    /// leave reloads on the slow integrity poll until the daemon restarts.
+    fn retry_watcher(&mut self, now: Instant) {
+        if self._watcher.is_some()
+            || self.watcher_update.is_some()
+            || self.watcher_retry_at.is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
+        self.watcher_retry_at = Some(now + WATCHER_RETRY_INTERVAL);
+        self.start_watcher_update();
     }
 
     fn collect_watcher_update(&mut self) {
@@ -692,12 +739,29 @@ impl ReloadableConfig {
             Ok((path, watcher)) => {
                 self.watcher_update = None;
                 if path == self.path {
+                    let active = watcher.is_some();
                     self._watcher = watcher;
+                    publish_watcher_state(active);
+                    if active {
+                        // Any watcher that attaches after the source was read
+                        // (a library switch as much as a recovery) can have
+                        // missed an edit made before it attached: rescan.
+                        self.watch_dirty.store(true, Ordering::Release);
+                        if self.watcher_retry_at.take().is_some() {
+                            info!(
+                                "configuration watcher started; edits are picked up immediately again"
+                            );
+                        }
+                    } else {
+                        self.watcher_retry_at = Some(Instant::now() + WATCHER_RETRY_INTERVAL);
+                    }
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.watcher_update = None;
+                self.watcher_retry_at = Some(Instant::now() + WATCHER_RETRY_INTERVAL);
+                publish_watcher_state(false);
                 warn!("configuration watcher worker ended without a result; integrity polling remains enabled");
             }
         }
