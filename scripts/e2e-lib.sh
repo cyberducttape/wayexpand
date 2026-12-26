@@ -21,6 +21,60 @@
 # Results go to $E2E_RESULTS, one line per scenario: "<result> <name>
 # <detail>", where result is pass, fail, or unverified.
 
+# --- result validation -------------------------------------------------
+# The runners source this file with E2E_LIB_RESULTS_ONLY=1 to get only
+# e2e_validate_results, which needs none of the session variables below.
+#
+# A session records every scenario it is about to run in RESULTS.expected
+# (run_scenarios) and creates RESULTS.complete only when it exits with
+# status 0 (e2e_session_exit). A session that dies part-way, after some
+# scenarios passed, must not read as a passing run.
+#
+# e2e_validate_results RESULTS SESSION_STATUS LOG [ignore-status]
+# Returns 0 for a complete run (whatever its scenario outcomes), otherwise
+# prints why and the results so far and returns 2. Pass ignore-status when
+# SESSION_STATUS is not the session script's own (kwin_wayland's).
+e2e_validate_results() {
+    v_results=$1
+    v_status=$2
+    v_log=$3
+    v_problem=
+    if [ "${4:-}" != ignore-status ] && [ "$v_status" -ne 0 ]; then
+        v_problem="the session exited with status $v_status"
+    elif [ ! -s "$v_results" ]; then
+        v_problem='the session produced no results'
+    elif [ ! -e "$v_results.complete" ]; then
+        v_problem='the session ended before it finished its scenarios'
+    elif [ -s "$v_results.expected" ]; then
+        v_mismatch=$(awk '
+            FNR == NR { if (!($0 in want)) order[++n] = $0; want[$0]++; next }
+            { got[$2]++ }
+            END {
+                for (i = 1; i <= n; i++) {
+                    name = order[i]
+                    if (got[name] != want[name])
+                        printf "%s (%d result(s), expected %d) ", name, got[name], want[name]
+                }
+            }' "$v_results.expected" "$v_results")
+        [ -z "$v_mismatch" ] || v_problem="scenario results do not match the scenarios run: $v_mismatch"
+    fi
+    [ -n "$v_problem" ] || return 0
+    printf 'error: incomplete run: %s\n' "$v_problem" >&2
+    if [ -s "$v_results" ]; then
+        printf '%s\n' 'results recorded before the session ended:' >&2
+        cat "$v_results" >&2
+    fi
+    if [ -s "$v_log" ]; then
+        printf 'last lines of %s:\n' "$v_log" >&2
+        tail -20 "$v_log" >&2
+    fi
+    return 2
+}
+
+if [ -n "${E2E_LIB_RESULTS_ONLY:-}" ]; then
+    return 0
+fi
+
 bin=${E2E_BIN:?}
 app_bin=${E2E_APP_BIN:-$bin}
 work=${E2E_WORK:?}
@@ -2411,7 +2465,70 @@ EOF
     wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国東京都庁舎"
     result=$?
     describe e2e-a
-    return "$result"
+    [ "$result" -eq 0 ] || return "$result"
+    # A stopped daemon gives every borrowed spare keycode back. Left mapped,
+    # they are no longer spare, and after a few restarts XTEST output has
+    # none left for characters the layout lacks.
+    stop_daemon
+    still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国東京都庁舎") || return 2
+    if [ -n "$still_mapped" ]; then
+        printf '; spare keycodes still map after the daemon exited: %s' \
+            "$(printf '%s' "$still_mapped" | tr -d '\n')"
+        return 1
+    fi
+    printf '; spare keycodes restored after the daemon exited'
+}
+
+# Repeated daemon restarts (E2E_SPARE_RESTARTS, default 10), each with a
+# snippet that needs more characters than there are spare keycodes, and a
+# normal stop (SIGTERM). Every stop must give every borrowed spare back, or
+# a later run has none left and the snippet stops arriving.
+scenario_unicode_spare_keys_survive_restarts() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";nine"
+replacement = "漢字日本語中文韓国"
+EOF
+    spare_restarts=${E2E_SPARE_RESTARTS:-10}
+    case "$spare_restarts" in
+        '' | *[!0-9]*)
+            printf 'E2E_SPARE_RESTARTS must be a number'
+            return 2
+            ;;
+    esac
+    still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国") || return 2
+    if [ -n "$still_mapped" ]; then
+        printf 'spare keycodes already mapped before the first run: %s' \
+            "$(printf '%s' "$still_mapped" | tr -d '\n')"
+        return 2
+    fi
+    start_input_method_case start_sink || return 2
+    spare_text=
+    spare_run=1
+    while [ "$spare_run" -le "$spare_restarts" ]; do
+        if [ "$spare_run" -gt 1 ]; then
+            start_daemon || {
+                printf 'run %s: the daemon did not start' "$spare_run"
+                return 2
+            }
+        fi
+        expand_in e2e-a "$spare_text" ";nine" || return 2
+        spare_text="${spare_text}漢字日本語中文韓国"
+        wait_until 100 sink_text_is e2e-a "$spare_text" || {
+            printf 'run %s of %s: the snippet did not arrive; ' "$spare_run" "$spare_restarts"
+            describe e2e-a
+            return 1
+        }
+        stop_daemon
+        still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国") || return 2
+        if [ -n "$still_mapped" ]; then
+            printf 'run %s of %s: spare keycodes still map after the daemon exited: %s' \
+                "$spare_run" "$spare_restarts" "$(printf '%s' "$still_mapped" | tr -d '\n')"
+            return 1
+        fi
+        spare_run=$((spare_run + 1))
+    done
+    printf '%s restarts; every snippet arrived and every stop restored the spare keycodes' "$spare_restarts"
 }
 
 scenario_word_boundary_reinserts_delimiter() {
@@ -3664,6 +3781,9 @@ scenario_form_focus_moved_fails_closed() {
 run_scenarios() {
     [ "$scenarios" = all ] && scenarios=$1
     for name in $scenarios; do
+        printf '%s\n' "$name" >>"$results.expected"
+    done
+    for name in $scenarios; do
         function_name="scenario_$(printf '%s' "$name" | tr '-' '_')"
         if ! command -v "$function_name" >/dev/null 2>&1; then
             printf 'fail %s unknown scenario\n' "$name" >>"$results"
@@ -3686,6 +3806,18 @@ run_scenarios() {
         esac
         printf '%s %s %s\n' "$outcome" "$name" "$detail" >>"$results"
     done
+}
+
+# Session scripts install this as their EXIT trap, naming their cleanup
+# (default end_case). It marks the run complete only on a clean exit, so a
+# session that dies part-way is never read as a finished suite.
+e2e_session_exit() {
+    e2e_exit_status=$?
+    "${1:-end_case}"
+    if [ "$e2e_exit_status" -eq 0 ]; then
+        : >"$results.complete"
+    fi
+    exit "$e2e_exit_status"
 }
 
 # Shared behavioral contract for the headless compositor runners. Keep the

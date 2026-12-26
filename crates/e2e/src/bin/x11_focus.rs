@@ -1,6 +1,6 @@
 //! `wx-e2e-x11-focus wm` / `wx-e2e-x11-focus activate APP_ID` /
-//! `wx-e2e-x11-focus none` / `wx-e2e-x11-focus lock-group N` /
-//! `wx-e2e-x11-focus caps-lock on|off`
+//! `wx-e2e-x11-focus none` / `wx-e2e-x11-focus mapped-unicode TEXT` /
+//! `wx-e2e-x11-focus lock-group N` / `wx-e2e-x11-focus caps-lock on|off`
 //!
 //! Plays the EWMH window manager in the X11 end-to-end harness, which runs
 //! on a bare Xvfb without one. `wm` announces `_NET_ACTIVE_WINDOW` in the
@@ -9,7 +9,10 @@
 //! unmapped or destroyed, as a window manager does; `activate` gives the top-level window
 //! whose `WM_CLASS` class is APP_ID the input focus and publishes it as
 //! `_NET_ACTIVE_WINDOW`, as a window manager does on a click; `none` moves
-//! focus to the root window and clears the active window. `lock-group`
+//! focus to the root window and clears the active window. `mapped-unicode`
+//! prints each character of TEXT that some keycode still maps, one per line:
+//! after a daemon exits, the spare keycodes its XTEST output borrowed must be
+//! restored. `lock-group`
 //! locks XKB group N (0-3) on the core keyboard, as a layout switch does;
 //! `caps-lock` locks or unlocks the Lock modifier, as the Caps Lock key does.
 
@@ -113,6 +116,25 @@ fn main() -> Result<()> {
             conn.set_input_focus(InputFocus::POINTER_ROOT, root, CURRENT_TIME)?;
             conn.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[0])?;
         }
+        ["mapped-unicode", text] => {
+            let setup = conn.setup();
+            let (min, max) = (setup.min_keycode, setup.max_keycode);
+            let mapping = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+            for ch in text.chars() {
+                let code = u32::from(ch);
+                // Latin-1 keysyms equal the code point; the rest are
+                // 0x01000000 + code point.
+                let keysym = if code <= 0xff {
+                    code
+                } else {
+                    0x0100_0000 + code
+                };
+                if mapping.keysyms.contains(&keysym) {
+                    println!("{ch}");
+                }
+            }
+            return Ok(());
+        }
         ["lock-group", group] => {
             use x11rb::protocol::xkb::{self, ConnectionExt as _};
             let group: u8 = group.parse().context("N must be 0-3")?;
@@ -158,7 +180,7 @@ fn main() -> Result<()> {
             )?;
         }
         _ => bail!(
-            "usage: wx-e2e-x11-focus wm | activate APP_ID | none | lock-group N | caps-lock on|off"
+            "usage: wx-e2e-x11-focus wm | activate APP_ID | none | mapped-unicode TEXT | lock-group N | caps-lock on|off"
         ),
     }
     conn.sync()?;
