@@ -77,7 +77,7 @@ route_ready() {
 # and no protocol offered to ordinary clients reports that keyboard focus
 # moved, so the tracker cannot fail closed there. This is a documented
 # labwc limitation, not a pass.
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 if [ -n "${E2E_LAYOUT:-}" ]; then

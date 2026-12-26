@@ -132,7 +132,7 @@ scenario_x11_clipboard_oversized_fails_closed() {
 
 # --- runner -------------------------------------------------------------
 
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused \

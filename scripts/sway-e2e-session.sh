@@ -71,7 +71,7 @@ if ! wait_until 50 swaymsg -t get_version >/dev/null 2>&1; then
     printf 'unverified session Sway did not answer on its IPC socket\n' >>"$results"
     exit 0
 fi
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 if [ -n "${E2E_LAYOUT:-}" ]; then

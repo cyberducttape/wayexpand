@@ -257,11 +257,10 @@ if [ "$session_status" -eq 124 ] || [ "$session_status" -eq 137 ]; then
     exit 2
 fi
 
-if [ ! -s "$results" ]; then
-    printf '%s\n' 'error: the session produced no results; compositor log:' >&2
-    tail -20 "$work/kwin.log" >&2
-    exit 2
-fi
+# kwin_wayland's exit status is not the session script's, so only the
+# session's completion marker and per-scenario results decide here.
+E2E_LIB_RESULTS_ONLY=1 . "$project_dir/scripts/e2e-lib.sh"
+e2e_validate_results "$results" "$session_status" "$work/kwin.log" ignore-status || exit 2
 pass=0 fail=0 unverified=0 required_unverified=0
 while read -r outcome name detail; do
     printf '%-10s %-38s %s\n' "$outcome" "$name" "$detail"

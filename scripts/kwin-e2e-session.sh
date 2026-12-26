@@ -137,7 +137,7 @@ stop_everything() {
         wait "$relay_pid" 2>/dev/null || true
     fi
 }
-trap stop_everything EXIT
+trap "e2e_session_exit stop_everything" EXIT
 trap 'exit 1' INT TERM
 start_relay() {
     rm -f "$LIBEI_SOCKET"
