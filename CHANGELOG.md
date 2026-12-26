@@ -38,6 +38,11 @@ All notable changes to WayExpand are documented here.
   groups of `us,de`. Its stand-in application now decodes keys as an
   XKB-aware client does (group, AltGr level and Caps Lock from the server's
   XKB map); it used to read group 2 as AltGr and ignore Caps Lock.
+  XTEST output also stops, before the next character, when Caps Lock
+  changes during an expansion: its keystrokes were planned for the earlier
+  state. The injector reads Caps Lock changes from XKB state events it
+  already received, so no character costs an extra round trip to the X
+  server.
 
 - The daemon now lets its output backend finish shutting down before it
   exits. With stdin or evdev capture, output runs on a worker thread, and

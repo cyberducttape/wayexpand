@@ -93,6 +93,9 @@ pub struct XTestInjector {
     /// sync shows every request they made succeeded.
     submitted_units: Vec<(OutputUnit, usize)>,
     unsynced: usize,
+    /// Caps Lock changed after the character map was planned (seen from
+    /// an XKB state event; no round trip per character).
+    caps_lock_changed: bool,
 }
 
 impl XTestInjector {
@@ -111,6 +114,18 @@ impl XTestInjector {
         if !reply.supported {
             return Err(X11Error::MissingExtension("XKEYBOARD"));
         }
+        // Caps Lock decides which keystroke types a letter. Its changes are
+        // read from these events between characters, so output planned for
+        // one Caps Lock state stops when the state changes.
+        conn.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::from(0u16),
+            xkb::EventType::STATE_NOTIFY,
+            xkb::MapPart::from(0u16),
+            xkb::MapPart::from(0u16),
+            &xkb::SelectEventsAux::default(),
+        )?
+        .check()?;
         let spares = spare_keycodes(&conn)?;
         Ok(Self {
             conn,
@@ -123,12 +138,16 @@ impl XTestInjector {
             progress: 0,
             submitted_units: Vec::new(),
             unsynced: 0,
+            caps_lock_changed: false,
         })
     }
 
     /// Bring the character map up to date with the active layout and the
     /// server's Caps Lock state.
     pub(crate) fn ensure_layout(&mut self) -> Result<(), InjectorError> {
+        // Events from before this read describe older states.
+        while self.conn.poll_for_event().map_err(protocol)?.is_some() {}
+        self.caps_lock_changed = false;
         let snapshot =
             (self.layout_source)().ok_or_else(|| error("the active keyboard layout is unknown"))?;
         let locked = self
@@ -166,12 +185,33 @@ impl XTestInjector {
 
     fn check_generation(&mut self, expected: u64) -> Result<(), InjectorError> {
         self.check()?;
+        if self.caps_lock_changed_since_planning()? {
+            return Err(error(
+                "Caps Lock changed during output; remaining text was stopped",
+            ));
+        }
         if (self.layout_source)().map(|snapshot| snapshot.generation) != Some(expected) {
             return Err(error(
                 "keyboard layout or focus changed during output; remaining text was stopped",
             ));
         }
         Ok(())
+    }
+
+    /// Whether a Caps Lock change arrived since the character map was
+    /// planned. Reads only events already received.
+    fn caps_lock_changed_since_planning(&mut self) -> Result<bool, InjectorError> {
+        let Some(planned) = self.layout.as_ref().map(|layout| layout.caps_lock) else {
+            return Ok(false);
+        };
+        while let Some(event) = self.conn.poll_for_event().map_err(protocol)? {
+            if let x11rb::protocol::Event::XkbStateNotify(event) = event {
+                if event.locked_mods.contains(ModMask::LOCK) != planned {
+                    self.caps_lock_changed = true;
+                }
+            }
+        }
+        Ok(self.caps_lock_changed)
     }
 
     fn key(&mut self, keycode: u8, press: bool) -> Result<(), InjectorError> {
@@ -1031,6 +1071,55 @@ mod tests {
             .chars()
             .take(count)
             .collect()
+    }
+
+    /// Output planned without Caps Lock stops at the next character once
+    /// Caps Lock is locked, instead of typing letters at the wrong level.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_caps_lock_change_stops_planned_output() {
+        let (other, _) = crate::connect(None).unwrap();
+        other.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let lock = |locked| {
+            other
+                .xkb_latch_lock_state(
+                    xkb::ID::USE_CORE_KBD.into(),
+                    ModMask::LOCK,
+                    locked,
+                    false,
+                    xkb::Group::M1,
+                    ModMask::default(),
+                    false,
+                    0,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        // Start unlocked whatever an earlier check left behind.
+        lock(ModMask::default());
+        let mut injector = xvfb_injector();
+        let generation = injector.layout().generation;
+        assert!(!injector.layout().caps_lock);
+        injector.check_generation(generation).unwrap();
+        lock(ModMask::LOCK);
+        // The state event reaches the injector's connection; wait for it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stopped = loop {
+            match injector.check_generation(generation) {
+                Err(error) => break error,
+                Ok(()) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(()) => panic!("a Caps Lock change did not stop output"),
+            }
+        };
+        assert!(stopped.message.contains("Caps Lock"), "{}", stopped.message);
+        lock(ModMask::default());
+        // Planning again (the next expansion) reads the current state.
+        injector.layout = None;
+        injector.ensure_layout().unwrap();
+        injector.check_generation(generation).unwrap();
     }
 
     #[test]
