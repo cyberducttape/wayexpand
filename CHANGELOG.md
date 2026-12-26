@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- X11 output works on Fedora 45. WayExpand checks that the X server's key
+  map matches its layout names before typing, and two harmless differences
+  made that check fail, which stopped X11 output: the X server maps the
+  BassBoost media key (`<I217>`) where libxkbcommon leaves it empty, and a
+  spare key WayExpand borrows for a character the layout cannot type
+  (keycode 248) came back with no group after being restored, so output
+  stopped after the first such expansion. Keys that type no character, and
+  keys the layout leaves without symbols, no longer count as a mismatch; a
+  changed character key still does.
+
 - `scripts/test-gnome-e2e.sh` now tests the WayExpand build it was given
   even when WayExpand is installed system-wide. GNOME Shell starts
   ibus-daemon without a cache option, and ibus-daemon then prefers the
