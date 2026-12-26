@@ -489,11 +489,19 @@ impl IbusTelemetry {
     }
 
     /// Record whether the field is a terminal and, for a terminal, whether
-    /// terminal preedit was on.
+    /// terminal preedit was on. A change (such as a reload turning terminal
+    /// preedit on while the field keeps focus) makes the previous key
+    /// outcome evidence about a different configuration, so it is dropped:
+    /// a refusal recorded with preedit off must not read as preedit failing.
     pub fn terminal_purpose(&self, field: Option<u64>, terminal: bool, preedit_enabled: bool) {
         self.update_field(field, |field| {
+            let preedit = terminal.then_some(preedit_enabled);
+            if field.terminal_purpose != terminal || field.terminal_preedit_active != preedit {
+                field.latest_match = IbusLatestMatch::Unknown;
+                field.last_refusal = None;
+            }
             field.terminal_purpose = terminal;
-            field.terminal_preedit_active = terminal.then_some(preedit_enabled);
+            field.terminal_preedit_active = preedit;
         });
     }
 
@@ -940,6 +948,44 @@ mod tests {
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(!serialized.contains("private-trigger"));
         assert!(!serialized.contains("replacement contents"));
+    }
+
+    #[test]
+    fn a_refusal_with_terminal_preedit_off_is_not_blamed_on_preedit_after_a_reload() {
+        let telemetry = IbusTelemetry::new();
+        let field = Some(telemetry.focus_in(None));
+        telemetry.capabilities(field, true);
+        telemetry.content_type(field, false);
+        telemetry.surrounding_text(field, false);
+        telemetry.terminal_purpose(field, true, false);
+        telemetry.key(field, true);
+        telemetry.terminal_purpose(field, true, false);
+        telemetry.refusal(field, IbusRefusal::SurroundingTextEmpty);
+        let off = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(
+            TerminalFieldState::of(&off),
+            Some(TerminalFieldState::PreeditOff)
+        );
+
+        // A reload turns terminal preedit on while the terminal keeps focus.
+        telemetry.terminal_purpose(field, true, true);
+        let reloaded = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(reloaded.last_refusal, None);
+        assert_eq!(reloaded.latest_match, IbusLatestMatch::Unknown);
+        assert_ne!(
+            TerminalFieldState::of(&reloaded),
+            Some(TerminalFieldState::ReplacementRefused)
+        );
+
+        // A refusal under the new configuration is reported as one.
+        telemetry.key(field, true);
+        telemetry.terminal_purpose(field, true, true);
+        telemetry.refusal(field, IbusRefusal::SurroundingTextEmpty);
+        let refused = telemetry.snapshot().recent_fields.pop().unwrap();
+        assert_eq!(
+            TerminalFieldState::of(&refused),
+            Some(TerminalFieldState::ReplacementRefused)
+        );
     }
 
     #[test]
