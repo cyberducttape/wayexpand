@@ -126,7 +126,7 @@ EOF
 # tracker withholds the application ID on COSMIC: app-filter-withheld-identity
 # checks that a snippet scoped to the focused application stays unexpanded,
 # in place of app-filter-follows-focus.
-trap end_case EXIT
+trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
