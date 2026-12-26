@@ -492,6 +492,74 @@ type_gnome_remote_input() {
         2>"$E2E_WORK/mutter-input-$case_name.err"
 }
 
+# The engine executable the session's IBus registry should run: the first
+# wayexpand.xml on IBUS_COMPONENT_PATH (the build under test, or the installed
+# component when E2E_IBUS_COMPONENT_PATH asks for it).
+expected_engine_executable() {
+    old_ifs=$IFS
+    IFS=:
+    for component_dir in $IBUS_COMPONENT_PATH; do
+        if [ -f "$component_dir/wayexpand.xml" ]; then
+            IFS=$old_ifs
+            component_exec=$(sed -n 's:.*<exec>\([^<]*\)</exec>.*:\1:p' \
+                "$component_dir/wayexpand.xml" | head -n 1)
+            [ -n "$component_exec" ] || return 1
+            readlink -f "$component_exec"
+            return
+        fi
+    done
+    IFS=$old_ifs
+    return 1
+}
+
+# Proof that the session's own ibus-daemon (named by its address file, never
+# a desktop session's daemon) registered the private components and runs
+# the expected WayExpand engine binary as its child. Repeated after every
+# daemon restart so an installed engine cannot silently take over.
+assert_engine_is_build_under_test() {
+    identity_label=$1
+    identity_file="$E2E_WORK/engine-identity-$identity_label.txt"
+    expected_exe=$(expected_engine_executable) || {
+        log "fail $identity_label no wayexpand.xml on the session's IBus component path"
+        exit 1
+    }
+    identity_tries=100
+    while [ "$identity_tries" -gt 0 ]; do
+        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+            "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
+        engines=$(ibus list-engine --name-only 2>/dev/null || true)
+        engine_exe=
+        if [ -n "$daemon_pid" ]; then
+            for child in $(pgrep -P "$daemon_pid" 2>/dev/null || true); do
+                child_exe=$(readlink -f "/proc/$child/exe" 2>/dev/null || true)
+                if [ "$child_exe" = "$expected_exe" ]; then
+                    engine_exe=$child_exe
+                    break
+                fi
+            done
+        fi
+        if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
+            && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
+            && [ -n "$engine_exe" ]; then
+            printf 'daemon=%s engine=%s\n' "$daemon_pid" "$engine_exe" >"$identity_file"
+            log "pass $identity_label daemon $daemon_pid runs $engine_exe"
+            return 0
+        fi
+        identity_tries=$((identity_tries - 1))
+        sleep 0.1
+    done
+    {
+        printf 'expected engine: %s\ndaemon pid: %s\nengines:\n%s\nchildren:\n' \
+            "$expected_exe" "${daemon_pid:-none}" "$engines"
+        for child in $(pgrep -P "${daemon_pid:-0}" 2>/dev/null || true); do
+            printf '%s %s\n' "$child" "$(readlink -f "/proc/$child/exe" 2>/dev/null || true)"
+        done
+    } >"$identity_file"
+    log "fail $identity_label the session IBus daemon is not running the expected WayExpand engine and private components"
+    cat "$identity_file"
+    exit 1
+}
+
 # Measure whether an IBus engine can replace a trigger in a VTE terminal,
 # which reports no surrounding text: forwarded BackSpaces, then the
 # replacement as CommitText or as forwarded keys, through GTK's IBus module
@@ -576,6 +644,7 @@ run_vte_probe() {
         fi
     done
     run_vte_preedit_off_cases
+    run_vte_restart_cases
 }
 
 # The IBus engine's published configuration generation and key count, from
@@ -648,6 +717,89 @@ run_vte_preedit_off_cases() {
     apply_ibus_config "$E2E_WORK/expansions-preedit-on.toml" || true
 }
 
+# Whether the engine's key count rose above BEFORE within two seconds.
+engine_counted_keys_since() {
+    counted_tries=40
+    while [ "$counted_tries" -gt 0 ]; do
+        counted_now=$(ibus_engine_config_state | cut -d' ' -f4)
+        [ "${counted_now:-0}" -gt "$1" ] && return 0
+        counted_tries=$((counted_tries - 1))
+        sleep 0.05
+    done
+    return 1
+}
+
+# The PID of the WayExpand engine process the session's ibus-daemon runs.
+wayexpand_engine_pid() {
+    engine_daemon=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+        "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
+    engine_expected=$(expected_engine_executable) || return 1
+    [ -n "$engine_daemon" ] || return 1
+    for engine_child in $(pgrep -P "$engine_daemon" 2>/dev/null || true); do
+        if [ "$(readlink -f "/proc/$engine_child/exe" 2>/dev/null)" = "$engine_expected" ]; then
+            printf '%s' "$engine_child"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Restart the session's ibus-daemon with "ibus restart", then wait until a new
+# engine process of this build serves WayExpand as the active engine.
+# "ibus restart" re-executes the daemon under the same PID, so the engine's
+# PID is what proves the restart happened.
+restart_ibus_daemon() {
+    restart_case=$1
+    old_engine=$(wayexpand_engine_pid) || {
+        log "fail gnome-$restart_case no WayExpand engine process ran before the restart"
+        return 1
+    }
+    if ! ibus restart >"$E2E_WORK/ibus-restart-$restart_case.log" 2>&1; then
+        log "fail gnome-$restart_case ibus restart failed: $(tr '\n' ' ' <"$E2E_WORK/ibus-restart-$restart_case.log")"
+        return 1
+    fi
+    restart_tries=300
+    while :; do
+        new_engine=$(wayexpand_engine_pid || true)
+        if [ -n "$new_engine" ] && [ "$new_engine" != "$old_engine" ] \
+            && ! kill -0 "$old_engine" 2>/dev/null \
+            && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
+            break
+        fi
+        restart_tries=$((restart_tries - 1))
+        if [ "$restart_tries" -le 0 ]; then
+            log "fail gnome-$restart_case IBus did not serve WayExpand from a new engine process (engine $old_engine -> ${new_engine:-none}, active $(ibus engine 2>&1 | head -n 1))"
+            return 1
+        fi
+        sleep 0.1
+    done
+    assert_engine_is_build_under_test "engine-identity-$restart_case"
+    printf 'engine %s -> %s\n' "$old_engine" "$new_engine" >>"$E2E_WORK/ibus-restart-$restart_case.log"
+}
+
+# A trigger prefix held as preedit when ibus-daemon restarts (WX-1226C-06):
+# the engine that held it is gone, so the terminal must receive exactly what
+# was typed: the held ";e" (committed by the toolkit), then "2e" through the
+# new engine. No expansion, lost prefix, repeated text or control byte.
+run_vte_restart_cases() {
+    for probe_im in ibus wayland; do
+        probe_case="vte-restart-held-$probe_im"
+        run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im" restart
+        if ! grep -q '^probe-result' "$E2E_WORK/vte-probe-$probe_case.log" 2>/dev/null; then
+            log "fail gnome-$probe_case $(grep -E '^probe-error' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+            continue
+        fi
+        received=$(od -An -c "$E2E_WORK/vte-bytes-$probe_case" | tr -s ' ' | tr -d '\n')
+        if vte_received_exactly "$probe_case" ';e2e'; then
+            log "pass gnome-$probe_case the held prefix survived the restart unexpanded"
+        elif vte_received_exactly "$probe_case" '2e'; then
+            log "fail gnome-$probe_case the held prefix was lost at the restart:$received"
+        else
+            log "fail gnome-$probe_case unexpected bytes after an IBus restart with a held prefix:$received"
+        fi
+    done
+}
+
 # Whether a VTE case's fixture finished and the terminal received exactly
 # EXPECTED: byte for byte, so a trailing newline (which would run a command),
 # NUL or other control byte fails. Command substitution would drop trailing
@@ -660,20 +812,35 @@ vte_received_exactly() {
 
 # Open the VTE fixture with GTK's IBus module or its Wayland module (GNOME's
 # input method), type the fixed trigger, and wait for the recorded bytes.
+# With MODE restart, ibus-daemon restarts after ";e", while the engine holds
+# that prefix, and the rest is typed once the engine is back.
 run_vte_case() {
     vte_case=$1
     vte_im=$2
     app_id=$3
+    vte_mode=${4:-}
     marker="$E2E_WORK/vte-focused-$vte_case"
     ready_marker="$E2E_WORK/vte-ready-$vte_case"
     # Never read a previous attempt's bytes or verdict.
+    typed_marker="$E2E_WORK/vte-typed-$vte_case"
     rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$vte_case" \
-        "$E2E_WORK/vte-bytes-$vte_case" "$E2E_WORK/vte-probe-$vte_case.log"
+        "$E2E_WORK/vte-bytes-$vte_case" "$E2E_WORK/vte-probe-$vte_case.log" "$typed_marker"
+    vte_timeout=40s
     set --
-    if [ "$vte_im" = ibus ]; then
-        set -- IBUS_ADDRESS="$(ibus address)"
+    if [ "$vte_mode" = restart ]; then
+        # The held prefix may reach the terminal at the restart; the
+        # recorder must keep reading until the rest has been typed.
+        vte_timeout=90s
+        set -- WX_VTE_TYPED_MARKER="$typed_marker" WX_VTE_TIMEOUT_SECONDS=80
     fi
-    timeout 40s env -u DISPLAY -u XAUTHORITY -u IBUS_ADDRESS "$@" \
+    # A restart case finds the daemon through its address file, as a real
+    # session's clients do: a pinned address would name the old daemon's
+    # socket, which "ibus restart" replaces.
+    if [ "$vte_im" = ibus ] && [ "$vte_mode" != restart ]; then
+        set -- "$@" IBUS_ADDRESS="$(ibus address)"
+    fi
+    held_keys_before=$(ibus_engine_config_state | cut -d' ' -f4)
+    timeout "$vte_timeout" env -u DISPLAY -u XAUTHORITY -u IBUS_ADDRESS "$@" \
         GTK_IM_MODULE="$vte_im" \
         GDK_BACKEND=wayland \
         GTK_E2E_FOCUS_MARKER="$marker" \
@@ -684,7 +851,21 @@ run_vte_case() {
         --child-ready "$E2E_WORK/vte-child-ready-$vte_case" \
         >"$E2E_WORK/vte-probe-$vte_case.log" 2>&1 &
     terminal_pid=$!
-    if ! type_gnome_remote_input "$vte_case" ';e2e' "$app_id" "$marker" "$ready_marker"; then
+    if [ "$vte_mode" = restart ]; then
+        if ! type_gnome_remote_input "$vte_case-held" ';e' "$app_id" "$marker" "$ready_marker"; then
+            log "probe gnome-$vte_case error: the held prefix was not sent: $(tail -n 3 "$E2E_WORK/mutter-input-$vte_case-held.err" | tr '\n' ' ')"
+            kill "$terminal_pid" 2>/dev/null || true
+        elif ! engine_counted_keys_since "${held_keys_before:-0}"; then
+            log "fail gnome-$vte_case the IBus engine never saw the held prefix, so nothing was held across the restart"
+            kill "$terminal_pid" 2>/dev/null || true
+        elif ! restart_ibus_daemon "$vte_case"; then
+            kill "$terminal_pid" 2>/dev/null || true
+        elif ! rm -f "$marker" || ! type_gnome_remote_input "$vte_case" '2e' "$app_id" "$marker" "$ready_marker"; then
+            log "probe gnome-$vte_case error: the rest of the trigger was not sent: $(tail -n 3 "$E2E_WORK/mutter-input-$vte_case.err" | tr '\n' ' ')"
+            kill "$terminal_pid" 2>/dev/null || true
+        fi
+        : >"$typed_marker"
+    elif ! type_gnome_remote_input "$vte_case" ';e2e' "$app_id" "$marker" "$ready_marker"; then
         log "probe gnome-$vte_case error: no test input was sent: $(tail -n 3 "$E2E_WORK/mutter-input-$vte_case.err" | tr '\n' ' ')"
         kill "$terminal_pid" 2>/dev/null || true
     fi
@@ -878,73 +1059,6 @@ while :; do
     fi
     sleep 0.1
 done
-# The engine executable the session's IBus registry should run: the first
-# wayexpand.xml on IBUS_COMPONENT_PATH (the build under test, or the installed
-# component when E2E_IBUS_COMPONENT_PATH asks for it).
-expected_engine_executable() {
-    old_ifs=$IFS
-    IFS=:
-    for component_dir in $IBUS_COMPONENT_PATH; do
-        if [ -f "$component_dir/wayexpand.xml" ]; then
-            IFS=$old_ifs
-            component_exec=$(sed -n 's:.*<exec>\([^<]*\)</exec>.*:\1:p' \
-                "$component_dir/wayexpand.xml" | head -n 1)
-            [ -n "$component_exec" ] || return 1
-            readlink -f "$component_exec"
-            return
-        fi
-    done
-    IFS=$old_ifs
-    return 1
-}
-
-# Proof that the session's own ibus-daemon (named by its address file, never
-# a desktop session's daemon) registered the private components and runs
-# the expected WayExpand engine binary as its child. Repeated after every
-# daemon restart so an installed engine cannot silently take over.
-assert_engine_is_build_under_test() {
-    identity_label=$1
-    identity_file="$E2E_WORK/engine-identity-$identity_label.txt"
-    expected_exe=$(expected_engine_executable) || {
-        log "fail $identity_label no wayexpand.xml on the session's IBus component path"
-        exit 1
-    }
-    identity_tries=100
-    while [ "$identity_tries" -gt 0 ]; do
-        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
-            "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
-        engines=$(ibus list-engine --name-only 2>/dev/null || true)
-        engine_exe=
-        if [ -n "$daemon_pid" ]; then
-            for child in $(pgrep -P "$daemon_pid" 2>/dev/null || true); do
-                child_exe=$(readlink -f "/proc/$child/exe" 2>/dev/null || true)
-                if [ "$child_exe" = "$expected_exe" ]; then
-                    engine_exe=$child_exe
-                    break
-                fi
-            done
-        fi
-        if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
-            && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
-            && [ -n "$engine_exe" ]; then
-            printf 'daemon=%s engine=%s\n' "$daemon_pid" "$engine_exe" >"$identity_file"
-            log "pass $identity_label daemon $daemon_pid runs $engine_exe"
-            return 0
-        fi
-        identity_tries=$((identity_tries - 1))
-        sleep 0.1
-    done
-    {
-        printf 'expected engine: %s\ndaemon pid: %s\nengines:\n%s\nchildren:\n' \
-            "$expected_exe" "${daemon_pid:-none}" "$engines"
-        for child in $(pgrep -P "${daemon_pid:-0}" 2>/dev/null || true); do
-            printf '%s %s\n' "$child" "$(readlink -f "/proc/$child/exe" 2>/dev/null || true)"
-        done
-    } >"$identity_file"
-    log "fail $identity_label the session IBus daemon is not running the expected WayExpand engine and private components"
-    cat "$identity_file"
-    exit 1
-}
 assert_engine_is_build_under_test engine-identity
 
 # Real GTK text-field checks below are the authoritative GNOME route test.
@@ -2074,7 +2188,7 @@ cat "$work/results.txt"
 # One definition of the required VTE checks for both modes.
 # Every planned repetition by its exact name: one passing round must not
 # stand in for the others.
-vte_required_checks='gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland'
+vte_required_checks='gnome-vte-preedit-off-ibus gnome-vte-preedit-off-wayland gnome-vte-restart-held-ibus gnome-vte-restart-held-wayland'
 for vte_round in $(seq "${WX_GNOME_VTE_PROBE_ROUNDS:-3}"); do
     vte_required_checks="$vte_required_checks gnome-vte-wayexpand-ibus-$vte_round gnome-vte-wayexpand-wayland-$vte_round"
 done

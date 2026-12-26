@@ -74,6 +74,11 @@ def main():
     state = {"exited": None, "focused_since": None, "failed": None}
     loop = GLib.MainLoop()
     started_at = GLib.get_monotonic_time()
+    # A case typed in parts allows its child more time; keep a margin over it.
+    timeout_us = max(
+        TIMEOUT_US,
+        int((float(os.environ.get("WX_VTE_TIMEOUT_SECONDS", 0)) + 5) * 1_000_000),
+    )
 
     def spawned(_terminal, pid, error, *_data):
         if error is not None or pid < 0:
@@ -94,7 +99,7 @@ def main():
 
     def tick():
         now = GLib.get_monotonic_time()
-        if now - started_at > TIMEOUT_US:
+        if now - started_at > timeout_us:
             state["failed"] = "the probe child did not finish"
             loop.quit()
             return False
