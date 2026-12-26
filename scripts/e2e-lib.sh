@@ -2411,7 +2411,18 @@ EOF
     wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国東京都庁舎"
     result=$?
     describe e2e-a
-    return "$result"
+    [ "$result" -eq 0 ] || return "$result"
+    # A stopped daemon gives every borrowed spare keycode back. Left mapped,
+    # they are no longer spare, and after a few restarts XTEST output has
+    # none left for characters the layout lacks.
+    stop_daemon
+    still_mapped=$("$bin/wx-e2e-x11-focus" mapped-unicode "漢字日本語中文韓国東京都庁舎") || return 2
+    if [ -n "$still_mapped" ]; then
+        printf '; spare keycodes still map after the daemon exited: %s' \
+            "$(printf '%s' "$still_mapped" | tr -d '\n')"
+        return 1
+    fi
+    printf '; spare keycodes restored after the daemon exited'
 }
 
 scenario_word_boundary_reinserts_delimiter() {

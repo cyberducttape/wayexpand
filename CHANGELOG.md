@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon now lets its output backend finish shutting down before it
+  exits. With stdin or evdev capture, output runs on a worker thread, and
+  stopping the daemon only asked that worker to stop, so the process ended
+  before the backend cleaned up. On X11 this left the spare keycodes that
+  XTEST output borrows (for characters the layout cannot type) mapped on
+  the X server. They were then no longer spare: after a few daemon restarts
+  with such characters, X11 output had no spare keycodes left and refused
+  those characters. The libei portal session was not closed cleanly either.
+  The daemon now waits for its output workers to stop, up to 5 seconds. A
+  worker stuck inside a compositor or portal call still cannot hold up the
+  exit beyond that limit. The X11 end-to-end scenario
+  `unicode-spare-keys-are-reused` now checks that the spares are restored
+  after the daemon exits.
+
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
   made that check fail, which stopped X11 output: the X server maps the
