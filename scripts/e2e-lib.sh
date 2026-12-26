@@ -2512,9 +2512,10 @@ trigger = ";nine"
 replacement = "漢字日本語中文韓国"
 EOF
     spare_restarts=${E2E_SPARE_RESTARTS:-10}
+    # At least one restart, or the run passes without testing anything.
     case "$spare_restarts" in
-        '' | *[!0-9]*)
-            printf 'E2E_SPARE_RESTARTS must be a number'
+        '' | *[!0-9]* | 0 | 0*)
+            printf 'E2E_SPARE_RESTARTS must be a positive number'
             return 2
             ;;
     esac

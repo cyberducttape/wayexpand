@@ -85,6 +85,14 @@ case "$only" in
         exit 2
         ;;
 esac
+# At least one round: with none, no numbered VTE case is planned or
+# required, and strict mode could pass without the ordinary expansion cases.
+case "${WX_GNOME_VTE_PROBE_ROUNDS:-3}" in
+    '' | *[!0-9]* | 0 | 0*)
+        printf '%s\n' "error: WX_GNOME_VTE_PROBE_ROUNDS must be a positive number" >&2
+        exit 2
+        ;;
+esac
 if [ -z "$only" ]; then
     if [ -z "$browser_bin" ] || [ ! -x "$browser_bin" ]; then
         printf '%s\n' "error: Google Chrome is required (or set E2E_BROWSER_BIN)" >&2

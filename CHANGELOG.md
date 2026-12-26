@@ -30,6 +30,8 @@ All notable changes to WayExpand are documented here.
     only as "unknown scenario" in one compositor's run.
   - Strict VTE mode requires every planned repetition by its exact name;
     one passing round no longer stands in for the others.
+  - A zero `WX_GNOME_VTE_PROBE_ROUNDS` or `E2E_SPARE_RESTARTS` is rejected
+    instead of passing without running the cases it counts.
   - The GNOME suite restarts ibus-daemon while a VTE terminal holds part of
     a trigger, through GTK's IBus module and GNOME's own input method, and
     requires exactly the typed text afterwards: the held prefix is kept,
