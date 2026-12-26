@@ -143,7 +143,7 @@ pub mod chain;
 pub mod gnome_input_sources;
 pub mod restart;
 pub mod telemetry;
-pub use telemetry::{IbusFieldVerdict, IbusRefusal, IbusTelemetry};
+pub use telemetry::{IbusFieldVerdict, IbusRefusal, IbusTelemetry, TerminalFieldState};
 mod text;
 use text::{keysym_to_char, replacement_actions, SurroundingText};
 use zeroize::Zeroize;
@@ -407,7 +407,21 @@ impl IbusEngineAdapter {
             self.field_text_seen,
             self.surrounding.is_some(),
         );
+        // The setting can change on reload while the field stays focused:
+        // record the state that applied to this refusal.
+        self.note_terminal_state();
         self.note(|telemetry, field| telemetry.refusal(field, refusal));
+    }
+
+    /// Record whether the field is a terminal and whether terminal preedit
+    /// is on, so diagnostics can tell a terminal's limit from a fault.
+    fn note_terminal_state(&self) {
+        let Some((purpose, _)) = self.content_type else {
+            return;
+        };
+        let terminal = purpose == IBUS_INPUT_PURPOSE_TERMINAL;
+        let preedit = self.engine.ibus_terminal_preedit();
+        self.note(|telemetry, field| telemetry.terminal_purpose(field, terminal, preedit));
     }
 
     fn advertises_surrounding_text(&self) -> bool {
@@ -430,6 +444,7 @@ impl IbusEngineAdapter {
             .is_none_or(|(purpose, hints)| content_type_is_sensitive(purpose, hints));
         if self.content_type.is_some() {
             self.note(|telemetry, field| telemetry.content_type(field, sensitive));
+            self.note_terminal_state();
         }
         if sensitive {
             // Never keep a sensitive field's text.
@@ -663,6 +678,9 @@ impl IbusEngineAdapter {
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
         self.refresh_surrounding_window();
+        // The field may stay focused across the reload and type no key that
+        // refreshes it: record the reloaded terminal setting now.
+        self.note_terminal_state();
         Ok(())
     }
 
@@ -682,6 +700,7 @@ impl IbusEngineAdapter {
         }
         self.engine = engine;
         self.refresh_surrounding_window();
+        self.note_terminal_state();
     }
 
     /// A reload can change `max_buffer_chars`; the surrounding-text model
@@ -3353,6 +3372,83 @@ mod terminal_preedit_tests {
             self.sent.push_str(&std::mem::take(&mut self.preedit));
             adapter.reset();
         }
+    }
+
+    /// A reload that turns terminal preedit on or off is recorded for the
+    /// focused terminal at once, without a focus change, a key or an IBus
+    /// restart, through both reload paths (WX-1226B-03).
+    #[test]
+    fn a_reload_updates_the_focused_terminal_preedit_state() {
+        const OFF: &str = "[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n";
+        const ON: &str =
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n";
+        let mut adapter =
+            IbusEngineAdapter::new(ExpansionEngine::new(Config::parse(OFF).unwrap()).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        let preedit = || {
+            telemetry
+                .snapshot()
+                .recent_fields
+                .last()
+                .unwrap()
+                .terminal_preedit_active
+        };
+        assert_eq!(preedit(), Some(false));
+        adapter.replace_config(Config::parse(ON).unwrap()).unwrap();
+        assert_eq!(preedit(), Some(true), "disabled to enabled");
+        adapter.replace_config(Config::parse(OFF).unwrap()).unwrap();
+        assert_eq!(preedit(), Some(false), "enabled to disabled");
+        adapter.replace_validated_config(Arc::new(
+            Config::parse(ON).unwrap().validate_snapshot().unwrap(),
+        ));
+        assert_eq!(preedit(), Some(true), "validated reload, enabled");
+        adapter.replace_validated_config(Arc::new(
+            Config::parse(OFF).unwrap().validate_snapshot().unwrap(),
+        ));
+        assert_eq!(preedit(), Some(false), "validated reload, disabled");
+        assert_eq!(
+            telemetry.snapshot().recent_fields.len(),
+            1,
+            "one focus interval"
+        );
+    }
+
+    /// Diagnostics tell a terminal apart from a broken route only if the
+    /// engine records the terminal input purpose (WX-1226-05).
+    #[test]
+    fn telemetry_records_whether_the_field_is_a_terminal() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n").unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
+        assert!(field.terminal_purpose);
+        assert_eq!(field.terminal_preedit_active, Some(false));
+        assert_eq!(field.content_type, telemetry::IbusContentTypeState::Normal);
+
+        adapter.set_content_type(0, 0);
+        let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
+        assert!(!field.terminal_purpose);
+        assert_eq!(field.terminal_preedit_active, None);
+
+        // With terminal preedit on, the field says so.
+        let config = Config::parse(
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n",
+        )
+        .unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
+        assert_eq!(field.terminal_preedit_active, Some(true));
     }
 
     fn terminal_adapter(toml: &str, capabilities: u32) -> IbusEngineAdapter {

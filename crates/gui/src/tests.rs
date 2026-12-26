@@ -2079,6 +2079,24 @@ fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance
         wayexpand_core::TerminalPaste::Multiline
     );
     assert!(!non_default.config.settings.refusal_notifications);
+    // Terminal preedit is off by default; turning it on writes it.
+    app.open_settings();
+    assert!(app.settings_ibus_terminal_preedit_inherit);
+    assert!(!app.settings_ibus_terminal_preedit);
+    app.settings_ibus_terminal_preedit_inherit = false;
+    app.settings_ibus_terminal_preedit = true;
+    app.save_settings(&egui::Context::default());
+    let preedit = Config::load_versioned(&path).unwrap();
+    assert!(preedit.config.settings.ibus_terminal_preedit);
+    assert!(preedit.source().contains("ibus_terminal_preedit = true"));
+    app.open_settings();
+    assert!(!app.settings_ibus_terminal_preedit_inherit);
+    assert!(app.settings_ibus_terminal_preedit);
+    app.settings_ibus_terminal_preedit_inherit = true;
+    app.save_settings(&egui::Context::default());
+    let preedit_inherited = Config::load_versioned(&path).unwrap();
+    assert!(!preedit_inherited.source().contains("ibus_terminal_preedit"));
+    assert!(!preedit_inherited.config.settings.ibus_terminal_preedit);
     for key in [
         "max_buffer_chars",
         "undo_chord",
