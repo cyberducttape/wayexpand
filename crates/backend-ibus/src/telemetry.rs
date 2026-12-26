@@ -95,6 +95,12 @@ pub struct IbusFieldActivity {
     #[serde(default)]
     pub last_key_unix: u64,
     pub content_type: IbusContentTypeState,
+    /// The field reported the terminal input purpose. Terminals share no
+    /// text before the cursor, so without `ibus_terminal_preedit` they
+    /// refuse replacement; diagnostics use this to say so rather than
+    /// suggest the installation is broken. Absent (false) in older status.
+    #[serde(default)]
+    pub terminal_purpose: bool,
     pub surrounding_capability: bool,
     pub surrounding_reports: u64,
     pub surrounding_nonempty: bool,
@@ -473,6 +479,10 @@ impl IbusTelemetry {
             field.latest_match = IbusLatestMatch::Unknown;
             field.last_refusal = None;
         });
+    }
+
+    pub fn terminal_purpose(&self, field: Option<u64>, terminal: bool) {
+        self.update_field(field, |field| field.terminal_purpose = terminal);
     }
 
     pub fn surrounding_text(&self, field: Option<u64>, nonempty: bool) {

@@ -4,6 +4,21 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal expansion on the IBus route is easier to find. Terminals give
+  IBus no text before the cursor, so WayExpand works in an editor but not in
+  a terminal until experimental terminal support (`ibus_terminal_preedit`)
+  is on, and nothing said so. Now:
+  - The GUI settings have an "Expand in terminals through IBus
+    (experimental)" option, with its limits explained.
+  - `wayexpand setup --backend ibus` ends with this optional step while the
+    option is off.
+  - `wayexpand why` answers `terminal_preedit_off` for a terminal that
+    refused replacement, instead of the generic "no surrounding text". It
+    says this is the terminal's limit, not a broken installation, and how
+    to opt in.
+  - The IBus engine's status now records `terminal_purpose` for each field.
+    Older status files read it as false.
+
 - X11 output works on Fedora 45. WayExpand checks that the X server's key
   map matches its layout names before typing, and two harmless differences
   made that check fail, which stopped X11 output: the X server maps the

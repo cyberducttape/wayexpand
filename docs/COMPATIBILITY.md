@@ -396,7 +396,8 @@ verified rather than merely free of hard failures.
 - `activity` (object or null): the engine's published status: `live`, `pid`,
   `version`, `engines`, `totals` (`focus_ins`, `keys`, `expansions`,
   `refusals`, `output_failures`), and `recent_fields` (up to 8, newest last)
-  with `content_type` (`unknown`, `normal`, `sensitive`),
+  with `content_type` (`unknown`, `normal`, `sensitive`), `terminal_purpose`
+  (the field reported the terminal input purpose; absent from older engines),
   `surrounding_capability`, `surrounding_reports`, `surrounding_nonempty`,
   `keys`, `keys_without_capture`, `keys_owned_by_evdev` (keys IBus left to
   the app-scoped evdev route; absent from older engines), `expansions`,

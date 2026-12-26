@@ -616,66 +616,81 @@ fn diagnose_input_method_route(
     // recent_field may be unfocused so this remains useful after the user
     // switches to a terminal to ask for help. Its timestamp is bounded above,
     // and the report marks focus changes without identifying the application.
-    if let Some(field) = recent_field {
-        // A fresh no-match verdict is stronger than the general fact that
-        // the field supports surrounding text. Keep this aligned with the
-        // GUI's TriggerNotMatched state: a matcher preview can help inspect
-        // the rule, but it does not test delivery into the application.
-        if field.latest_match == telemetry::IbusLatestMatch::NoMatch {
-            return Some(InputMethodGuidance {
-                state: "trigger_not_matched",
-                answer: "WayExpand received input in a recent IBus field, but no configured trigger matched its latest input.",
-                action: "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
-            });
-        }
-        let verdict = IbusFieldVerdict::of(field);
-        let specific = match verdict {
-            IbusFieldVerdict::NoSurroundingText => Some((
-                "field_no_surrounding_text",
-                "The most recently observed IBus field does not provide surrounding text, so WayExpand refuses automatic replacement there.",
-            )),
-            IbusFieldVerdict::Sensitive => Some((
-                "sensitive_field",
-                "WayExpand intentionally suppresses expansion in the most recently observed sensitive IBus field.",
-            )),
-            IbusFieldVerdict::OutputEmittedUnverified => Some((
-                "output_submitted_unverified",
-                "WayExpand submitted replacement output in the most recently observed IBus field, but cannot confirm that the application changed its text.",
-            )),
-            IbusFieldVerdict::Mismatch => Some((
-                "surrounding_text_mismatch",
-                "The most recently observed IBus field's surrounding text did not match the trigger context WayExpand expected.",
-            )),
-            IbusFieldVerdict::Policy => Some((
-                "replacement_blocked_by_policy",
-                "Policy blocked replacement in the most recently observed IBus field.",
-            )),
-            IbusFieldVerdict::NoContentType | IbusFieldVerdict::Idle => Some((
-                "field_input_not_observed",
-                "The most recently observed IBus field has not supplied enough normal-field input to diagnose expansion.",
-            )),
-            IbusFieldVerdict::EvdevRoute => Some((
-                "field_owned_by_evdev_route",
-                "The most recently observed field belongs to an app assigned to the app-scoped evdev route, so IBus deliberately passed its keys through and the WayExpand daemon expands there.",
-            )),
-            IbusFieldVerdict::ReplacementContextObserved => Some((
-                "replacement_context_observed",
-                "The most recently observed field provides replacement context, but this does not prove the trigger matched or the application changed its text.",
-            )),
-        };
-        if let Some((state, answer)) = specific {
-            return Some(InputMethodGuidance {
-                state,
-                answer,
-                action: ibus_field_action(verdict, field.latest_match),
-            });
-        }
+    if let Some(guidance) = recent_field.and_then(recent_field_guidance) {
+        return Some(guidance);
     }
     Some(InputMethodGuidance {
         state: "input_observed_delivery_unverified",
         answer: "WayExpand observed input from a normal IBus field in this session, but telemetry does not identify the affected application. This does not prove a trigger matched or that the application applied replacement text.",
         action: "Run a harmless trigger once in the affected application and inspect the visible text. A matcher preview checks only the pattern; use the real-application test in Getting started to verify delivery. Do not retry output whose result is uncertain. For a reliable manual path, use `wayexpand-gui --picker --copy-only` and paste.",
     })
+}
+
+/// Guidance from the most recently typed IBus field alone, once the route
+/// itself is known to be ready.
+fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidance> {
+    // A fresh no-match verdict is stronger than the general fact that
+    // the field supports surrounding text. Keep this aligned with the
+    // GUI's TriggerNotMatched state: a matcher preview can help inspect
+    // the rule, but it does not test delivery into the application.
+    if field.latest_match == telemetry::IbusLatestMatch::NoMatch {
+        return Some(InputMethodGuidance {
+            state: "trigger_not_matched",
+            answer: "WayExpand received input in a recent IBus field, but no configured trigger matched its latest input.",
+            action: "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
+        });
+    }
+    let verdict = IbusFieldVerdict::of(field);
+    if verdict == IbusFieldVerdict::NoSurroundingText && field.terminal_purpose {
+        // A terminal, not a broken route: say so and name the opt-in.
+        return Some(InputMethodGuidance {
+            state: "terminal_preedit_off",
+            answer: TERMINAL_PREEDIT_OFF_ANSWER,
+            action: TERMINAL_PREEDIT_OFF_ACTION,
+        });
+    }
+    let specific = match verdict {
+        IbusFieldVerdict::NoSurroundingText => Some((
+            "field_no_surrounding_text",
+            "The most recently observed IBus field does not provide surrounding text, so WayExpand refuses automatic replacement there.",
+        )),
+        IbusFieldVerdict::Sensitive => Some((
+            "sensitive_field",
+            "WayExpand intentionally suppresses expansion in the most recently observed sensitive IBus field.",
+        )),
+        IbusFieldVerdict::OutputEmittedUnverified => Some((
+            "output_submitted_unverified",
+            "WayExpand submitted replacement output in the most recently observed IBus field, but cannot confirm that the application changed its text.",
+        )),
+        IbusFieldVerdict::Mismatch => Some((
+            "surrounding_text_mismatch",
+            "The most recently observed IBus field's surrounding text did not match the trigger context WayExpand expected.",
+        )),
+        IbusFieldVerdict::Policy => Some((
+            "replacement_blocked_by_policy",
+            "Policy blocked replacement in the most recently observed IBus field.",
+        )),
+        IbusFieldVerdict::NoContentType | IbusFieldVerdict::Idle => Some((
+            "field_input_not_observed",
+            "The most recently observed IBus field has not supplied enough normal-field input to diagnose expansion.",
+        )),
+        IbusFieldVerdict::EvdevRoute => Some((
+            "field_owned_by_evdev_route",
+            "The most recently observed field belongs to an app assigned to the app-scoped evdev route, so IBus deliberately passed its keys through and the WayExpand daemon expands there.",
+        )),
+        IbusFieldVerdict::ReplacementContextObserved => Some((
+            "replacement_context_observed",
+            "The most recently observed field provides replacement context, but this does not prove the trigger matched or the application changed its text.",
+        )),
+    };
+    if let Some((state, answer)) = specific {
+        return Some(InputMethodGuidance {
+            state,
+            answer,
+            action: ibus_field_action(verdict, field.latest_match, field.terminal_purpose),
+        });
+    }
+    None
 }
 
 fn report_json(
@@ -750,7 +765,7 @@ fn report_json(
             "verdict": recent_typed.map(|field| IbusFieldVerdict::of(field).label()),
             "field_focus_state": focus_state,
             "target_application_identified": false,
-            "next_action": recent_typed.map(|field| ibus_field_action(IbusFieldVerdict::of(field), field.latest_match))
+            "next_action": recent_typed.map(|field| ibus_field_action(IbusFieldVerdict::of(field), field.latest_match, field.terminal_purpose))
                 .or_else(|| Some(ibus_no_current_field_action(field.keys_seen))),
             "keys": recent_typed.map(|field| field.keys),
             "expansions": recent_typed.map(|field| field.expansions),
@@ -825,7 +840,7 @@ fn report_json(
                     } else {
                         format!("{} Focus changed since this input; WayExpand cannot identify the application from this telemetry.", sentence(verdict.explanation()))
                     },
-                    "next_action": ibus_field_action(verdict, field.latest_match),
+                    "next_action": ibus_field_action(verdict, field.latest_match, field.terminal_purpose),
                     "pattern_match": pattern_match,
                     "delivery_status": delivery_status,
                     "application_delivery_verified": false,
@@ -1060,7 +1075,11 @@ fn print_report(
                     println!("  {}", sentence(verdict.explanation()));
                     println!(
                         "  Next: {}",
-                        runnable_cli_suggestion(ibus_field_action(verdict, field.latest_match))
+                        runnable_cli_suggestion(ibus_field_action(
+                            verdict,
+                            field.latest_match,
+                            field.terminal_purpose
+                        ))
                     );
                 }
                 None if field.keys_seen > 0 => {
@@ -1486,9 +1505,14 @@ fn sentence(clause: &str) -> String {
     sentence
 }
 
+const TERMINAL_PREEDIT_OFF_ANSWER: &str = "The most recently observed IBus field is a terminal. Terminals give WayExpand no text before the cursor, so it does not expand there unless experimental terminal support is on. This is a limit of the terminal, not a broken installation.";
+
+const TERMINAL_PREEDIT_OFF_ACTION: &str = "Turn on \"Expand in terminals through IBus (experimental)\" in WayExpand's settings, or add `ibus_terminal_preedit = true` under `[settings]` in your configuration. Then type a harmless trigger in the terminal and check the result. Held trigger characters are shown even at a password prompt that does not echo, and regular-expression triggers never match in terminals.";
+
 fn ibus_field_action(
     verdict: IbusFieldVerdict,
     latest_match: telemetry::IbusLatestMatch,
+    terminal: bool,
 ) -> &'static str {
     use IbusFieldVerdict as V;
     if latest_match == telemetry::IbusLatestMatch::NoMatch {
@@ -1507,6 +1531,7 @@ fn ibus_field_action(
         V::Sensitive => {
             "WayExpand intentionally suppresses expansion in sensitive fields. Test in a normal text field instead."
         }
+        V::NoSurroundingText if terminal => TERMINAL_PREEDIT_OFF_ACTION,
         V::NoSurroundingText => {
             "This field cannot support safe automatic replacement. Open `wayexpand-gui --picker --copy-only` and paste manually."
         }
@@ -1612,6 +1637,7 @@ fn input_method_stage_status(
         guidance.state,
         "trigger_not_matched"
             | "field_no_surrounding_text"
+            | "terminal_preedit_off"
             | "sensitive_field"
             | "output_submitted_unverified"
             | "surrounding_text_mismatch"
@@ -2145,6 +2171,55 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--install-system-integration"));
+    }
+
+    /// A terminal shares no text before the cursor. Without terminal
+    /// preedit that is the terminal's limit, not a broken installation, and
+    /// `why` must say so and name the opt-in (WX-1226-05).
+    #[test]
+    fn a_terminal_without_surrounding_text_points_to_terminal_preedit() {
+        let terminal = IbusFieldActivity {
+            focused: true,
+            content_type: telemetry::IbusContentTypeState::Normal,
+            terminal_purpose: true,
+            surrounding_capability: true,
+            surrounding_reports: 3,
+            keys: 5,
+            latest_match: IbusLatestMatch::Refused,
+            last_refusal: Some(telemetry::IbusRefusal::SurroundingTextEmpty),
+            ..IbusFieldActivity::default()
+        };
+        assert_eq!(
+            IbusFieldVerdict::of(&terminal),
+            IbusFieldVerdict::NoSurroundingText
+        );
+        let guidance = recent_field_guidance(&terminal).unwrap();
+        assert_eq!(guidance.state, "terminal_preedit_off");
+        assert!(guidance.answer.contains("not a broken installation"));
+        assert!(guidance.action.contains("ibus_terminal_preedit = true"));
+        assert!(guidance.action.contains("Expand in terminals through IBus"));
+        assert!(ibus_field_action(
+            IbusFieldVerdict::NoSurroundingText,
+            terminal.latest_match,
+            true
+        )
+        .contains("ibus_terminal_preedit = true"));
+        let evidence = IbusFieldEvidence {
+            recent_typed: Some(terminal.clone()),
+            keys_seen: 5,
+        };
+        let report = report_json(None, Some(&evidence), 0, None, None, Some(&guidance));
+        assert_eq!(report["diagnosis"]["state"], "terminal_preedit_off");
+
+        // The same refusal in a field that is not a terminal keeps the
+        // generic answer: terminal preedit would not help there.
+        let other = IbusFieldActivity {
+            terminal_purpose: false,
+            ..terminal
+        };
+        let guidance = recent_field_guidance(&other).unwrap();
+        assert_eq!(guidance.state, "field_no_surrounding_text");
+        assert!(!guidance.action.contains("ibus_terminal_preedit"));
     }
 
     #[test]
