@@ -934,6 +934,7 @@ fn status_json_matches_documented_stable_contract() {
          config_last_reload_failure=none\n\
          config_validation_error_count=0\n\
          config_validation_errors=none\n\
+         config_watcher=active\n\
          capture_sensitive_focus=true\n\
          capture_exclusive=true\n\
          capture_reliable_key_state=true\n\

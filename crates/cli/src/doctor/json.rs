@@ -211,6 +211,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             "Cgroup cleanup reaper is within its configured backlog limit."
         },
     });
+    let config_watcher = config_watcher_report(&daemon);
     let action_broker_resources = crate::services::broker_resource_headroom();
     let daemon_resources = crate::services::daemon_resource_headroom();
     let ibus_route = crate::commands::ibus::report_json(
@@ -313,6 +314,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         },
         "daemon": daemon,
         "command_cleanup": command_cleanup,
+        "config_watcher": config_watcher,
         "production_readiness": production_readiness,
         "action_broker": broker,
         "action_broker_resources": action_broker_resources,
@@ -675,11 +677,52 @@ pub(crate) fn production_readiness(daemon: &serde_json::Value) -> serde_json::Va
     })
 }
 
+/// Whether configuration edits reach the daemon at once. `polling` keeps
+/// WayExpand working, so it is informational and never fails health.
+fn config_watcher_report(daemon: &serde_json::Value) -> serde_json::Value {
+    let state = daemon["config_watcher"].as_str().unwrap_or("unknown");
+    serde_json::json!({
+        "state": state,
+        "degraded": matches!(state, "polling" | "partial"),
+        "detail": match state {
+            "active" => "Configuration edits are picked up immediately.",
+            "starting" => "The daemon is installing the watcher for a newly selected snippet library.",
+            "partial" => "A configuration directory (such as a symlinked library's real directory or a fleet layer directory) could not be watched, for example with the inotify watch limit reached. Edits there are picked up within 60 seconds, or at once with `wayexpand reload`; the daemon tries again every 30 seconds.",
+            "polling" => "No configuration file watcher could be started (for example, the inotify instance limit is exhausted). Edits are picked up within 60 seconds, or at once with `wayexpand reload`; the daemon tries to start a watcher again every 30 seconds.",
+            _ => "The daemon did not report whether configuration edits are watched.",
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{doctor_health, installation_health, route_plan_entry, selected_ibus_has_problem};
+    use super::{
+        config_watcher_report, doctor_health, installation_health, route_plan_entry,
+        selected_ibus_has_problem,
+    };
     use serde_json::json;
 
+    #[test]
+    fn a_polling_configuration_watcher_is_reported_without_failing_health() {
+        let polling = config_watcher_report(&serde_json::json!({"config_watcher": "polling"}));
+        assert_eq!(polling["state"], "polling");
+        assert_eq!(polling["degraded"], true);
+        assert!(polling["detail"]
+            .as_str()
+            .unwrap()
+            .contains("wayexpand reload"));
+        let partial = config_watcher_report(&serde_json::json!({"config_watcher": "partial"}));
+        assert_eq!(partial["degraded"], true);
+        assert!(partial["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not be watched"));
+        let active = config_watcher_report(&serde_json::json!({"config_watcher": "active"}));
+        assert_eq!(active["degraded"], false);
+        let missing = config_watcher_report(&serde_json::Value::Null);
+        assert_eq!(missing["state"], "unknown");
+        assert_eq!(missing["degraded"], false);
+    }
     #[test]
     fn headless_session_does_not_change_installation_health() {
         assert!(installation_health(true, true, true, false));
