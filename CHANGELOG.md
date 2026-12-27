@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon's configuration watcher now reports `partial` (in
+  `wayexpand status`, `doctor` and `doctor --json`) when it runs but could
+  not watch every configuration directory, such as a symlinked library's
+  real directory or a fleet layer directory with the inotify watch limit
+  reached, and tries again every 30 seconds until a watcher covers all of
+  them. Before, it reported `active` and never retried, so edits there
+  waited for the 60-second integrity check for as long as the daemon ran.
 - Raw keyboard capture (evdev) now reads Caps Lock and Num Lock from the
   keyboard LEDs when it first sets up a keyboard. Before, a lock already on
   when the daemon started (or a keyboard was plugged in) was unknown to it:

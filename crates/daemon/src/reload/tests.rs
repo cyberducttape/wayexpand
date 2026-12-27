@@ -1382,3 +1382,71 @@ fn reload_diagnostics_do_not_echo_configuration_details() {
     assert_eq!(summary, "duplicate trigger in expansions 1 and 2");
     assert!(!summary.contains("secret-trigger"));
 }
+
+/// A watcher that could not watch every configuration directory (here a
+/// symlinked library's real directory, which inotify may not read) was
+/// reported as active and never retried, leaving edits there to the
+/// integrity poll for good. It is reported as partial, a retry that is
+/// still partial keeps it, and one that covers everything replaces it.
+#[test]
+fn a_partial_configuration_watcher_is_retried_until_complete() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        // Directory permissions do not restrict root.
+        return;
+    }
+    let base = temporary_config().with_extension("d");
+    let (links, real) = (base.join("links"), base.join("real"));
+    fs::create_dir_all(&links).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let target = real.join("config.toml");
+    write_config(&target, &config_text("old"));
+    let path = links.join("config.toml");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    // Search permission only: the library resolves and reads, but its
+    // directory cannot be watched.
+    fs::set_permissions(&real, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+    let mut config =
+        ReloadableConfig::load_with_policy(&path, OrganizationPolicy::default()).unwrap();
+    assert!(
+        config
+            ._watcher
+            .as_ref()
+            .is_some_and(|watcher| !watcher.complete),
+        "the watcher should run but be partial"
+    );
+    let first_retry = config.watcher_retry_at.expect("a retry is scheduled");
+
+    let retry_now = |config: &mut ReloadableConfig| {
+        config.watcher_retry_at = Some(Instant::now());
+        config.reload_if_changed();
+        let deadline = Instant::now() + WATCHER_DEADLINE;
+        while config.watcher_update.is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            config.reload_if_changed();
+        }
+        config.finish_pending_reload();
+        assert!(config.watcher_update.is_none(), "the retry did not finish");
+    };
+
+    // Still partial: the current watcher is kept and the retry rescheduled.
+    retry_now(&mut config);
+    assert!(config
+        ._watcher
+        .as_ref()
+        .is_some_and(|watcher| !watcher.complete));
+    assert!(config.watcher_retry_at.is_some_and(|at| at > first_retry));
+
+    // The directory becomes watchable: the next retry installs a complete
+    // watcher and stops retrying.
+    fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    retry_now(&mut config);
+    assert!(config
+        ._watcher
+        .as_ref()
+        .is_some_and(|watcher| watcher.complete));
+    assert_eq!(config.watcher_retry_at, None);
+    drop(config);
+    let _ = fs::remove_dir_all(base);
+}
