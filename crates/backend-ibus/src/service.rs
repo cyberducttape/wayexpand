@@ -1511,13 +1511,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                 if !store_changed && !primary_changed && !layers_changed {
                     if reload_error.is_none() {
                         let effective = reload_config_generation.load(Ordering::Acquire);
-                        reload_telemetry.config_reload_finished(
-                            ReloadOutcome::Unchanged,
-                            generation,
-                            effective,
-                            0,
-                            None,
-                        );
+                        reload_telemetry.config_reload_unchanged(generation, effective);
                     }
                     continue;
                 }

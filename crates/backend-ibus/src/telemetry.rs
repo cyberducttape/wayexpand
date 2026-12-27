@@ -460,6 +460,19 @@ impl IbusTelemetry {
     }
 
     /// Publish a complete reload result without exposing configuration data.
+    /// A check found nothing new. The context mismatch count is kept: it
+    /// comes from the last handoff and from context diagnostics, and a
+    /// check that installed nothing has no new count to report.
+    pub fn config_reload_unchanged(&self, requested_generation: u64, effective_generation: u64) {
+        self.update(|state| {
+            state.status.config_generation_diagnostics_available = true;
+            state.status.config_generation_requested = requested_generation;
+            state.status.config_generation = effective_generation;
+            state.status.config_reload_outcome = ReloadOutcome::Unchanged;
+            state.status.config_reload_error = None;
+        });
+    }
+
     pub fn config_reload_finished(
         &self,
         outcome: ReloadOutcome,
@@ -936,6 +949,20 @@ pub(crate) fn classify_surrounding_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unchanged check must not clear a context mismatch that the
+    /// `config-generation` route check relies on.
+    #[test]
+    fn an_unchanged_reload_keeps_the_context_mismatch_count() {
+        let telemetry = IbusTelemetry::new();
+        telemetry.config_generation_published(3, 0);
+        telemetry.set_context_diagnostics(3, 2, 1);
+        telemetry.config_reload_unchanged(3, 3);
+        let status = telemetry.snapshot();
+        assert_eq!(status.config_reload_outcome, ReloadOutcome::Unchanged);
+        assert_eq!(status.config_generation, 3);
+        assert_eq!(status.config_generation_mismatches, 1);
+    }
 
     #[test]
     fn field_records_are_bounded_and_ordered() {
