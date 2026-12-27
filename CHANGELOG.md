@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Saving the snippet library no longer overwrites an editor's save that
+  lands at the same moment. WayExpand rechecked the file before replacing
+  it, but an editor that saved between that check and the replacement
+  lost its save; under load the gap was milliseconds. The daemon hits this
+  without any GUI involved: on reload it writes IDs into snippets that lack
+  them, so saving such a library quickly in an editor could put an older
+  version back. The replacement is now swapped in atomically and checked
+  afterwards, and an edit that landed in between is restored. This was
+  also the cause of the intermittent configuration reload test failure.
 - The daemon's configuration watcher now reports `partial` (in
   `wayexpand status`, `doctor` and `doctor --json`) when it runs but could
   not watch every configuration directory, such as a symlinked library's
