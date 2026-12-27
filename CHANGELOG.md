@@ -9,6 +9,73 @@ All notable changes to WayExpand are documented here.
   engine's count of contexts using an outdated configuration to zero, so
   the `config-generation` check could pass while a context still ran an
   old configuration. An unchanged check now keeps the count.
+- The IBus engine now tries again every 30 seconds to start its
+  configuration file watcher when it could not start one. Before, it fell
+  back to checking the files every 250 ms until it was restarted, even
+  after the cause (such as an exhausted inotify instance limit) went away.
+  The retry runs on the engine's configuration thread only, so typing and
+  expansions in progress are not affected. When the watcher starts, the
+  configuration is checked at once, so an edit saved just before is not
+  left waiting another 30 seconds. A snippet layer directory that could not
+  be watched is also retried every 30 seconds; before, it was left to the
+  30-second check for good. `wayexpand ibus status` reports
+  `config_watcher` (`active`, `partial` while a layer directory is not
+  watched, or `polling`) and prints a line when it is not `active`.
+- A configuration file watcher that could not be started is now tried
+  again every 30 seconds. Before, a temporary failure (such as an
+  exhausted inotify instance limit) left the daemon picking up edits only
+  through its 60-second integrity poll until it was restarted. Whenever a
+  watcher attaches, after a recovery or after switching snippet libraries,
+  the daemon rescans at once, so an edit saved before it attached is not
+  left for the poll. `wayexpand status` reports `config_watcher` (`active`,
+  `polling`, or `starting` while a switched library's watcher is
+  installed), and `wayexpand doctor` says so while it is `polling`,
+  without marking the machine unhealthy.
+- Terminal diagnostics no longer blame terminal support for an older
+  refusal. Turning `ibus_terminal_preedit` on while a terminal kept focus
+  left the earlier refusal (recorded with the option off) on the field, so
+  `wayexpand why` and the GUI reported `terminal_replacement_refused`, as if
+  terminal support had failed. A change in a field's terminal state now
+  clears its previous key outcome, and an earlier expansion in the same
+  field no longer stands in for it (that fallback is kept only for status
+  written by older engines), so turning terminal support off after an
+  expansion is reported too. And with terminal support off, a trigger
+  that did not match no longer sends you to check the snippet: no trigger
+  can be replaced in a terminal until the option is on, so both `wayexpand
+  why` and the GUI say that first. With it on, a non-matching trigger still
+  gets trigger guidance, now in the GUI too.
+- End-to-end test integrity:
+  - The compositor test runners now also reject a session that recorded no
+    planned scenarios. Before, results plus a completion marker were enough
+    to pass when the plan was missing or empty.
+  - `E2E_REQUIRE_VTE=1` makes `scripts/test-gnome-e2e.sh` fail unless its
+    VTE terminal checks ran and passed: expansion through GTK's IBus module
+    and through its Wayland module, and a new check that the terminal gets
+    the trigger unchanged when terminal preedit is off. Without it, those
+    checks are still skipped when GTK 4 VTE introspection data is missing.
+    The standalone `WX_GNOME_E2E_ONLY=vte-probe` mode applies the same rule
+    and exits nonzero on any failure. Terminal bytes are compared exactly,
+    so a stray trailing newline fails. The preedit-off case waits for the
+    IBus engine to report the new configuration generation in every
+    context, runs once, and requires that the engine saw the typed keys.
+  - The KWin `terminal-paste-shortcut` scenario failed intermittently in CI
+    (Konsole received `^V`). It now confirms its preconditions instead of
+    sleeping: Konsole's recorder is running, the clipboard holds the seeded
+    text (read over ext-data-control, which does not take focus), and a
+    plain key reaches the terminal before the shortcut is sent. A failure
+    reports the received bytes and the clipboard's types.
+  - `scripts/test-e2e-scenario-results.sh` checks that every scenario a
+    session script, suite list or CI runner command names has a
+    `scenario_*` function, so a deleted scenario fails there instead of
+    only as "unknown scenario" in one compositor's run.
+  - Strict VTE mode requires every planned repetition by its exact name;
+    one passing round no longer stands in for the others.
+  - A zero `WX_GNOME_VTE_PROBE_ROUNDS` or `E2E_SPARE_RESTARTS` is rejected
+    instead of passing without running the cases it counts.
+  - The GNOME suite restarts ibus-daemon while a VTE terminal holds part of
+    a trigger, through GTK's IBus module and GNOME's own input method, and
+    requires exactly the typed text afterwards: the held prefix is kept,
+    nothing expands, and typing continues through a new engine process.
 - X11 layout verification now also checks the X server's key types. Before
   typing, WayExpand compared the server's symbols and modifier maps with the
   layout it compiles from `_XKB_RULES_NAMES`, but not which modifiers select

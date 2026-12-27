@@ -64,6 +64,7 @@
     "config_last_reload_failure": "string",
     "config_validation_error_count": "integer",
     "config_validation_errors": "string",
+    "config_watcher": "string",
     "command_queue_depth": "integer",
     "command_in_flight": "integer",
     "expansion_command_queue_depth": "integer",

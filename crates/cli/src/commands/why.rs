@@ -629,6 +629,14 @@ fn diagnose_input_method_route(
 /// Guidance from the most recently typed IBus field alone, once the route
 /// itself is known to be ready.
 fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidance> {
+    let terminal = TerminalFieldState::of(field);
+    // A terminal with terminal preedit off refuses replacement whatever the
+    // trigger, so checking the snippet first would send the user the wrong
+    // way. Matches the GUI, which puts TerminalPreeditOff before
+    // TriggerNotMatched.
+    if terminal == Some(TerminalFieldState::PreeditOff) {
+        return Some(terminal_guidance(TerminalFieldState::PreeditOff));
+    }
     // A fresh no-match verdict is stronger than the general fact that
     // the field supports surrounding text. Keep this aligned with the
     // GUI's TriggerNotMatched state: a matcher preview can help inspect
@@ -641,7 +649,7 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
         });
     }
     let verdict = IbusFieldVerdict::of(field);
-    if let Some(terminal) = TerminalFieldState::of(field) {
+    if let Some(terminal) = terminal {
         // A terminal: whether experimental terminal support is on decides
         // what its lack of replacement means.
         return Some(terminal_guidance(terminal));
@@ -2279,6 +2287,15 @@ mod tests {
             ..on_refused.clone()
         };
         assert_eq!(state(&no_match), "trigger_not_matched");
+        // With terminal preedit off, no trigger can be replaced there, so
+        // the missing opt-in comes before snippet troubleshooting
+        // (WX-1226E-02).
+        let no_match_off = IbusFieldActivity {
+            terminal_preedit_active: Some(false),
+            last_refusal: None,
+            ..no_match.clone()
+        };
+        assert_eq!(state(&no_match_off), "terminal_preedit_off");
 
         // The same refusal in a field that is not a terminal keeps the
         // generic answer: terminal preedit would not help there.
