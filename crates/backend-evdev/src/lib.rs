@@ -230,6 +230,10 @@ pub struct KeyboardLayoutSnapshot {
     /// is used instead of the RMLVO names above, which some compositors
     /// (Sway) do not report.
     pub keymap: Option<std::sync::Arc<str>>,
+    /// X11 only: keystrokes, as (X keycode, Shift, Level3), that the X
+    /// server resolves to another character than this keymap while Caps
+    /// Lock is on. XTEST output avoids them under Caps Lock.
+    pub x11_caps_lock_mismatches: Vec<(u8, bool, bool)>,
 }
 
 /// Supplies the active compositor keymap to raw evdev capture. Returning
@@ -315,6 +319,10 @@ pub struct EvdevSource {
     state: State,
     layout_provider: Box<dyn KeyboardLayoutProvider>,
     device_layout_states: Vec<DeviceLayoutState>,
+    /// Which of the shared state's locks have been taken from keyboard LEDs.
+    /// Locks are tracked from key events afterwards, but a Caps Lock or Num
+    /// Lock already on at startup produced no event.
+    seeded_locks: translation::SeededLocks,
     layout_generation: Option<u64>,
     layout_available: bool,
     raw_key_events_total: u64,
@@ -426,6 +434,7 @@ impl EvdevSource {
             device_layout_states: (0..device_count)
                 .map(|_| DeviceLayoutState::default())
                 .collect(),
+            seeded_locks: Default::default(),
             layout_generation: None,
             layout_available: false,
             raw_key_events_total: 0,

@@ -45,7 +45,10 @@ e2e_validate_results() {
         v_problem='the session produced no results'
     elif [ ! -e "$v_results.complete" ]; then
         v_problem='the session ended before it finished its scenarios'
-    elif [ -s "$v_results.expected" ]; then
+    elif [ ! -s "$v_results.expected" ]; then
+        # Without the plan there is nothing to check the results against.
+        v_problem='the session recorded no planned scenarios'
+    else
         v_mismatch=$(awk '
             FNR == NR { if (!($0 in want)) order[++n] = $0; want[$0]++; next }
             { got[$2]++ }
@@ -1164,29 +1167,48 @@ scenario_terminal_paste_shortcut() {
         return 2
     fi
     out="$case_dir/terminal.bin"
+    ready="$case_dir/recorder.ready"
     : >"$out"
+    rm -f "$ready"
     recorder="$case_dir/record.sh"
-    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\n: > "%s"\nexec cat > "%s"\n' "$ready" "$out" >"$recorder"
     chmod +x "$recorder"
     QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
         >>"$case_dir/konsole.log" 2>&1 &
     konsole_pid=$!
     sink_pids="$sink_pids $konsole_pid"
-    sleep 4
-    kill -0 "$konsole_pid" 2>/dev/null || {
-        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+    # Each precondition is confirmed rather than assumed after a fixed
+    # sleep, so a failure says which one did not hold.
+    wait_until 300 test -e "$ready" || {
+        printf 'Konsole did not start its recorder: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
         return 2
     }
     printf 'shortcut-paste-ok' | wl-copy --type='text/plain;charset=utf-8' \
         2>>"$case_dir/clipboard.log" || return 2
-    # Konsole is the only application window in this scenario, so its
-    # terminal surface is the active target without a daemon focus tracker.
-    sleep 1
+    # Over ext-data-control: wl-paste would map a window on KWin and take
+    # keyboard focus from Konsole.
+    wait_until 100 session_clipboard_types_include 'text/plain;charset=utf-8' || {
+        printf 'the seeded clipboard text never became available: types=%s' \
+            "$(session_clipboard_types | tr '\n' ' ')"
+        return 2
+    }
+    # A plain key proves Konsole's terminal has keyboard focus (wl-copy may
+    # have taken it briefly) before the shortcut is sent.
+    "$bin/wx-e2e-type" keys k >>"$case_dir/type.log" 2>&1 || return 2
+    wait_until 100 file_has_at_least "$out" 1 || {
+        printf 'Konsole never received a plain key: it does not have keyboard focus'
+        return 2
+    }
     "$bin/wx-e2e-type" chord v ctrl shift >>"$case_dir/type.log" 2>&1 || return 2
-    expected=shortcut-paste-ok
+    expected=kshortcut-paste-ok
     expected_bytes=$(printf '%s' "$expected" | wc -c)
     wait_until 30 file_has_at_least "$out" "$expected_bytes" || {
-        printf 'Ctrl+Shift+V did not paste the seeded text (received=%s bytes)' "$(wc -c <"$out")"
+        # Terminals send ^V (0x16) for Ctrl+V and for an uncaught
+        # Ctrl+Shift+V alike, so 0x16 means Konsole did not handle the
+        # shortcut; which modifier was missing is not visible here.
+        printf 'Ctrl+Shift+V did not paste the seeded text (received=%s bytes: %s; clipboard types: %s)' \
+            "$(wc -c <"$out")" "$(od -An -tx1 "$out" | tr -s ' ' | cut -c 1-60)" \
+            "$(session_clipboard_types | tr '\n' ' ')"
         return 1
     }
     printf '%s' "$expected" >"$case_dir/expected.txt"
@@ -2490,9 +2512,10 @@ trigger = ";nine"
 replacement = "漢字日本語中文韓国"
 EOF
     spare_restarts=${E2E_SPARE_RESTARTS:-10}
+    # At least one restart, or the run passes without testing anything.
     case "$spare_restarts" in
-        '' | *[!0-9]*)
-            printf 'E2E_SPARE_RESTARTS must be a number'
+        '' | *[!0-9]* | 0 | 0*)
+            printf 'E2E_SPARE_RESTARTS must be a positive number'
             return 2
             ;;
     esac
