@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Raw keyboard capture (evdev) now reads Caps Lock and Num Lock from the
+  keyboard LEDs when it first sets up a keyboard. Before, a lock already on
+  when the daemon started (or a keyboard was plugged in) was unknown to it:
+  every letter was read in the wrong case, and since each later toggle
+  flipped both views, it stayed inverted for the session. With
+  `propagate_case`, typing `;sig` with Caps Lock visibly off could produce
+  `SIGNATURE`. Keypad digits with Num Lock on were not recognized either.
+  Each lock comes from whichever keyboard has its LED, so a numeric keypad
+  supplies Num Lock beside a laptop keyboard without one. A lock whose LED
+  could not be read is read again at the next layout change or when a
+  keyboard with that LED lit is connected.
 - `wayexpand ibus status` no longer loses a context mismatch. Every
   30-second configuration check that found nothing new reset the IBus
   engine's count of contexts using an outdated configuration to zero, so

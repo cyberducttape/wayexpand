@@ -84,6 +84,7 @@ impl CaptureSource {
                 state: State::new(keymap),
                 layout_provider: Box::new(BenchLayoutProvider),
                 device_layout_states: Vec::new(),
+                seeded_locks: Default::default(),
                 layout_generation: Some(1),
                 layout_available: true,
                 raw_key_events_total: 0,
