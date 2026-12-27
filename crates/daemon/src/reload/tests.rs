@@ -15,12 +15,18 @@ const WATCHER_DEADLINE: Duration = Duration::from_secs(10);
 
 fn temporary_config() -> PathBuf {
     static NEXT_TEMP_CONFIG: AtomicU64 = AtomicU64::new(0);
-    let nonce = SystemTime::now()
+    // Process, sequence and time, kept apart: XORing the time with the
+    // sequence let two tests (or two parallel test processes, whose
+    // sequences both start at 0) share a directory.
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before epoch")
-        .as_nanos()
-        ^ u128::from(NEXT_TEMP_CONFIG.fetch_add(1, Ordering::Relaxed));
-    std::env::temp_dir().join(format!("wayexpand-reload-test-{nonce}.toml"))
+        .as_nanos();
+    let sequence = NEXT_TEMP_CONFIG.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "wayexpand-reload-test-{}-{sequence}-{nanos}.toml",
+        std::process::id()
+    ))
 }
 
 fn isolated_temporary_config() -> (PathBuf, PathBuf) {
@@ -789,12 +795,15 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
 #[test]
 fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
     let (directory, path, mut config) = watched_test_config();
-    // Without a watcher only the 60 s integrity poll notices the saves.
-    // Say so rather than time out without a reason (WX-1226D-01).
-    assert!(
-        config._watcher.is_some(),
-        "the configuration watcher did not start (inotify instance limit?)"
-    );
+    // Without a watcher (for example with the inotify instance limit
+    // exhausted by parallel test runs) only the integrity poll notices the
+    // saves. Then drive that poll instead: the latest save must still win.
+    let polling = config._watcher.is_none();
+    let poll_now = |config: &mut ReloadableConfig| {
+        if polling {
+            config.last_integrity_check = Instant::now() - INTEGRITY_CHECK_INTERVAL;
+        }
+    };
     for replacement in ["first", "second", "final"] {
         let temporary = directory.join("config.toml.tmp");
         write_config(&temporary, &config_text(replacement));
@@ -803,11 +812,13 @@ fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
         // work can still be in flight. The reload path must not promote an
         // older snapshot over a newer atomic save.
         thread::sleep(Duration::from_millis(20));
+        poll_now(&mut config);
         config.reload_if_changed();
     }
 
     let deadline = Instant::now() + WATCHER_DEADLINE;
     loop {
+        poll_now(&mut config);
         config.reload_if_changed();
         config.finish_pending_reload();
         let result = config
@@ -1261,7 +1272,9 @@ fn reload_does_not_wait_for_a_blocked_command_worker_on_the_reactor() {
     write_config(&path, &config_text("reloaded"));
     config.reload_now();
     let mut slowest_reactor_turn = Duration::ZERO;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The worker's own speed is not under test (a loaded machine can take
+    // seconds); each reactor turn staying short is.
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     while config.in_flight.is_some() {
         let turn_started = Instant::now();
         config.collect_reload();
@@ -1381,4 +1394,72 @@ fn reload_diagnostics_do_not_echo_configuration_details() {
     let summary = safe_reload_error(&error);
     assert_eq!(summary, "duplicate trigger in expansions 1 and 2");
     assert!(!summary.contains("secret-trigger"));
+}
+
+/// A watcher that could not watch every configuration directory (here a
+/// symlinked library's real directory, which inotify may not read) was
+/// reported as active and never retried, leaving edits there to the
+/// integrity poll for good. It is reported as partial, a retry that is
+/// still partial keeps it, and one that covers everything replaces it.
+#[test]
+fn a_partial_configuration_watcher_is_retried_until_complete() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        // Directory permissions do not restrict root.
+        return;
+    }
+    let base = temporary_config().with_extension("d");
+    let (links, real) = (base.join("links"), base.join("real"));
+    fs::create_dir_all(&links).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let target = real.join("config.toml");
+    write_config(&target, &config_text("old"));
+    let path = links.join("config.toml");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    // Search permission only: the library resolves and reads, but its
+    // directory cannot be watched.
+    fs::set_permissions(&real, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+    let mut config =
+        ReloadableConfig::load_with_policy(&path, OrganizationPolicy::default()).unwrap();
+    assert!(
+        config
+            ._watcher
+            .as_ref()
+            .is_some_and(|watcher| !watcher.complete),
+        "the watcher should run but be partial"
+    );
+    let first_retry = config.watcher_retry_at.expect("a retry is scheduled");
+
+    let retry_now = |config: &mut ReloadableConfig| {
+        config.watcher_retry_at = Some(Instant::now());
+        config.reload_if_changed();
+        let deadline = Instant::now() + WATCHER_DEADLINE;
+        while config.watcher_update.is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            config.reload_if_changed();
+        }
+        config.finish_pending_reload();
+        assert!(config.watcher_update.is_none(), "the retry did not finish");
+    };
+
+    // Still partial: the current watcher is kept and the retry rescheduled.
+    retry_now(&mut config);
+    assert!(config
+        ._watcher
+        .as_ref()
+        .is_some_and(|watcher| !watcher.complete));
+    assert!(config.watcher_retry_at.is_some_and(|at| at > first_retry));
+
+    // The directory becomes watchable: the next retry installs a complete
+    // watcher and stops retrying.
+    fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    retry_now(&mut config);
+    assert!(config
+        ._watcher
+        .as_ref()
+        .is_some_and(|watcher| watcher.complete));
+    assert_eq!(config.watcher_retry_at, None);
+    drop(config);
+    let _ = fs::remove_dir_all(base);
 }

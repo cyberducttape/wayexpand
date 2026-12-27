@@ -31,6 +31,7 @@ pub(super) fn save_atomic_serialized_relative_if_revision_matches(
         Some(expected),
         |directory| directory.sync_all(),
         || {},
+        || {},
     )
 }
 
@@ -48,6 +49,7 @@ fn save_atomic_serialized_relative_with_sync(
         None,
         sync_directory,
         || {},
+        || {},
     )
 }
 
@@ -59,6 +61,7 @@ fn save_atomic_serialized_relative_with_revision_and_hooks(
     expected: Option<&ConfigRevision>,
     mut sync_directory: impl FnMut(&fs::File) -> std::io::Result<()>,
     mut before_revision_check: impl FnMut(),
+    mut before_commit: impl FnMut(),
 ) -> Result<(), ConfigError> {
     let parent = resolved.parent().unwrap_or_else(|| Path::new("."));
     let parent_fd = open_secure_directory(parent).map_err(|source| ConfigError::Read {
@@ -117,21 +120,23 @@ fn save_atomic_serialized_relative_with_revision_and_hooks(
                 // External editors do not participate in our stable advisory
                 // lock. Recheck after staging and syncing the replacement so
                 // edits made during that work are not silently overwritten.
-                // The check is descriptor-secure, but cannot make a pathname
-                // rename conditional against a non-cooperating writer racing
-                // in the final syscall-sized interval.
                 before_revision_check();
                 if !Config::source_matches_revision(resolved, expected)? {
                     return Err(ConfigError::RevisionConflict);
                 }
             }
             Config::validate_save_target_owner(resolved)?;
-            rustix::fs::renameat(&parent_fd, &temp_name, &parent_fd, file_name).map_err(
-                |source| ConfigError::Read {
-                    path: resolved.display().to_string(),
-                    source: source.into(),
-                },
-            )?;
+            before_commit();
+            match expected {
+                Some(expected) => commit_if_unchanged(
+                    &parent_fd, &temp_name, file_name, &file, expected, resolved,
+                )?,
+                None => rustix::fs::renameat(&parent_fd, &temp_name, &parent_fd, file_name)
+                    .map_err(|source| ConfigError::Read {
+                        path: resolved.display().to_string(),
+                        source: source.into(),
+                    })?,
+            }
             parent_fd
                 .try_clone()
                 .and_then(|directory| sync_directory(&directory))
@@ -153,6 +158,111 @@ fn save_atomic_serialized_relative_with_revision_and_hooks(
             "temporary path collision",
         ),
     }))
+}
+
+/// Install the staged `temp_name` over `file_name` only if the file it
+/// replaces still holds `expected`.
+///
+/// The revision check before this cannot make a pathname rename conditional:
+/// an editor that saves (by its own atomic rename) after the check but before
+/// a plain rename would be overwritten, and under load that interval is
+/// milliseconds, not a syscall (an automatic legacy-ID migration during a
+/// daemon reload lost an editor's save this way). So the replacement is
+/// swapped in with `RENAME_EXCHANGE`, which leaves the file it displaced at
+/// `temp_name`, and that file is compared with `expected`. If it differs, an
+/// external edit landed in between and is swapped back.
+///
+/// Where the filesystem cannot exchange, this falls back to a plain rename.
+#[cfg(target_os = "linux")]
+fn commit_if_unchanged(
+    parent_fd: &fs::File,
+    temp_name: &str,
+    file_name: &str,
+    staged: &fs::File,
+    expected: &ConfigRevision,
+    resolved: &Path,
+) -> Result<(), ConfigError> {
+    use rustix::fs::{renameat, renameat_with, statat, AtFlags, RenameFlags};
+    let io_error = |source: rustix::io::Errno| ConfigError::Read {
+        path: resolved.display().to_string(),
+        source: source.into(),
+    };
+    match renameat_with(
+        parent_fd,
+        temp_name,
+        parent_fd,
+        file_name,
+        RenameFlags::EXCHANGE,
+    ) {
+        Ok(()) => {}
+        // The target disappeared after the revision check: that is a change.
+        Err(rustix::io::Errno::NOENT) => return Err(ConfigError::RevisionConflict),
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            return renameat(parent_fd, temp_name, parent_fd, file_name).map_err(io_error);
+        }
+        Err(error) => return Err(io_error(error)),
+    }
+    // `temp_name` now holds the file that was replaced.
+    let displaced_matches = read_displaced(parent_fd, temp_name)
+        .is_some_and(|displaced| displaced == expected.0.as_bytes());
+    if displaced_matches {
+        let _ = rustix::fs::unlinkat(parent_fd, temp_name, AtFlags::empty());
+        return Ok(());
+    }
+    // An external edit was displaced. Put it back unless an even newer
+    // edit has already replaced ours, in which case that one stays.
+    let ours = rustix::fs::fstat(staged).map_err(io_error)?.st_ino;
+    let inode_at = |name: &str| {
+        statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .map(|stat| stat.st_ino)
+    };
+    if inode_at(file_name) == Some(ours) {
+        renameat_with(
+            parent_fd,
+            temp_name,
+            parent_fd,
+            file_name,
+            RenameFlags::EXCHANGE,
+        )
+        .map_err(io_error)?;
+        if inode_at(temp_name) != Some(ours) {
+            // A newer edit replaced ours just before the swap back and was
+            // displaced by it: swap once more so the newest edit wins.
+            renameat_with(
+                parent_fd,
+                temp_name,
+                parent_fd,
+                file_name,
+                RenameFlags::EXCHANGE,
+            )
+            .map_err(io_error)?;
+        }
+    }
+    // Whatever remains at `temp_name` is ours or a superseded edit.
+    let _ = rustix::fs::unlinkat(parent_fd, temp_name, AtFlags::empty());
+    Err(ConfigError::RevisionConflict)
+}
+
+/// The contents of the file at `name`, read without following a symlink.
+#[cfg(target_os = "linux")]
+fn read_displaced(parent_fd: &fs::File, name: &str) -> Option<Vec<u8>> {
+    let descriptor = rustix::fs::openat(
+        parent_fd,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let mut contents = Vec::new();
+    fs::File::from(descriptor)
+        .take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    Some(contents)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -193,6 +303,90 @@ mod durability_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn race_test_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-config-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    }
+
+    fn leftover_temporary_files(root: &Path) -> Vec<String> {
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    /// An editor's atomic save that lands after the revision check but before
+    /// the commit was overwritten by the plain rename. This is how a daemon
+    /// reload's legacy-ID migration lost the user's newest save under load.
+    #[test]
+    fn revision_checked_commit_preserves_an_editor_save_after_the_check() {
+        let root = race_test_root("commit-race");
+        let path = root.join("expansions.toml");
+        fs::write(
+            &path,
+            "[[expansion]]\ntrigger = ':x'\nreplacement = 'second'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = Config::load_versioned_once(&path).unwrap();
+        let editor_text = "[[expansion]]\ntrigger = ':x'\nreplacement = 'final'\n";
+        let editor_temp = root.join("expansions.toml.editor");
+
+        let error = save_atomic_serialized_relative_with_revision_and_hooks(
+            &path,
+            "expansions.toml",
+            b"migrated from second",
+            Some(&loaded.revision),
+            |directory| directory.sync_all(),
+            || {},
+            || {
+                fs::write(&editor_temp, editor_text).unwrap();
+                fs::rename(&editor_temp, &path).unwrap();
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ConfigError::RevisionConflict));
+        assert_eq!(fs::read_to_string(&path).unwrap(), editor_text);
+        assert_eq!(leftover_temporary_files(&root), Vec::<String>::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revision_checked_commit_replaces_an_unchanged_file() {
+        let root = race_test_root("commit-unchanged");
+        let path = root.join("expansions.toml");
+        fs::write(
+            &path,
+            "[[expansion]]\ntrigger = ':x'\nreplacement = 'old'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = Config::load_versioned_once(&path).unwrap();
+
+        save_atomic_serialized_relative_if_revision_matches(
+            &path,
+            "expansions.toml",
+            b"new",
+            &loaded.revision,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(leftover_temporary_files(&root), Vec::<String>::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn revision_checked_commit_preserves_external_edit_during_temp_staging() {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -226,6 +420,7 @@ mod durability_tests {
             Some(&loaded.revision),
             |directory| directory.sync_all(),
             || fs::write(&path, &external_text).unwrap(),
+            || {},
         )
         .unwrap_err();
 

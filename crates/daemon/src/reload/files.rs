@@ -126,11 +126,21 @@ pub(super) fn event_requests_rescan(
         || event.paths.iter().any(|path| filter.concerns(path))
 }
 
+/// A started configuration watcher. `complete` is false when a directory
+/// that exists could not be watched (for example a resolved symlink target,
+/// or a fleet layer directory with the inotify watch limit reached): edits
+/// there are seen only by the integrity poll until a retry succeeds.
+pub(super) struct ConfigWatcher {
+    /// Held so its watches stay registered.
+    pub(super) _watcher: RecommendedWatcher,
+    pub(super) complete: bool,
+}
+
 pub(super) fn start_config_watcher(
     path: &Path,
     fleet: bool,
     dirty: Arc<AtomicBool>,
-) -> Option<RecommendedWatcher> {
+) -> Option<ConfigWatcher> {
     let mut watched_paths = std::collections::HashSet::new();
     let mut filter = WatchFilter {
         files: vec![path.to_path_buf()],
@@ -176,10 +186,12 @@ pub(super) fn start_config_watcher(
     };
 
     let mut watched_config = false;
+    let mut complete = true;
     for directory in watched_paths {
         match watcher.watch(&directory, RecursiveMode::NonRecursive) {
             Ok(()) => watched_config = true,
             Err(error) => {
+                complete = false;
                 warn!(%error, path = %directory.display(), "could not watch configuration directory")
             }
         }
@@ -194,8 +206,12 @@ pub(super) fn start_config_watcher(
             continue;
         }
         if let Err(error) = watcher.watch(&directory, RecursiveMode::Recursive) {
+            complete = false;
             warn!(%error, path = %directory.display(), "could not watch fleet configuration directory; integrity polling remains enabled");
         }
     }
-    Some(watcher)
+    Some(ConfigWatcher {
+        _watcher: watcher,
+        complete,
+    })
 }
