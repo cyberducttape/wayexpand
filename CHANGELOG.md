@@ -4,6 +4,50 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Saving the snippet library no longer overwrites an editor's save that
+  lands at the same moment. WayExpand rechecked the file before replacing
+  it, but an editor that saved between that check and the replacement
+  lost its save; under load the gap was milliseconds. The daemon hits this
+  without any GUI involved: on reload it writes IDs into snippets that lack
+  them, so saving such a library quickly in an editor could put an older
+  version back. The replacement is now swapped in atomically and checked
+  afterwards, and an edit that landed in between is restored. This was
+  also the cause of the intermittent configuration reload test failure.
+- The daemon's configuration watcher now reports `partial` (in
+  `wayexpand status`, `doctor` and `doctor --json`) when it runs but could
+  not watch every configuration directory, such as a symlinked library's
+  real directory or a fleet layer directory with the inotify watch limit
+  reached, and tries again every 30 seconds until a watcher covers all of
+  them. Before, it reported `active` and never retried, so edits there
+  waited for the 60-second integrity check for as long as the daemon ran.
+- Raw keyboard capture (evdev) now reads Caps Lock and Num Lock from the
+  keyboard LEDs when it first sets up a keyboard. Before, a lock already on
+  when the daemon started (or a keyboard was plugged in) was unknown to it:
+  every letter was read in the wrong case, and since each later toggle
+  flipped both views, it stayed inverted for the session. With
+  `propagate_case`, typing `;sig` with Caps Lock visibly off could produce
+  `SIGNATURE`. Keypad digits with Num Lock on were not recognized either.
+  Each lock comes from whichever keyboard has its LED, so a numeric keypad
+  supplies Num Lock beside a laptop keyboard without one. A lock whose LED
+  could not be read is read again at the next layout change or when a
+  keyboard with that LED lit is connected.
+- `wayexpand ibus status` no longer loses a context mismatch. Every
+  30-second configuration check that found nothing new reset the IBus
+  engine's count of contexts using an outdated configuration to zero, so
+  the `config-generation` check could pass while a context still ran an
+  old configuration. An unchanged check now keeps the count.
+- The IBus engine now tries again every 30 seconds to start its
+  configuration file watcher when it could not start one. Before, it fell
+  back to checking the files every 250 ms until it was restarted, even
+  after the cause (such as an exhausted inotify instance limit) went away.
+  The retry runs on the engine's configuration thread only, so typing and
+  expansions in progress are not affected. When the watcher starts, the
+  configuration is checked at once, so an edit saved just before is not
+  left waiting another 30 seconds. A snippet layer directory that could not
+  be watched is also retried every 30 seconds; before, it was left to the
+  30-second check for good. `wayexpand ibus status` reports
+  `config_watcher` (`active`, `partial` while a layer directory is not
+  watched, or `polling`) and prints a line when it is not `active`.
 - A configuration file watcher that could not be started is now tried
   again every 30 seconds. Before, a temporary failure (such as an
   exhausted inotify instance limit) left the daemon picking up edits only
