@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor`, `health` and `diagnostics` check the library the
+  daemon serves, not only the primary file. When a trigger was defined in
+  two layers (for example `snippets.d` and an installed pack), the daemon
+  could not load the library, yet doctor reported the configuration as
+  valid and health blamed an unreachable daemon.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste

@@ -235,8 +235,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     use crate::commands::install;
     let checks = install::checks();
     let config_path = wayexpand_core::default_config_path();
-    let config_result =
-        wayexpand_core::Config::load_read_only(&config_path).map(|loaded| loaded.config);
+    let config_result = crate::doctor::served_config(&config_path);
     let (config_valid, expansion_count, enabled_count, config_reason) = match config_result {
         Ok(config) => {
             let count = config.expansion.len();
@@ -247,7 +246,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
                 .count();
             (true, count, enabled, None)
         }
-        Err(error) => (false, 0, 0, Some(error.safe_summary().to_owned())),
+        Err(error) => (false, 0, 0, Some(error)),
     };
     let policy = crate::doctor::policy::load_policy().ok();
     let capabilities = wayexpand_backend_selection::probe_capabilities();
