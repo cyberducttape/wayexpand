@@ -147,6 +147,11 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
 wayland_client::delegate_noop!(State: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(State: ignore ExtDataControlManagerV1);
 
+/// Exit status when the compositor lacks `ext_data_control_manager_v1` (or
+/// a seat): the only failure after which scripts may use wl-clipboard,
+/// which maps a surface and moves keyboard focus on KWin.
+const UNSUPPORTED_EXIT: i32 = 3;
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(text), None) = (args.next(), args.next()) else {
@@ -165,7 +170,10 @@ fn main() -> Result<()> {
     };
     queue.roundtrip(&mut state)?;
     let (Some(seat), Some(manager)) = (state.seat.clone(), state.manager.clone()) else {
-        bail!("the compositor offers no wl_seat or ext_data_control_manager_v1");
+        // A distinct status, so scripts fall back to wl-clipboard only where
+        // the protocol is missing, never after a transient failure.
+        eprintln!("the compositor offers no wl_seat or ext_data_control_manager_v1");
+        std::process::exit(UNSUPPORTED_EXIT);
     };
     let device = manager.get_data_device(&seat, &handle, ());
     if listing {
