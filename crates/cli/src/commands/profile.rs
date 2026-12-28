@@ -149,14 +149,16 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     })?;
                 }
             }
-            Config::save_atomic_text(&config_path, selected.source()).map_err(|error| {
-                config_error(format!(
-                    "could not activate profile: {}",
-                    error.safe_summary()
-                ))
-            })?;
+            let activated =
+                activate_profile_text(&config_path, selected.source(), &current.revision)?;
             if let Err(error) = write_profile_active(&active_path, name) {
-                let _ = Config::save_atomic_text(&config_path, current.source());
+                // Put the library back only if nothing replaced the profile
+                // just written.
+                let _ = Config::save_atomic_text_if_revision_matches(
+                    &config_path,
+                    current.source(),
+                    &activated,
+                );
                 if let Some(previous_profile) = active.as_deref() {
                     let _ = write_profile_active(&active_path, previous_profile);
                 } else {
@@ -261,6 +263,28 @@ fn update_app_profile_assignment(
         }
     }
     Ok(())
+}
+
+/// Write a profile's library over the active one, only if the active one
+/// still holds `expected`, the revision just checkpointed. An edit saved
+/// since it was read (by the GUI or an editor) would otherwise be lost, in
+/// neither the library nor the checkpoint.
+fn activate_profile_text(
+    config_path: &Path,
+    text: &str,
+    expected: &wayexpand_core::ConfigRevision,
+) -> Result<wayexpand_core::ConfigRevision> {
+    Config::save_atomic_text_if_revision_matches(config_path, text, expected).map_err(|error| {
+        match error {
+            wayexpand_core::ConfigError::RevisionConflict => config_error(
+                "the library changed while the profile was being switched; nothing was activated, run the switch again",
+            ),
+            error => config_error(format!(
+                "could not activate profile: {}",
+                error.safe_summary()
+            )),
+        }
+    })
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {
@@ -389,6 +413,41 @@ mod profile_tests {
             Some("personal")
         );
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `profile switch` wrote the selected profile over the library without
+    /// a revision check, so an edit saved after the library was read and
+    /// checkpointed was lost. Activation now refuses, and the edit stays.
+    #[test]
+    fn activating_a_profile_keeps_an_edit_saved_after_the_library_was_read() {
+        let root = temp_dir();
+        let library = root.join("expansions.toml");
+        let text = |replacement: &str| {
+            format!("[[expansion]]\ntrigger = \":x\"\nreplacement = \"{replacement}\"\n")
+        };
+        std::fs::write(&library, text("before")).unwrap();
+        std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let current = Config::load_versioned(&library).unwrap();
+
+        let edited = library.with_extension("edit");
+        std::fs::write(&edited, text("edited")).unwrap();
+        std::fs::set_permissions(&edited, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&edited, &library).unwrap();
+
+        let error = activate_profile_text(&library, &text("profile"), &current.revision)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("changed while the profile was being switched"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), text("edited"));
+
+        // Unchanged since it was read: the profile is activated.
+        let current = Config::load_versioned(&library).unwrap();
+        activate_profile_text(&library, &text("profile"), &current.revision).unwrap();
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), text("profile"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
