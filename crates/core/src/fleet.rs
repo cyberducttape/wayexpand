@@ -666,7 +666,11 @@ impl FleetConfig {
             }
 
             if policy.safe_mode && policy.require_signed_packs && allowed {
-                match crate::pack::load_signed_pack(&dir, Path::new(&policy.pack_signers_file)) {
+                match crate::pack::load_signed_pack(
+                    &dir,
+                    &name,
+                    Path::new(&policy.pack_signers_file),
+                ) {
                     Ok(configs) => merger.load_snapshot_pack(configs, &dir, &name)?,
                     Err(error) => {
                         policy_violations.push(format!(

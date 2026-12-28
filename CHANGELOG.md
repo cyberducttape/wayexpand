@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: with `require_signed_packs`, a pack is loaded only from the
+  directory named after its signed manifest `id`. `allowed_packs` matched
+  the directory name, which the signature does not cover, so any pack a
+  trusted signer had signed could be copied under an allowed pack's name.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste

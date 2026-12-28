@@ -258,6 +258,8 @@ pub enum PackError {
     TemplateAnalysisExceeded,
     #[error("pack calls Action Broker action `{0}` that is not in allowed_actions")]
     UndeclaredAction(String),
+    #[error("pack id `{found}` does not match its directory name `{expected}`")]
+    IdMismatch { expected: String, found: String },
     #[error("pack is not signed")]
     Unsigned,
     #[error("pack signature is not valid for any trusted signer: {0}")]
@@ -972,12 +974,32 @@ fn parse_pack_snapshot(
 /// Verify a pack and return configuration parsed from the exact immutable
 /// snapshot covered by its signature. No contribution reaches the fleet
 /// merger until this function has authenticated the snapshot.
+///
+/// `expected_id` is the name the pack is installed and allowed under (its
+/// directory name). The signature authenticates the manifest's `id`, not
+/// the directory, so the two must agree: otherwise any pack a trusted
+/// signer ever signed could be copied under an allowed pack's name. The ID
+/// is compared before the signature is checked; a mismatch is refused
+/// either way, and on a match the signature covers those same bytes.
 pub(crate) fn load_signed_pack(
     path: impl AsRef<Path>,
+    expected_id: &str,
     allowed_signers: &Path,
 ) -> Result<Vec<(PathBuf, String, Config)>, PackError> {
     let path = path.as_ref();
     let snapshot = read_pack_snapshot(path)?;
+    let manifest_source =
+        String::from_utf8(snapshot.manifest.clone()).map_err(|source| PackError::InvalidUtf8 {
+            path: path.join(MANIFEST_FILE),
+            source,
+        })?;
+    let manifest = parse_manifest_source(&manifest_source)?;
+    if manifest.id != expected_id {
+        return Err(PackError::IdMismatch {
+            expected: expected_id.to_owned(),
+            found: manifest.id,
+        });
+    }
     let signature = snapshot.signature.as_deref().ok_or(PackError::Unsigned)?;
     let signers = read_trusted_signers_snapshot(allowed_signers)?;
     let digest = snapshot.digest();
@@ -1758,6 +1780,34 @@ mod tests {
             format!("[[expansion]]\ntrigger=\";review\"\nreplacement={replacement:?}\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_signed_pack_must_be_installed_under_its_own_id() {
+        // `write_review_pack` declares id `review.test`; installed under
+        // another (allowed) pack's name, it is refused before anything else.
+        let root = test_pack_path();
+        let path = root.join("allowed.pack");
+        write_review_pack(&path, "\"text\"");
+        let signers = root.join("allowed_signers");
+        fs::write(&signers, "").unwrap();
+        let error = load_signed_pack(&path, "allowed.pack", &signers).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                PackError::IdMismatch { expected, found }
+                    if expected == "allowed.pack" && found == "review.test"
+            ),
+            "{error}"
+        );
+        // Under its own name the ID check passes and the signature decides.
+        let own = root.join("review.test");
+        write_review_pack(&own, "\"text\"");
+        assert!(matches!(
+            load_signed_pack(&own, "review.test", &signers),
+            Err(PackError::Unsigned)
+        ));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
