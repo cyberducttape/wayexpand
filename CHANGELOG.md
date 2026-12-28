@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Stopping the daemon while the remote-desktop portal's consent dialog is
+  open at startup now cancels the portal request at once. Before, the
+  daemon waited up to 30 s for the portal, so systemd's stop timeout
+  killed it and marked the unit failed.
 - A panic in the daemon's event loop no longer skips backend teardown.
   Like a fatal error, it now restores X11 spare keycodes and closes the
   portal session (within the shutdown budget) before the panic ends the

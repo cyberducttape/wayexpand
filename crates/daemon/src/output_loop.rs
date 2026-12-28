@@ -880,7 +880,9 @@ impl std::error::Error for OutputConnectError {}
 /// Both backends type keystrokes without seeing the target's text, so every
 /// connection is wrapped in the assurance gate here: atomic verified routes
 /// may replace by default; other routes require compatibility-mode consent
-/// and a focus check before they can erase.
+/// and a focus check before they can erase. The daemon itself connects
+/// through [`connect_cancelled_on_stop`] so a stop cancels a portal wait.
+#[cfg(test)]
 pub fn connect_output_backend(
     name: &str,
     persist_portal_token: bool,
@@ -894,6 +896,44 @@ pub fn connect_output_backend(
         portal_token_path_arg,
         wayexpand_backend_libei::ConnectCancellation::default(),
     )
+}
+
+/// Run a startup connection whose portal wait (up to 30 s for the user's
+/// consent) is cancelled as soon as the daemon is asked to stop. Without
+/// this a SIGTERM during the consent dialog went unnoticed until systemd's
+/// stop timeout killed the daemon and marked the unit failed.
+pub(crate) fn connect_cancelled_on_stop<T>(
+    stop: &std::sync::atomic::AtomicBool,
+    connect: impl FnOnce(wayexpand_backend_libei::ConnectCancellation) -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancellation = wayexpand_backend_libei::ConnectCancellation::default();
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher_cancellation = cancellation.clone();
+        let finished = &finished;
+        scope.spawn(move || {
+            while !finished.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) {
+                    watcher_cancellation.cancel();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // Marks the connection finished on return and while unwinding: if
+        // `connect` panicked without it, the watcher would loop until an
+        // external stop and `scope` would wait for it forever instead of
+        // resuming the panic (WX-1228-05).
+        struct Finished<'a>(&'a AtomicBool);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _finished = Finished(finished);
+        connect(cancellation)
+    })
 }
 
 pub fn connect_output_backend_with_cancellation(
@@ -993,12 +1033,15 @@ pub fn connect_output_with_retry(
     let status_backend = wayexpand_backend_selection::injection_status_label(backend);
     let mut retry_delay = Duration::from_millis(250);
     loop {
-        match connect_output_backend(
-            backend,
-            options.persist_portal_token,
-            options.fcitx5_direct_commit,
-            options.portal_token_path,
-        ) {
+        match connect_cancelled_on_stop(&control.stop_requested, |cancellation| {
+            connect_output_backend_with_cancellation(
+                backend,
+                options.persist_portal_token,
+                options.fcitx5_direct_commit,
+                options.portal_token_path,
+                cancellation,
+            )
+        }) {
             Ok(injector) => {
                 status::set_daemon_status_with_mode(
                     control,
@@ -1042,6 +1085,63 @@ pub fn connect_output_with_retry(
 mod tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    /// WX-1228-05: a panic inside the connection must end the operation
+    /// with the original payload, without an external stop request. Before
+    /// the completion guard, the watcher kept looping and `scope` waited
+    /// for it forever.
+    #[test]
+    fn a_panicking_startup_connection_ends_without_a_stop_request() {
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                connect_cancelled_on_stop(&stop, |_| -> () {
+                    std::panic::panic_any("connection exploded")
+                })
+            }));
+            let _ = done.send(result);
+        });
+        let result = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the panicking connection never returned: the watcher kept the scope open");
+        let payload = result.expect_err("the panic was swallowed");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("connection exploded")
+        );
+    }
+
+    #[test]
+    fn a_startup_connection_is_cancelled_when_the_daemon_is_asked_to_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = Arc::clone(&stop);
+        let started = std::time::Instant::now();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopper.store(true, Ordering::Release);
+        });
+        // Stands in for a portal wait that ends only when cancelled.
+        let cancelled = connect_cancelled_on_stop(&stop, |cancellation| {
+            while !cancellation.is_cancelled() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "never cancelled"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        });
+        setter.join().unwrap();
+        assert!(cancelled);
+
+        // A connection that finishes on its own is not cancelled, and the
+        // watcher ends with it.
+        let stop = AtomicBool::new(false);
+        let outcome = connect_cancelled_on_stop(&stop, |cancellation| cancellation.is_cancelled());
+        assert!(!outcome);
+    }
 
     #[test]
     fn output_reconnect_waits_for_every_retired_worker() {
