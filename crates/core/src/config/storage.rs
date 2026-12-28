@@ -1160,16 +1160,21 @@ mod durability_tests {
             restricted,
             durable,
         };
+        // Fixed failure messages: a summary can carry a file owner's uid,
+        // which CodeQL treats as sensitive in a log line.
         let summary = error(false, false).safe_summary();
         assert!(
             summary.contains("permissions could not be restricted"),
-            "{summary}"
+            "the summary omits the failed restriction"
         );
-        assert!(summary.contains("may not survive a crash"), "{summary}");
+        assert!(
+            summary.contains("may not survive a crash"),
+            "the summary omits the failed sync"
+        );
         let summary = error(true, true).safe_summary();
         assert!(
             !summary.contains("restricted") && !summary.contains("crash"),
-            "{summary}"
+            "the summary reports a failure that did not happen"
         );
         assert!(error(false, true)
             .to_string()
