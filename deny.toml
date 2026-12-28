@@ -20,6 +20,8 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # same fix (its release notes name the advisory; upstream #2264). zbus 6 is
 # already at 6.9.0. Drop this exception once advisory-db lists 5.19.1 as
 # patched.
+# scripts/check-zbus-advisory-exception.py (run in CI) keeps it version-specific:
+# it fails if Cargo.lock resolves a zbus below 5.19.1 or 6.9.0.
 ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
