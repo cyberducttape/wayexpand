@@ -926,8 +926,7 @@ EOF
         printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
         return 2
     }
-    printf 'keep-me' | wl-copy --type='text/plain;charset=utf-8' 2>>"$case_dir/clipboard.log"
-    wait_until 30 session_clipboard_is "keep-me" || {
+    seed_session_clipboard 'keep-me' || {
         printf 'could not seed the session clipboard'
         return 2
     }
@@ -1183,11 +1182,9 @@ scenario_terminal_paste_shortcut() {
         printf 'Konsole did not start its recorder: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
         return 2
     }
-    printf 'shortcut-paste-ok' | wl-copy --type='text/plain;charset=utf-8' \
-        2>>"$case_dir/clipboard.log" || return 2
-    # Over ext-data-control: wl-paste would map a window on KWin and take
-    # keyboard focus from Konsole.
-    wait_until 100 session_clipboard_types_include 'text/plain;charset=utf-8' || {
+    # Over ext-data-control: wl-copy and wl-paste map a window on KWin and
+    # take keyboard focus from Konsole.
+    seed_session_clipboard 'shortcut-paste-ok' || {
         printf 'the seeded clipboard text never became available: types=%s' \
             "$(session_clipboard_types | tr '\n' ' ')"
         return 2
@@ -1227,6 +1224,27 @@ clip_offer() {
     "$bin/wx-e2e-clip" "$@" >>"$case_dir/clip.log" 2>&1 &
     clip_offer_pid=$!
     sink_pids="$sink_pids $clip_offer_pid"
+}
+
+# seed_session_clipboard TEXT: own the session clipboard with TEXT as
+# text/plain;charset=utf-8 and wait until it reads back. wl-copy maps a
+# toplevel on KWin to take the selection, moving keyboard focus away from
+# the window a scenario is about to type into, and the focus can come back
+# only after the read-back succeeds; wx-e2e-clip owns it over
+# ext-data-control without a surface. wl-copy is used only where that
+# helper is not built or the compositor lacks ext-data-control.
+seed_session_clipboard() {
+    if [ -x "$bin/wx-e2e-clip" ]; then
+        printf '%s' "$1" >"$case_dir/clipboard-seed"
+        clip_offer offer "text/plain;charset=utf-8=$case_dir/clipboard-seed"
+        if wait_until 30 session_clipboard_is "$1"; then
+            return 0
+        fi
+        kill "$clip_offer_pid" 2>/dev/null || true
+    fi
+    printf '%s' "$1" | wl-copy --type='text/plain;charset=utf-8' \
+        2>>"$case_dir/clipboard.log" || return 1
+    wait_until 30 session_clipboard_is "$1"
 }
 
 # clip_types_include [--primary] TYPE
@@ -1671,9 +1689,7 @@ EOF
             tee "$case_dir/focus-debug.log" | tr '\n' ' '
         return 2
     }
-    printf 'clipboard-sentinel' | wl-copy --type='text/plain;charset=utf-8' \
-        2>>"$case_dir/clipboard.log" || return 2
-    wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
+    seed_session_clipboard 'clipboard-sentinel' || {
         printf 'could not seed the private session clipboard'
         return 2
     }
@@ -3646,8 +3662,21 @@ EOF
     e2e_extra_settings=
 }
 
+# The clipboard's plain text, read over ext-data-control when the helper is
+# built, like session_clipboard_types. wl-paste maps a toplevel on KWin to
+# read the clipboard: polling it took keyboard focus from the window under
+# test, and the poll could succeed before KWin gave focus back, so the next
+# typed trigger went to wl-paste's window and the daemon was admitted to
+# erase there (the intermittent browser-expansion failures).
+# A compositor without ext-data-control makes the helper fail; only then is
+# wl-paste used.
 session_clipboard_is() {
-    [ "$(wl-paste --type='text/plain;charset=utf-8' --no-newline 2>/dev/null)" = "$1" ]
+    if [ -x "$bin/wx-e2e-secret-clip" ] &&
+        clipboard_text=$("$bin/wx-e2e-secret-clip" --read 2>/dev/null); then
+        [ "$clipboard_text" = "$1" ]
+    else
+        [ "$(wl-paste --type='text/plain;charset=utf-8' --no-newline 2>/dev/null)" = "$1" ]
+    fi
 }
 
 scenario_clipboard_variable() {
@@ -3660,12 +3689,7 @@ scenario_clipboard_variable() {
     clipboard_config
     start_input_method_case start_sink || return 2
     activate e2e-a || return 2
-    printf 'hello' | wl-copy --type='text/plain;charset=utf-8' \
-        2>>"$case_dir/clipboard.log" || {
-        printf 'wl-copy could not set the session clipboard'
-        return 2
-    }
-    wait_until 30 session_clipboard_is "hello" || {
+    seed_session_clipboard 'hello' || {
         printf 'the session clipboard did not report the copied text'
         return 2
     }
