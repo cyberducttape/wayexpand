@@ -14,20 +14,9 @@ pub(crate) mod support;
 
 /// Whether `fcitx5_direct_commit` is on in the configuration the daemon
 /// serves. Settings are resolved across the primary file and its snippet
-/// layers, so the primary file alone can disagree with the daemon.
+/// layers, so the primary file alone can disagree with the daemon. A
+/// library that does not load serves nothing, so the setting is off.
 pub(crate) fn effective_fcitx5_direct_commit(path: &std::path::Path) -> bool {
-    let Ok(loaded) = wayexpand_core::Config::load_read_only(path) else {
-        return false;
-    };
-    let primary = loaded.config.settings.fcitx5_direct_commit;
-    let Ok(policy) = policy::load_policy() else {
-        return primary;
-    };
-    let source = loaded.source().to_owned();
-    wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
-        loaded.config,
-        &source,
-        &policy,
-    )
-    .map_or(primary, |fleet| fleet.config.settings.fcitx5_direct_commit)
+    wayexpand_core::EffectiveLibrary::load(path)
+        .is_ok_and(|library| library.config.settings.fcitx5_direct_commit)
 }
