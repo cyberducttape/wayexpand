@@ -322,9 +322,6 @@ impl Store {
         }
     }
 
-    /// Copies of texts that are no longer held: cancelled now, while the
-    /// text is dropped (cancelling never blocks), and handed to the sweeper
-    /// only to wait for them to confirm stopping.
     /// Copy sessions that have not been seen to end, wherever the store
     /// keeps them: on items (pending, unconfirmed or retired), queued for
     /// withdrawal, being withdrawn, or watched after an unconfirmed one.
@@ -339,6 +336,9 @@ impl Store {
             .count()
     }
 
+    /// Copies of texts that are no longer held: cancelled now, while the
+    /// text is dropped (cancelling never blocks), and handed to the sweeper
+    /// only to wait for them to confirm stopping.
     fn retire(&mut self, tickets: impl IntoIterator<Item = CopyTicket>) {
         for ticket in tickets {
             crate::clipboard::cancel_copy(&ticket);
