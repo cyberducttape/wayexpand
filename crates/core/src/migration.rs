@@ -255,10 +255,19 @@ pub enum MigrationError {
     DuplicateTrigger { path: String, trigger: String },
     #[error("could not parse Espanso YAML: {0}")]
     Parse(#[from] serde_saphyr::Error),
-    #[error("imported configuration is invalid: {0}")]
-    Invalid(#[from] ConfigError),
+    /// Shown through [`ConfigError::safe_summary`], and deliberately not
+    /// exposed as the error source, so neither this message nor a printed
+    /// cause chain quotes snippet text.
+    #[error("imported configuration is invalid: {}", .0.safe_summary())]
+    Invalid(ConfigError),
     #[error("strict Espanso import rejected {trigger}: {details}")]
     StrictRejected { trigger: String, details: String },
+}
+
+impl From<ConfigError> for MigrationError {
+    fn from(error: ConfigError) -> Self {
+        Self::Invalid(error)
+    }
 }
 
 pub fn import_espanso(path: impl AsRef<Path>) -> Result<EspansoImport, MigrationError> {
@@ -1399,6 +1408,27 @@ matches:
             imported.report.fully_migrated + imported.report.migrated_with_warnings,
             3
         );
+    }
+
+    /// A configuration error is reported by its safe summary, so the
+    /// message never quotes snippet text, even with its cause chain.
+    #[test]
+    fn invalid_import_errors_do_not_quote_snippet_text() {
+        let error = MigrationError::from(ConfigError::InvalidTemplate {
+            index: 0,
+            source: crate::template::TemplateError::UnknownVariable {
+                name: "secret-token".into(),
+            },
+        });
+        // Render the way `{:#}` on an anyhow error does: every cause, joined.
+        let mut chained = error.to_string();
+        let mut cause = std::error::Error::source(&error);
+        while let Some(current) = cause {
+            chained.push_str(&format!(": {current}"));
+            cause = current.source();
+        }
+        assert!(chained.starts_with("imported configuration is invalid: "));
+        assert!(!chained.contains("secret-token"), "{chained}");
     }
 
     #[test]

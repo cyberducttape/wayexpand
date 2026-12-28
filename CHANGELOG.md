@@ -16,6 +16,9 @@ All notable changes to WayExpand are documented here.
   a snippet with a cursor marker. A nested match is now also left out when
   the match it includes was itself left out; before, such a chain failed
   the whole import.
+- An Espanso import that is still invalid (for example, snippets that
+  include each other in a cycle) reports the problem without quoting
+  snippet text, and no longer repeats the same message three times.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
