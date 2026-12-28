@@ -22,8 +22,19 @@ const CONSISTENCY_ATTEMPTS: usize = 3;
 /// explicit path: `WAYEXPAND_CONFIG` or a path argument serves that file
 /// alone. (`default_config_path()` returns `WAYEXPAND_CONFIG` when set, so
 /// comparing with it alone is not enough.)
+///
+/// A path that resolves to the same file as the default (a symlinked
+/// configuration directory, say) is the same library, so it counts too.
 pub fn serves_standard_layers(path: &Path) -> bool {
-    std::env::var_os("WAYEXPAND_CONFIG").is_none() && path == crate::default_config_path()
+    if std::env::var_os("WAYEXPAND_CONFIG").is_some() {
+        return false;
+    }
+    let default = crate::default_config_path();
+    path == default
+        || matches!(
+            (std::fs::canonicalize(path), std::fs::canonicalize(&default)),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 /// Why the served library could not be loaded. [`Self::safe_summary`] never
@@ -99,35 +110,69 @@ impl EffectiveLibrary {
         for _ in 0..CONSISTENCY_ATTEMPTS {
             let loaded = Config::load_read_only(primary).map_err(EffectiveLibraryError::Primary)?;
             let source = loaded.source().to_owned();
-            if !layered {
-                let mut config = loaded.config;
-                config
-                    .apply_administrator_policy(policy)
-                    .map_err(EffectiveLibraryError::AdministratorPolicy)?;
-                return Ok(Self {
-                    config,
-                    layered,
-                    fleet: None,
-                });
+            match Self::merge_once(layered, policy, loaded.config, &source, &candidate.layers)? {
+                Some(library) => return Ok(library),
+                None => continue,
             }
-            let before = FleetConfig::standard_source_signature_for_policy(policy);
-            let fleet = FleetConfig::load_standard_candidate(
-                loaded.config,
-                &source,
-                policy,
-                &candidate.layers,
-            )
-            .map_err(EffectiveLibraryError::Layers)?;
-            if before != FleetConfig::standard_source_signature_for_policy(policy) {
-                continue;
-            }
-            return Ok(Self {
-                config: fleet.config.clone(),
-                layered,
-                fleet: Some(fleet),
-            });
         }
         Err(EffectiveLibraryError::Unstable)
+    }
+
+    /// What the daemon would serve for `path` if its primary file held
+    /// `config` (validated from `source`, whose exact text decides which
+    /// settings were set explicitly). An editor checks a save with this
+    /// before writing it.
+    pub fn with_primary(
+        path: &Path,
+        policy: &OrganizationPolicy,
+        config: Config,
+        source: &str,
+    ) -> Result<Self, EffectiveLibraryError> {
+        let layered = serves_standard_layers(path);
+        for _ in 0..CONSISTENCY_ATTEMPTS {
+            if let Some(library) = Self::merge_once(
+                layered,
+                policy,
+                config.clone(),
+                source,
+                &CandidateLayers::default(),
+            )? {
+                return Ok(library);
+            }
+        }
+        Err(EffectiveLibraryError::Unstable)
+    }
+
+    /// One merge attempt; `None` when a layer changed during it.
+    fn merge_once(
+        layered: bool,
+        policy: &OrganizationPolicy,
+        config: Config,
+        source: &str,
+        layers: &CandidateLayers<'_>,
+    ) -> Result<Option<Self>, EffectiveLibraryError> {
+        if !layered {
+            let mut config = config;
+            config
+                .apply_administrator_policy(policy)
+                .map_err(EffectiveLibraryError::AdministratorPolicy)?;
+            return Ok(Some(Self {
+                config,
+                layered,
+                fleet: None,
+            }));
+        }
+        let before = FleetConfig::standard_source_signature_for_policy(policy);
+        let fleet = FleetConfig::load_standard_candidate(config, source, policy, layers)
+            .map_err(EffectiveLibraryError::Layers)?;
+        if before != FleetConfig::standard_source_signature_for_policy(policy) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            config: fleet.config.clone(),
+            layered,
+            fleet: Some(fleet),
+        }))
     }
 }
 
