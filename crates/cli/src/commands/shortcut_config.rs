@@ -1749,7 +1749,20 @@ mod tests {
             .expect("a second edit is refused");
         assert!(format!("{error:#}").contains("in progress"));
         drop(held);
-        EditLock::acquire(&lock).unwrap();
+        // Another test thread spawning a process can fork while `held` is
+        // open; the child keeps a copy of the descriptor, and so the flock,
+        // until it execs. Wait for that copy to close instead of failing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match EditLock::acquire(&lock) {
+                Ok(_) => break,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    assert!(format!("{error:#}").contains("in progress"), "{error:#}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("the lock was never released: {error:#}"),
+            }
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 
