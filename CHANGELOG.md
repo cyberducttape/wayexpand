@@ -22,7 +22,8 @@ All notable changes to WayExpand are documented here.
   differently. The library's definition is kept, so the imported snippet
   would have expanded the library's text instead of the text it was
   imported with. It is now counted as a conflict, as is anything that
-  includes it.
+  includes it. The GUI's import screen had its own copy of the merge with
+  the same flaw; both now use one shared merge in `wayexpand-core`.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

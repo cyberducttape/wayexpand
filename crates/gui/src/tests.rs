@@ -311,6 +311,35 @@ fn import_merge_deduplicates_and_keeps_existing_trigger_conflicts() {
     assert_eq!(merged.settings.max_buffer_chars, 2048);
 }
 
+/// The GUI import uses the same merge as `wayexpand import --add`: an
+/// imported snippet that includes a trigger the library defines differently
+/// is left out, rather than expanding the library's text.
+#[test]
+fn import_merge_skips_snippets_that_include_a_conflicting_trigger() {
+    let current =
+        Config::parse("[[expansion]]\ntrigger=';addr'\nreplacement='old address'\n").unwrap();
+    let imported = Config {
+        expansion: vec![
+            import_expansion(";addr", "new address"),
+            import_expansion(";sig", "Regards, {{snippet:;addr}}"),
+            import_expansion(";ok", "fine"),
+        ],
+        hotkey: Vec::new(),
+        settings: wayexpand_core::Settings::default(),
+        organization: wayexpand_core::OrganizationPolicy::default(),
+    };
+
+    let (merged, stats) = import::merge_imported_expansions(&current, &imported);
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.conflicts_kept, 2);
+    let triggers: Vec<&str> = merged
+        .expansion
+        .iter()
+        .map(|expansion| expansion.trigger.as_str())
+        .collect();
+    assert_eq!(triggers, [";addr", ";ok"]);
+}
+
 fn draft() -> Draft {
     Draft {
         group: String::new(),
