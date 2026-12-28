@@ -135,7 +135,12 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                 selected.config.clone(),
                 config_path.parent().unwrap_or_else(|| Path::new(".")),
             )
-            .map_err(|error| config_error(format!("profile library is invalid: {error}")))?;
+            .map_err(|error| {
+                config_error(format!(
+                    "profile library is invalid: {}",
+                    error.safe_summary()
+                ))
+            })?;
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
             if let Some(active_profile) = active.as_deref() {
@@ -153,18 +158,21 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                 activate_profile_text(&config_path, selected.source(), &current.revision)?;
             if let Err(error) = write_profile_active(&active_path, name) {
                 // Put the library back only if nothing replaced the profile
-                // just written.
-                let _ = Config::save_atomic_text_if_revision_matches(
+                // just written, and say so when it could not be put back.
+                let restored = Config::save_atomic_text_if_revision_matches(
                     &config_path,
                     current.source(),
                     &activated,
                 );
-                if let Some(previous_profile) = active.as_deref() {
-                    let _ = write_profile_active(&active_path, previous_profile);
-                } else {
-                    let _ = std::fs::remove_file(&active_path);
-                }
-                return Err(error);
+                let marker = match active.as_deref() {
+                    Some(previous_profile) => write_profile_active(&active_path, previous_profile),
+                    None => match std::fs::remove_file(&active_path) {
+                        Ok(()) => Ok(()),
+                        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(other) => Err(other.into()),
+                    },
+                };
+                return Err(profile_rollback_error(error, restored, marker, name));
             }
             let same_as_default = std::fs::canonicalize(&config_path)
                 .ok()
@@ -269,6 +277,41 @@ fn update_app_profile_assignment(
 /// still holds `expected`, the revision just checkpointed. An edit saved
 /// since it was read (by the GUI or an editor) would otherwise be lost, in
 /// neither the library nor the checkpoint.
+/// The error for a switch whose active-profile marker could not be
+/// written. The library and marker are put back; when either cannot be, the
+/// error says which state was left, so the user is never told the switch
+/// was undone when it was not.
+fn profile_rollback_error(
+    error: anyhow::Error,
+    restored: std::result::Result<wayexpand_core::ConfigRevision, wayexpand_core::ConfigError>,
+    marker: Result<()>,
+    name: &str,
+) -> anyhow::Error {
+    let library = match restored {
+        Ok(_) => None,
+        Err(wayexpand_core::ConfigError::RevisionConflict) => Some(format!(
+            "the library was edited after profile {name} was activated, so it was left as edited (it is not the previous library)"
+        )),
+        Err(other) => Some(format!(
+            "the previous library could not be put back ({}); the library now holds profile {name}",
+            other.safe_summary()
+        )),
+    };
+    let marker = marker
+        .err()
+        .map(|marker| format!("the active-profile marker could not be restored ({marker:#})"));
+    match (library, marker) {
+        (None, None) => error.context("the profile switch was undone"),
+        (library, marker) => {
+            let left: Vec<String> = library.into_iter().chain(marker).collect();
+            error.context(format!(
+                "the profile switch could not be fully undone: {}; run `wayexpand profile list` and switch again",
+                left.join("; ")
+            ))
+        }
+    }
+}
+
 fn activate_profile_text(
     config_path: &Path,
     text: &str,
@@ -419,6 +462,46 @@ mod profile_tests {
     /// `profile switch` wrote the selected profile over the library without
     /// a revision check, so an edit saved after the library was read and
     /// checkpointed was lost. Activation now refuses, and the edit stays.
+    #[test]
+    fn a_failed_rollback_is_reported_not_hidden() {
+        let undone = profile_rollback_error(
+            anyhow::anyhow!("marker write failed"),
+            Ok(revision()),
+            Ok(()),
+            "work",
+        );
+        assert!(format!("{undone:#}").contains("was undone"), "{undone:#}");
+
+        let edited = profile_rollback_error(
+            anyhow::anyhow!("marker write failed"),
+            Err(wayexpand_core::ConfigError::RevisionConflict),
+            Ok(()),
+            "work",
+        );
+        let message = format!("{edited:#}");
+        assert!(message.contains("could not be fully undone"), "{message}");
+        assert!(message.contains("left as edited"), "{message}");
+        assert!(message.contains("marker write failed"), "{message}");
+
+        let both = profile_rollback_error(
+            anyhow::anyhow!("marker write failed"),
+            Err(wayexpand_core::ConfigError::RevisionConflict),
+            Err(anyhow::anyhow!("read-only")),
+            "work",
+        );
+        assert!(format!("{both:#}").contains("marker could not be restored"));
+    }
+
+    fn revision() -> wayexpand_core::ConfigRevision {
+        let root = temp_dir();
+        let library = root.join("expansions.toml");
+        std::fs::write(&library, "").unwrap();
+        std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let revision = Config::load_versioned(&library).unwrap().revision;
+        std::fs::remove_dir_all(root).unwrap();
+        revision
+    }
+
     #[test]
     fn activating_a_profile_keeps_an_edit_saved_after_the_library_was_read() {
         let root = temp_dir();
