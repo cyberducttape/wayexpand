@@ -112,10 +112,18 @@ program before launch.
 
 `server_env` values are read from the broker's environment and cannot be
 overridden by an IPC client. Use `client_forward_env` only for values that a
-same-UID client is explicitly allowed to provide. Loader and interpreter
-variables such as `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PERL5LIB`,
-`RUBYOPT`, `BASH_ENV`, `ENV`, and `PATH` are rejected unless an action opts into
-`allow_dangerous_env = true`. Socket peer credentials identify the connecting
+same-UID client is explicitly allowed to provide. Loader, shell and
+interpreter variables are rejected unless an action opts into
+`allow_dangerous_env = true`: every `LD_*` name (including `LD_AUDIT`),
+exported shell functions (`BASH_FUNC_*`), `PATH`, `IFS`, `BASH_ENV`, `ENV`,
+`SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, and the module-path, start-up and
+option variables of Python, Perl, Ruby, Node.js, Lua, Tcl, Java and Git (for
+example `PYTHONPATH`, `PERL5OPT`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS` and
+`GIT_CONFIG_PARAMETERS`), Git's config-file and helper-program variables
+(`GIT_CONFIG_GLOBAL`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS` and the
+like), `GLIBC_TUNABLES`, and `OPENSSL_CONF`/`OPENSSL_ENGINES`. This is a
+denylist, so it cannot name every variable some program reads; forward only
+the names an action needs. Socket peer credentials identify the connecting
 process, but UID equality alone does not authorize an action. Before every
 execution, the broker asks the active desktop's polkit authority to authorize
 that kernel-identified PID, process start time, UID, and action ID. The

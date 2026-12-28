@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The action broker rejects more code-injecting environment names in
+  `server_env` and `client_forward_env` unless `allow_dangerous_env` is
+  set. The list named `LD_PRELOAD` and `LD_LIBRARY_PATH` but not
+  `LD_AUDIT`, which loads code the same way, nor exported shell functions
+  (`BASH_FUNC_*`), `SHELLOPTS`, `GCONV_PATH` or the option variables of
+  Perl, Node.js, Java and Git. A configuration that forwards one of these
+  now fails to load; add `allow_dangerous_env = true` to that action if
+  it is intended.
 - Broker actions with `deny_devices` or `deny_network` can no longer take a
   descriptor from another process (`pidfd_getfd`, `ptrace`,
   `process_vm_readv`/`process_vm_writev`). Where Yama's `ptrace_scope` is 0,
