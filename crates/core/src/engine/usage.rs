@@ -32,6 +32,12 @@ impl ExpansionEngine {
                 &result.insert,
                 result.reinsert_after,
             ));
+        } else {
+            // The document changed in a way this output cannot undo (for
+            // example a `{{cursor}}` snippet inserted from the picker, with
+            // no typed key to invalidate the record). An older record would
+            // erase text around the moved caret.
+            self.clear_undo_state();
         }
     }
 
