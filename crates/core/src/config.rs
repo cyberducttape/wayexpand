@@ -300,6 +300,11 @@ impl std::fmt::Debug for ConfigRevision {
 }
 
 impl ConfigRevision {
+    /// The validated source text this revision identifies.
+    pub(crate) fn source(&self) -> &str {
+        &self.0
+    }
+
     /// Stable content identifier for binding a review step to an apply step.
     /// The digest discloses no configuration text and prevents an apply from
     /// silently using a backup or active file changed after preview.
@@ -1855,6 +1860,7 @@ impl Config {
         mutation: ConfigMutation,
     ) -> Result<(ConfigRevision, String, Config), ConfigError> {
         let (rendered, config) = edit::render_mutation(&expected.0, mutation)?;
+        check_layers_still_load(path.as_ref(), &expected.0, &rendered, &config)?;
         let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
         Ok((revision, rendered, config))
     }
@@ -2091,6 +2097,52 @@ use storage::{
     validate_parent_directories, validate_root_managed_parent_chain, ConfigWriteLock,
 };
 pub use validation::relative_output_path;
+
+/// The daemon loads the default library together with every layer
+/// (`snippets.d`, organization snippets, installed packs), and a trigger or
+/// hotkey defined in two of them stops it loading. An edit is refused when
+/// the served library would fail to load with it, unless it fails in
+/// exactly the same way without it: an unrelated existing problem (or an
+/// unreadable organization policy, which stops the daemon too) does not
+/// block saving, but an edit that adds a different failure is refused.
+fn check_layers_still_load(
+    path: &Path,
+    old_source: &str,
+    new_source: &str,
+    new_config: &Config,
+) -> Result<(), ConfigError> {
+    if !crate::serves_standard_layers(path) {
+        // Served alone: the edit's own validation is the whole check.
+        return Ok(());
+    }
+    let policy = crate::load_organization_policy();
+    layers_still_load_with(old_source, new_source, new_config, |config, source| {
+        let policy = policy
+            .as_ref()
+            .map_err(|error| crate::EffectiveLibraryError::Policy(error.clone()))?;
+        crate::EffectiveLibrary::with_primary(path, policy, config, source)
+    })
+}
+
+fn layers_still_load_with(
+    old_source: &str,
+    new_source: &str,
+    new_config: &Config,
+    loads: impl Fn(Config, &str) -> Result<crate::EffectiveLibrary, crate::EffectiveLibraryError>,
+) -> Result<(), ConfigError> {
+    // The previous text was saved by WayExpand and validated then; if it no
+    // longer parses (a newer limit, say), the edit is judged on its own.
+    let current = match Config::parse(old_source) {
+        Ok(old_config) => loads(old_config, old_source),
+        Err(error) => Err(crate::EffectiveLibraryError::Primary(error)),
+    };
+    match crate::candidate_regresses(&current, loads(new_config.clone(), new_source)) {
+        None => Ok(()),
+        Some(error) => Err(ConfigError::LayerConflict {
+            reason: error.safe_summary(),
+        }),
+    }
+}
 
 #[cfg(test)]
 mod tests;

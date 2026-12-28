@@ -101,6 +101,8 @@ pub enum ConfigError {
         first: usize,
         second: usize,
     },
+    #[error("the edit would stop the combined library loading with its other layers: {reason}")]
+    LayerConflict { reason: String },
     #[error("max_buffer_chars must be between 1 and 4096")]
     InvalidBufferLimit,
     #[error("keystroke_max_chars must be between 1 and {maximum}")]
@@ -271,6 +273,9 @@ impl ConfigError {
             Self::DuplicateTrigger { first, second, .. } => {
                 format!("duplicate trigger in expansions {first} and {second}")
             }
+            Self::LayerConflict { reason } => format!(
+                "the edit would stop the combined library loading with its other layers: {reason}"
+            ),
             Self::InvalidBufferLimit => "max_buffer_chars is outside the allowed range".into(),
             Self::InvalidKeystrokeLimit { maximum } => {
                 format!("keystroke_max_chars must be between 1 and {maximum}")
