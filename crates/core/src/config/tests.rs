@@ -2316,3 +2316,74 @@ fn triggers_longer_than_the_buffer_are_refused() {
     )
     .is_err());
 }
+
+/// An edit to the default library is refused when the served library
+/// would not load with it, unless it already failed in exactly the same way
+/// before the edit (WX-1228-08: an existing, unrelated failure must not
+/// switch the check off for an edit that adds a different one).
+#[test]
+fn edits_that_break_loading_with_other_layers_are_refused() {
+    use crate::{EffectiveLibrary, EffectiveLibraryError, FleetError};
+
+    let old = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"mine\"\n";
+    let new = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"mine\"\n\n[[expansion]]\ntrigger = \";team\"\nreplacement = \"clash\"\n";
+    let new_config = Config::parse(new).unwrap();
+    let served = |config: Config| {
+        Ok(EffectiveLibrary {
+            config,
+            layered: true,
+            fleet: None,
+        })
+    };
+    let team_clash = || {
+        EffectiveLibraryError::Layers(FleetError::DuplicateTrigger {
+            trigger: ";team".into(),
+            message: "duplicate".into(),
+            existing_file: "/pack/team.toml".into(),
+        })
+    };
+    let org_broken = || {
+        EffectiveLibraryError::Layers(FleetError::InvalidOrganizationDirectory {
+            path: "/etc/wayexpand/snippets.d".into(),
+        })
+    };
+    // Stands in for a pack that already defines `;team`.
+    let pack_has_team = |config: Config, _: &str| {
+        if config.expansion.iter().any(|e| e.trigger == ";team") {
+            Err(team_clash())
+        } else {
+            served(config)
+        }
+    };
+    let error = layers_still_load_with(old, new, &new_config, pack_has_team).unwrap_err();
+    assert!(matches!(error, ConfigError::LayerConflict { .. }));
+    assert!(!error.safe_summary().contains(";team"));
+
+    let unrelated = Config::parse(&old.replace(
+        ";mine\"\nreplacement = \"mine",
+        ";mine\"\nreplacement = \"edited",
+    ))
+    .unwrap();
+    assert!(layers_still_load_with(old, old, &unrelated, pack_has_team).is_ok());
+
+    // Broken the same way before and after: the edit is not the cause.
+    let already_broken = |_: Config, _: &str| Err(org_broken());
+    assert!(layers_still_load_with(old, new, &new_config, already_broken).is_ok());
+
+    // Broken before, and the edit adds a different failure: refused.
+    let broken_then_clash = |config: Config, _: &str| {
+        if config.expansion.iter().any(|e| e.trigger == ";team") {
+            Err(team_clash())
+        } else {
+            Err(org_broken())
+        }
+    };
+    assert!(matches!(
+        layers_still_load_with(old, new, &new_config, broken_then_clash),
+        Err(ConfigError::LayerConflict { .. })
+    ));
+
+    // An unreadable policy fails the same way before and after.
+    let no_policy = |_: Config, _: &str| Err(EffectiveLibraryError::Policy("unreadable".into()));
+    assert!(layers_still_load_with(old, new, &new_config, no_policy).is_ok());
+}

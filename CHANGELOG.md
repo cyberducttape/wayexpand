@@ -17,6 +17,10 @@ All notable changes to WayExpand are documented here.
   the install if it doesn't, restoring a replaced version. A pack whose
   trigger or hotkey clashed with another layer used to install successfully
   and then stop the daemon from starting.
+- Saving the default library from the GUI, the TUI or a CLI command is
+  refused when the edit would stop it loading together with its other layers
+  (for example a trigger an installed pack already uses). Such a save used to
+  succeed, and the daemon then failed to start.
 - CLI error messages no longer repeat a cause. Errors whose message
   already includes their cause (for example "could not parse Espanso
   YAML: …") printed that cause a second time.
