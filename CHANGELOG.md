@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand shortcut` releases its edit lock explicitly. A process
+  started while the lock was held could keep it until that process ran
+  its program, so the next shortcut change was briefly refused as "in
+  progress". This also failed a Launchpad build.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste
