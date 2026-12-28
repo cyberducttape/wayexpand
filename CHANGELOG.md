@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Sandboxed broker actions can reach local Unix sockets again on recent
+  kernels. On a kernel whose Landlock mediates connections to named Unix
+  sockets (Landlock ABI 9 and later), the sandbox handled that right but
+  granted it nowhere, so every such connection was refused, contrary to
+  `deny_network`'s documented local `AF_UNIX` access. A read path now also
+  allows connecting to sockets beneath it; sockets elsewhere stay refused.
 - `wayexpand profile switch` no longer loses an edit saved while it runs.
   It read the library, saved that copy into the outgoing profile, then
   wrote the selected profile over the library unconditionally; an edit
