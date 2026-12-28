@@ -1035,6 +1035,142 @@ fn a_configuration_watcher_that_could_not_start_is_started_again() {
     let _ = fs::remove_dir_all(directory);
 }
 
+/// A fleet layer directory created after the watcher started (the first
+/// `wayexpand sync` creates the user's `snippets.d`), or removed and
+/// recreated, had no watch, so edits in it waited for the integrity poll
+/// until the daemon restarted. The comparison sees each change.
+#[test]
+fn fleet_directory_changes_are_detected() {
+    let root = temporary_config().with_extension("d");
+    fs::create_dir(&root).unwrap();
+    let layer = root.join("snippets.d");
+    let watcher = ConfigWatcher {
+        _watcher: notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap(),
+        complete: true,
+        fleet_directories: vec![(layer.clone(), files::directory_identity(&layer))],
+        config_path: root.join("missing.toml"),
+        resolved_parent: None,
+    };
+    assert!(!watcher.layout_changed(), "still missing");
+    fs::create_dir(&layer).unwrap();
+    assert!(watcher.layout_changed(), "created");
+
+    let watcher = ConfigWatcher {
+        fleet_directories: vec![(layer.clone(), files::directory_identity(&layer))],
+        ..watcher
+    };
+    assert!(!watcher.layout_changed(), "unchanged");
+    // Keep the old inode alive so the new directory cannot reuse it.
+    fs::rename(&layer, root.join("snippets.d.old")).unwrap();
+    fs::create_dir(&layer).unwrap();
+    assert!(watcher.layout_changed(), "recreated");
+    fs::remove_dir(&layer).unwrap();
+    assert!(watcher.layout_changed(), "removed");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A symlinked library re-pointed into another directory was read from
+/// there, but edits in that directory waited for the integrity poll: only
+/// the old target's directory was watched. The watcher is replaced, and the
+/// new one delivers the next save in the new directory.
+#[test]
+fn a_library_symlink_re_pointed_to_another_directory_is_watched_there() {
+    let root = temporary_config().with_extension("d");
+    let (first, second) = (root.join("first"), root.join("second"));
+    for directory in [&root, &first, &second] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_config(&first.join("config.toml"), &config_text("first"));
+    write_config(&second.join("config.toml"), &config_text("second"));
+    let link = root.join("config.toml");
+    std::os::unix::fs::symlink(first.join("config.toml"), &link).unwrap();
+    let mut config =
+        ReloadableConfig::load_with_policy(&link, OrganizationPolicy::default()).unwrap();
+    assert!(inserts(&mut config, "first"));
+    assert!(!config._watcher.as_ref().unwrap().layout_changed());
+
+    let staged = root.join("config.toml.new");
+    std::os::unix::fs::symlink(second.join("config.toml"), &staged).unwrap();
+    fs::rename(&staged, &link).unwrap();
+    assert!(config._watcher.as_ref().unwrap().layout_changed());
+    config.fleet_check_at = Instant::now();
+    wait_for_insert_without_polling(
+        &mut config,
+        "second",
+        "the re-pointed library was not loaded",
+    );
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    while config.watcher_update.is_some() || config._watcher.as_ref().unwrap().layout_changed() {
+        assert!(
+            Instant::now() < deadline,
+            "no watcher for the new directory"
+        );
+        config.last_integrity_check = Instant::now();
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // An edit in the new target's directory arrives through the watcher.
+    thread::sleep(Duration::from_millis(200));
+    save_atomically(&second, &second.join("config.toml"), "edited-in-second");
+    wait_for_insert_without_polling(
+        &mut config,
+        "edited-in-second",
+        "an edit in the re-pointed library's directory was not delivered",
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A complete watcher whose fleet layer directories changed is replaced
+/// (no more than every FLEET_LAYOUT_CHECK_INTERVAL), and the new watcher
+/// asks for a rescan when it is installed.
+#[test]
+fn a_complete_watcher_is_replaced_when_a_fleet_directory_appears() {
+    let (directory, _path, mut config) = watched_test_config();
+    let layer = directory.join("layer");
+    config
+        ._watcher
+        .as_mut()
+        .expect("the configuration watcher did not start")
+        .fleet_directories = vec![(layer.clone(), None)];
+    config.last_integrity_check = Instant::now();
+
+    // Unchanged, or not due: nothing is started.
+    config.fleet_check_at = Instant::now();
+    config.reload_if_changed();
+    assert!(config.watcher_update.is_none());
+    fs::create_dir(&layer).unwrap();
+    config.reload_if_changed();
+    assert!(config.watcher_update.is_none(), "checked before it was due");
+
+    config.fleet_check_at = Instant::now();
+    config.reload_if_changed();
+    assert!(
+        config.watcher_update.is_some(),
+        "no new watcher was started"
+    );
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    while config.watcher_update.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the new watcher was not installed"
+        );
+        config.last_integrity_check = Instant::now();
+        config.collect_watcher_update();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let installed = config._watcher.as_ref().expect("no watcher installed");
+    assert!(installed.complete);
+    assert!(!installed.layout_changed());
+    assert!(
+        config.watch_dirty.load(Ordering::Acquire),
+        "no rescan requested"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
 /// WX-1226F-01: after a library switch, an edit saved between the new
 /// library's load and its watcher attaching is applied when the watcher
 /// attaches, not at the next integrity poll.

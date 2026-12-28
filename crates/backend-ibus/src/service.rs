@@ -782,6 +782,10 @@ struct ConfigWatch {
     watcher: Option<notify::RecommendedWatcher>,
     recovery: WatcherRecovery,
     layers: LayerWatches,
+    /// The directory of the file a symlinked configuration resolves to,
+    /// when that is not the link's own directory: edits to the real file
+    /// produce events only there.
+    target: LayerWatches,
 }
 
 impl ConfigWatch {
@@ -798,13 +802,16 @@ impl ConfigWatch {
             woken,
             watcher,
             layers: LayerWatches::default(),
+            target: LayerWatches::default(),
         }
     }
 
     fn state(&self) -> ConfigWatcherState {
         match &self.watcher {
             None => ConfigWatcherState::Polling,
-            Some(_) if !self.layers.complete() => ConfigWatcherState::Partial,
+            Some(_) if !self.layers.complete() || !self.target.complete() => {
+                ConfigWatcherState::Partial
+            }
             Some(_) => ConfigWatcherState::Active,
         }
     }
@@ -826,11 +833,22 @@ impl ConfigWatch {
         }) {
             info!("IBus configuration watcher started; fallback polling stopped");
             self.layers = LayerWatches::default();
+            self.target = LayerWatches::default();
             attached = true;
         }
         if let (Some(watcher), Some(directories)) = (self.watcher.as_mut(), self.layer_directories)
         {
-            attached |= self.layers.update(watcher, directories(), now());
+            attached |= self
+                .layers
+                .update(watcher, directories(), RecursiveMode::Recursive, now());
+        }
+        if let Some(watcher) = self.watcher.as_mut() {
+            attached |= self.target.update(
+                watcher,
+                symlink_target_directory(&self.path),
+                RecursiveMode::NonRecursive,
+                now(),
+            );
         }
         if attached {
             self.dirty.store(false, Ordering::Release);
@@ -1279,7 +1297,10 @@ impl EngineObject {
 /// until it succeeds.
 #[derive(Default)]
 struct LayerWatches {
-    watched: HashSet<PathBuf>,
+    /// Each watched directory with the device and inode it had when the
+    /// watch was added: a directory removed and recreated at the same path
+    /// lost its inotify watch with the old inode.
+    watched: HashMap<PathBuf, (u64, u64)>,
     failed: HashSet<PathBuf>,
     retry_at: Option<Instant>,
 }
@@ -1293,26 +1314,42 @@ impl LayerWatches {
         &mut self,
         watcher: &mut impl Watcher,
         directories: impl IntoIterator<Item = PathBuf>,
+        mode: RecursiveMode,
         now: Instant,
     ) -> bool {
+        let directories: Vec<PathBuf> = directories.into_iter().collect();
         let retry_due = self.retry_at.is_none_or(|retry_at| now >= retry_at);
         let mut attached = false;
-        self.failed.retain(|directory| directory.is_dir());
+        self.failed
+            .retain(|directory| directory.is_dir() && directories.contains(directory));
+        self.watched.retain(|directory, identity| {
+            if directories.contains(directory) && directory_identity(directory) == Some(*identity) {
+                return true;
+            }
+            // Gone, replaced (its watch went with the old directory; a
+            // recreated one is watched again below) or no longer wanted (a
+            // re-pointed symlink's old target).
+            let _ = watcher.unwatch(directory);
+            false
+        });
         for directory in directories {
-            if self.watched.contains(&directory) || !directory.is_dir() {
+            if self.watched.contains_key(&directory) {
                 continue;
             }
+            let Some(identity) = directory_identity(&directory) else {
+                continue;
+            };
             let failed_before = self.failed.contains(&directory);
             if failed_before && !retry_due {
                 continue;
             }
-            match watcher.watch(&directory, RecursiveMode::Recursive) {
+            match watcher.watch(&directory, mode) {
                 Ok(()) => {
                     if failed_before {
                         info!(path = %directory.display(), "snippet layer directory is now watched");
                         self.failed.remove(&directory);
                     }
-                    self.watched.insert(directory);
+                    self.watched.insert(directory, identity);
                     attached = true;
                 }
                 Err(error) => {
@@ -1336,6 +1373,36 @@ impl LayerWatches {
     fn complete(&self) -> bool {
         self.failed.is_empty()
     }
+}
+
+/// The directory of the file `path` resolves to, if that differs from the
+/// directory `path` is in (compared resolved, so a symlinked parent
+/// directory is not watched twice).
+fn symlink_target_directory(path: &std::path::Path) -> Vec<PathBuf> {
+    let link_directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return Vec::new();
+    };
+    let Some(target_directory) = target.parent() else {
+        return Vec::new();
+    };
+    if std::fs::canonicalize(link_directory).is_ok_and(|resolved| resolved == target_directory) {
+        return Vec::new();
+    }
+    vec![target_directory.to_path_buf()]
+}
+
+/// The device and inode of `path` if it is a directory (following
+/// symlinks, as the watch does).
+fn directory_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Build and run the IBus engine process. The process owns a private bus name,
@@ -3193,39 +3260,79 @@ replacement = "signature"
         let mut layers = LayerWatches::default();
         let start = Instant::now();
 
-        assert!(layers.update(&mut watcher, directories(), start));
+        assert!(layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
         assert!(!layers.complete(), "one directory is not watched");
         assert_eq!(watcher.attempts, directories());
 
         // Not before the retry interval: no repeated attempts or warnings.
         let soon = start + WATCHER_RETRY_INTERVAL / 2;
-        assert!(!layers.update(&mut watcher, directories(), soon));
+        assert!(!layers.update(&mut watcher, directories(), RecursiveMode::Recursive, soon));
         assert_eq!(watcher.attempts.len(), 2);
 
         // Due, still refused: tried once more and rescheduled.
         let due = start + WATCHER_RETRY_INTERVAL;
-        assert!(!layers.update(&mut watcher, directories(), due));
+        assert!(!layers.update(&mut watcher, directories(), RecursiveMode::Recursive, due));
         assert_eq!(watcher.attempts.len(), 3);
-        assert!(!layers.update(&mut watcher, directories(), due));
+        assert!(!layers.update(&mut watcher, directories(), RecursiveMode::Recursive, due));
         assert_eq!(watcher.attempts.len(), 3);
 
         // Resources are back: the next due attempt attaches it.
         watcher.refuse.clear();
         let next = due + WATCHER_RETRY_INTERVAL;
-        assert!(layers.update(&mut watcher, directories(), next));
+        assert!(layers.update(&mut watcher, directories(), RecursiveMode::Recursive, next));
         assert!(layers.complete());
         assert_eq!(watcher.attempts.last(), Some(&pack));
-        assert!(!layers.update(&mut watcher, directories(), next + WATCHER_RETRY_INTERVAL));
+        assert!(!layers.update(
+            &mut watcher,
+            directories(),
+            RecursiveMode::Recursive,
+            next + WATCHER_RETRY_INTERVAL
+        ));
         assert_eq!(watcher.attempts.len(), 4);
 
         // A refused directory that is removed no longer makes it partial.
         let mut layers = LayerWatches::default();
         watcher.refuse.insert(pack.clone());
-        layers.update(&mut watcher, directories(), start);
+        layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start);
         assert!(!layers.complete());
         std::fs::remove_dir_all(&pack).unwrap();
-        layers.update(&mut watcher, directories(), start);
+        layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start);
         assert!(layers.complete());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A watched layer directory that is removed and recreated (a package
+    /// upgrade can do that) lost its inotify watch with the old inode, so
+    /// edits inside the new one waited for the 30 s check. It is watched
+    /// again, and the new watch asks for a rescan.
+    #[test]
+    fn a_recreated_layer_directory_is_watched_again() {
+        let root = temporary_directory("layer-recreated");
+        let pack = root.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let directories = || vec![pack.clone()];
+        let mut watcher = LimitedWatcher::default();
+        let mut layers = LayerWatches::default();
+        let start = Instant::now();
+
+        assert!(layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
+        assert!(!layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
+        assert_eq!(watcher.attempts.len(), 1);
+
+        // Keep the old inode alive so the new directory cannot reuse it.
+        let moved = root.join("pack.old");
+        std::fs::rename(&pack, &moved).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        assert!(layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
+        assert_eq!(watcher.attempts, vec![pack.clone(), pack.clone()]);
+        assert!(layers.complete());
+
+        // Removed for good: forgotten, so a later directory is watched.
+        std::fs::remove_dir_all(&pack).unwrap();
+        assert!(!layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
+        std::fs::create_dir_all(&pack).unwrap();
+        assert!(layers.update(&mut watcher, directories(), RecursiveMode::Recursive, start));
+        assert_eq!(watcher.attempts.len(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3255,6 +3362,109 @@ replacement = "signature"
         assert_eq!(watch.state(), ConfigWatcherState::Active);
         // Nothing more to attach: the loop then waits for events.
         assert!(!watch.attach(|| start + WATCHER_RETRY_INTERVAL * 2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Wait up to 5 s for a watch event to mark the configuration dirty.
+    fn becomes_dirty(watch: &ConfigWatch) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if watch.dirty.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Wait until the watcher has raised no event for 300 ms (at most 5 s),
+    /// so a negative check is not tripped by the trailing events (modify,
+    /// close-write) of an earlier write.
+    fn settles(watch: &ConfigWatch) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            if watch.dirty.swap(false, Ordering::AcqRel) {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(300) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A symlinked configuration (a dotfile manager's, say) was watched
+    /// only in the link's directory, so an edit to the real file produced
+    /// no event and waited for the 30 s check while the watcher read as
+    /// active. The real file's directory is watched too, and after the link
+    /// is re-pointed, the new one instead of the old.
+    #[test]
+    fn a_symlinked_configuration_is_watched_where_it_resolves() {
+        let root = temporary_directory("symlinked-config");
+        let (config, first, second) =
+            (root.join("config"), root.join("first"), root.join("second"));
+        for directory in [&config, &first, &second] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(first.join("expansions.toml"), "one").unwrap();
+        std::fs::write(second.join("expansions.toml"), "two").unwrap();
+        let path = config.join("expansions.toml");
+        std::os::unix::fs::symlink(first.join("expansions.toml"), &path).unwrap();
+
+        let start = Instant::now();
+        let mut watch = ConfigWatch::start(path.clone(), None, start);
+        assert!(
+            watch.attach(|| start),
+            "the target directory was not watched"
+        );
+        assert_eq!(watch.state(), ConfigWatcherState::Active);
+        assert!(!watch.attach(|| start));
+        std::thread::sleep(Duration::from_millis(100));
+        watch.dirty.store(false, Ordering::Release);
+
+        std::fs::write(first.join("expansions.toml"), "one edited").unwrap();
+        assert!(
+            becomes_dirty(&watch),
+            "an edit to the real file produced no event"
+        );
+
+        let staged = config.join("expansions.toml.new");
+        std::os::unix::fs::symlink(second.join("expansions.toml"), &staged).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        assert!(becomes_dirty(&watch), "the re-point produced no event");
+        assert!(
+            watch.attach(|| start),
+            "the new target directory was not watched"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        watch.dirty.store(false, Ordering::Release);
+
+        std::fs::write(second.join("expansions.toml"), "two edited").unwrap();
+        assert!(
+            becomes_dirty(&watch),
+            "an edit in the new target produced no event"
+        );
+        // The old target is no longer watched. The edit above can still be
+        // delivering events; wait for quiet first.
+        assert!(settles(&watch), "the watcher never went quiet");
+        std::fs::write(first.join("expansions.toml"), "stale").unwrap();
+        assert!(!becomes_dirty(&watch), "the old target is still watched");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A configuration in a directory reached through a symlinked parent is
+    /// not watched twice.
+    #[test]
+    fn a_configuration_in_its_own_directory_needs_no_target_watch() {
+        let root = temporary_directory("plain-config");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("expansions.toml"), "one").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("linked")).unwrap();
+        assert!(symlink_target_directory(&real.join("expansions.toml")).is_empty());
+        assert!(symlink_target_directory(&root.join("linked").join("expansions.toml")).is_empty());
+        assert!(symlink_target_directory(&root.join("missing.toml")).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
