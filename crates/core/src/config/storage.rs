@@ -272,7 +272,7 @@ fn real_exchange(parent_fd: &fs::File, from: &str, to: &str) -> Result<(), rusti
 /// the target is re-verified immediately before a plain rename. That narrows
 /// the window to the gap between two syscalls but cannot close it: an editor
 /// that does not take WayExpand's advisory lock and saves inside that gap is
-/// overwritten. `docs/CONFIGURATION.md` states this limit.
+/// overwritten. `docs/GUI.md` states this limit.
 #[cfg(target_os = "linux")]
 fn commit_if_unchanged(
     parent_fd: &fs::File,
