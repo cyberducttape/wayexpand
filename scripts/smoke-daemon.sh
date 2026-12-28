@@ -5,6 +5,10 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-smoke.XXXXXX")
 daemon_pid=
 config_path="$runtime_dir/expansions.toml"
+# Each wait polls every 0.1 s for up to 10 s. Two seconds was enough on an
+# idle machine but not always on a loaded CI runner, where the second daemon
+# start once missed it.
+wait_attempts=$(seq 100)
 
 cp "$project_dir/expansions.toml" "$config_path"
 chmod 0600 "$config_path"
@@ -21,7 +25,7 @@ trap cleanup EXIT INT TERM
 wait_for_config_state() {
     expected=$1
     status=
-    for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    for _attempt in $wait_attempts; do
         if status=$(XDG_RUNTIME_DIR="$runtime_dir" "$project_dir/target/debug/wayexpand" status 2>/dev/null) \
             && printf '%s\n' "$status" | grep -F "config_state=$expected" >/dev/null; then
             return 0
@@ -36,7 +40,7 @@ wait_for_status_field() {
     field=$1
     expected=$2
     status=
-    for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    for _attempt in $wait_attempts; do
         if status=$(XDG_RUNTIME_DIR="$runtime_dir" "$project_dir/target/debug/wayexpand" status 2>/dev/null) \
             && printf '%s\n' "$status" | grep -F "${field}=${expected}" >/dev/null; then
             return 0
@@ -55,7 +59,7 @@ WAYEXPAND_CONFIG="$config_path" \
 daemon_pid=$!
 
 status=
-for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for _attempt in $wait_attempts; do
     if status=$(XDG_RUNTIME_DIR="$runtime_dir" "$project_dir/target/debug/wayexpand" status 2>/dev/null); then
         case "$status" in
             *"source=stdin"*"backend=none"*"config_state=ok"*) break ;;
@@ -83,7 +87,7 @@ wait_for_status_field paused false
 
 wait_for_log() {
     pattern=$1
-    for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    for _attempt in $wait_attempts; do
         if grep -F "$pattern" "$runtime_dir/daemon.log" >/dev/null; then
             return 0
         fi
@@ -138,7 +142,7 @@ WAYEXPAND_CONFIG="$config_path" \
 daemon_pid=$!
 
 status=
-for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for _attempt in $wait_attempts; do
     if status=$(XDG_RUNTIME_DIR="$runtime_dir" "$project_dir/target/debug/wayexpand" status 2>/dev/null); then
         break
     fi
@@ -148,6 +152,7 @@ case "$status" in
     *"source=stdin"*"backend=none"*) ;;
     *)
         printf '%s\n' "daemon did not become ready before SIGTERM test" >&2
+        tail -n 20 "$runtime_dir/daemon-sigterm.log" >&2 || true
         exit 1
         ;;
 esac
