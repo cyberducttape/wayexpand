@@ -168,6 +168,9 @@ fn render_context(args: Vec<String>) -> Result<()> {
     if !expansion.enabled {
         usage_bail!("the selected snippet is disabled");
     }
+    if !config.group_enabled(&expansion.group) {
+        usage_bail!("the selected snippet's group is switched off");
+    }
     if !expansion.is_keyboard_matchable() {
         usage_bail!(
             "the selected entry is generate-only; render it with `wayexpand new {}`",
