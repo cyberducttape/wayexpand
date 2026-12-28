@@ -136,7 +136,7 @@ fn ensure_setup_configuration(path: &std::path::Path) -> Result<()> {
         // Another WayExpand window saved after setup loaded the just-created
         // empty file. Preserve that newer configuration; it is the user's
         // current setup and will be validated by its own writer.
-        Err(wayexpand_core::ConfigError::RevisionConflict) => {
+        Err(error) if error.is_revision_conflict() => {
             Config::load(path)?;
             Ok(())
         }

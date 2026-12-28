@@ -131,6 +131,19 @@ fn save_with_commit_ops(
             }
         };
         let temp_path = parent.join(&temp_name);
+        // The staged file's inode, read before anything can move it: after an
+        // exchange `temp_name` may hold another writer's file, which the
+        // cleanup below must never delete.
+        let staged_inode = match rustix::fs::fstat(&temp_fd) {
+            Ok(stat) => stat.st_ino,
+            Err(source) => {
+                let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+                return Err(ConfigError::Read {
+                    path: temp_path.display().to_string(),
+                    source: source.into(),
+                });
+            }
+        };
         let result = (|| -> Result<(), ConfigError> {
             let mut file = fs::File::from(temp_fd);
             file.write_all(serialized)
@@ -158,7 +171,7 @@ fn save_with_commit_ops(
                     &parent_fd,
                     &temp_name,
                     file_name,
-                    &file,
+                    staged_inode,
                     expected,
                     resolved,
                     CommitOps {
@@ -182,7 +195,15 @@ fn save_with_commit_ops(
             Ok(())
         })();
         if result.is_err() {
-            let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            let still_ours = rustix::fs::statat(
+                &parent_fd,
+                &temp_name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|stat| stat.st_ino == staged_inode);
+            if still_ours {
+                let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            }
         }
         return result;
     }
@@ -257,7 +278,7 @@ fn commit_if_unchanged(
     parent_fd: &fs::File,
     temp_name: &str,
     file_name: &str,
-    staged: &fs::File,
+    ours: u64,
     expected: &ConfigRevision,
     resolved: &Path,
     ops: CommitOps<'_>,
@@ -288,7 +309,6 @@ fn commit_if_unchanged(
     }
     // An external edit was displaced. Put it back once, if ours is still the
     // live file; otherwise a newer edit already replaced ours and stays.
-    let ours = rustix::fs::fstat(staged).map_err(io_error)?.st_ino;
     let inode_at = |name: &str| {
         statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
             .ok()
@@ -306,7 +326,10 @@ fn commit_if_unchanged(
         let _ = rustix::fs::unlinkat(parent_fd, temp_name, AtFlags::empty());
         return Err(ConfigError::RevisionConflict);
     }
-    let preserved = preserve_conflict(parent_fd, temp_name, file_name).map_err(io_error)?;
+    // If it cannot be moved to a conflict name, it stays where it is (the
+    // caller's cleanup deletes only our own file) and the error names that.
+    let preserved =
+        preserve_conflict(parent_fd, temp_name, file_name).unwrap_or_else(|_| temp_name.to_owned());
     let _ = parent_fd.sync_all();
     // Judged by inode, not by whether the swap back failed: it can fail
     // because the file was deleted or replaced meanwhile.
@@ -796,6 +819,67 @@ mod durability_tests {
         assert_eq!(fs::read_to_string(preserved).unwrap(), "A");
         assert_eq!(leftover_temporary_files(&root), Vec::<String>::new());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// If the displaced edit cannot be moved to a conflict name, it stays
+    /// where the exchange left it, the error names it, and the save's
+    /// cleanup (which deletes only its own staged file) leaves it alone.
+    #[test]
+    fn a_displaced_edit_that_cannot_be_moved_aside_is_left_in_place() {
+        let (root, revision) = race_fixture("preserve-fails", ORIGINAL);
+        // Occupy every conflict name this process could pick around now.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for seconds in now.saturating_sub(1)..now + 3 {
+            let base = format!("expansions.toml.conflict-{seconds}-{}", std::process::id());
+            fs::create_dir(root.join(&base)).unwrap();
+            for attempt in 1..64 {
+                fs::create_dir(root.join(format!("{base}-{attempt}"))).unwrap();
+            }
+        }
+        let error = commit_with(
+            &root,
+            &revision,
+            &mut || editor_save(&root, "A"),
+            &mut real_exchange,
+            &mut |point| {
+                if point == CommitPoint::BeforeRollback {
+                    editor_save(&root, "B");
+                }
+            },
+        )
+        .unwrap_err();
+        let ConfigError::RevisionConflictPreserved { preserved, .. } = &error else {
+            panic!("expected a preserved conflict, got {error:?}");
+        };
+        assert!(preserved.contains(".tmp."), "{preserved}");
+        assert_eq!(fs::read_to_string(preserved).unwrap(), "B");
+        assert_eq!(
+            fs::read_to_string(root.join("expansions.toml")).unwrap(),
+            "A"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_preserved_conflict_says_whether_this_save_was_applied() {
+        let error = |replaced_live| ConfigError::RevisionConflictPreserved {
+            path: "/home/user/.config/wayexpand/expansions.toml".into(),
+            preserved: "/home/user/.config/wayexpand/expansions.toml.conflict-1-2".into(),
+            replaced_live,
+        };
+        for (replaced_live, phrase) in [(true, "was applied"), (false, "was not applied")] {
+            let error = error(replaced_live);
+            assert!(error.safe_summary().contains(phrase));
+            assert!(error.to_string().contains(phrase));
+            assert!(error
+                .safe_summary()
+                .contains("expansions.toml.conflict-1-2"));
+            assert!(!error.safe_summary().contains("/home/user"));
+            assert!(error.is_revision_conflict());
+        }
     }
 
     #[test]

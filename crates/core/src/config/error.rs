@@ -22,7 +22,10 @@ pub enum ConfigError {
     /// Another writer's version of the configuration was displaced while
     /// saving and kept at `preserved`. When `replaced_live` is set, this
     /// save's text is live; otherwise the other writer's newest save is.
-    #[error("configuration {path} changed while saving; another version was kept at {preserved}")]
+    #[error(
+        "configuration {path} changed while saving; {} another version was kept at {preserved}",
+        if *replaced_live { "this save was applied, and" } else { "this save was not applied;" }
+    )]
     RevisionConflictPreserved {
         path: String,
         preserved: String,
@@ -206,14 +209,24 @@ impl ConfigError {
             Self::RevisionConflict => {
                 "configuration changed externally; reload before saving".into()
             }
-            Self::RevisionConflictPreserved { preserved, .. } => {
+            Self::RevisionConflictPreserved {
+                preserved,
+                replaced_live,
+                ..
+            } => {
                 let name = Path::new(preserved)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let applied = if *replaced_live {
+                    "this save was applied, but"
+                } else {
+                    "this save was not applied, and"
+                };
                 format!(
-                    "configuration changed externally while saving; another version was kept \
-                     as {name} beside it; reload, compare and merge it, then delete it"
+                    "configuration changed externally while saving; {applied} another \
+                     version was kept as {name} beside it; reload, compare and merge it, then \
+                     delete it"
                 )
             }
             Self::FormatPreservingEdit => {

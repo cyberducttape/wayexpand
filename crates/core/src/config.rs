@@ -1597,31 +1597,27 @@ impl Config {
             return Ok(loaded);
         }
         // An editor that saves while the migration commits makes it fail
-        // with a revision conflict (the editor's save wins). Retry on the
-        // newer file a few times; if editors keep racing it, load with the
-        // in-memory IDs below and let a later load migrate.
+        // with a plain revision conflict (the editor's save wins and nothing
+        // was kept aside). Retry on the newer file a few times; if editors
+        // keep racing it, return the conflict: falling back to the read-only
+        // in-memory IDs would record usage under IDs the eventual migration
+        // does not write. A conflict that kept a displaced version aside is
+        // returned at once, so its file is reported, never buried.
         let mut result = Self::persist_legacy_id_migration(path);
         for _ in 0..3 {
-            if !result
-                .as_ref()
-                .is_err_and(ConfigError::is_revision_conflict)
-            {
+            if !matches!(result, Err(ConfigError::RevisionConflict)) {
                 break;
             }
             result = Self::persist_legacy_id_migration(path);
         }
         match result {
-            Err(error) if error.is_unwritable_target() || error.is_revision_conflict() => {
+            Err(error) if error.is_unwritable_target() => {
                 let canonical_path =
                     fs::canonicalize(path).map_err(|source| ConfigError::Read {
                         path: path.display().to_string(),
                         source,
                     })?;
-                let mut loaded = if error.is_revision_conflict() {
-                    Self::load_versioned_once(&canonical_path)?
-                } else {
-                    loaded
-                };
+                let mut loaded = loaded;
                 if assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path)
                 {
                     loaded.config.validate()?;

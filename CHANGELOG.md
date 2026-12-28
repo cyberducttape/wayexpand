@@ -10,9 +10,9 @@ All notable changes to WayExpand are documented here.
   and deleted the version left over; a newer editor save could be lost that
   way. WayExpand now swaps back at most once, deletes only its own file, and
   keeps any other displaced version as `expansions.toml.conflict-*` beside
-  the configuration, naming it in the error. A daemon reload whose
-  legacy-ID migration races an editor retries on the newer file instead of
-  failing.
+  the configuration, naming it in the error and saying whether this save
+  was applied. A daemon reload whose legacy-ID migration races an editor
+  retries on the newer file a few times before reporting the conflict.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,
