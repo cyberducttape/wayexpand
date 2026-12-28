@@ -921,9 +921,18 @@ pub(crate) fn connect_cancelled_on_stop<T>(
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let result = connect(cancellation);
-        finished.store(true, Ordering::Release);
-        result
+        // Marks the connection finished on return and while unwinding: if
+        // `connect` panicked without it, the watcher would loop until an
+        // external stop and `scope` would wait for it forever instead of
+        // resuming the panic (WX-1228-05).
+        struct Finished<'a>(&'a AtomicBool);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _finished = Finished(finished);
+        connect(cancellation)
     })
 }
 
@@ -1076,6 +1085,32 @@ pub fn connect_output_with_retry(
 mod tests {
     use super::*;
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    /// WX-1228-05: a panic inside the connection must end the operation
+    /// with the original payload, without an external stop request. Before
+    /// the completion guard, the watcher kept looping and `scope` waited
+    /// for it forever.
+    #[test]
+    fn a_panicking_startup_connection_ends_without_a_stop_request() {
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                connect_cancelled_on_stop(&stop, |_| -> () {
+                    std::panic::panic_any("connection exploded")
+                })
+            }));
+            let _ = done.send(result);
+        });
+        let result = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the panicking connection never returned: the watcher kept the scope open");
+        let payload = result.expect_err("the panic was swallowed");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("connection exploded")
+        );
+    }
 
     #[test]
     fn a_startup_connection_is_cancelled_when_the_daemon_is_asked_to_stop() {
