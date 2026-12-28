@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The action broker rejects more code-injecting environment names in
+  `server_env` and `client_forward_env` unless `allow_dangerous_env` is
+  set. The list named `LD_PRELOAD` and `LD_LIBRARY_PATH` but not
+  `LD_AUDIT`, which loads code the same way, nor exported shell functions
+  (`BASH_FUNC_*`), `SHELLOPTS`, `GCONV_PATH` or the option variables of
+  Perl, Node.js, Java and Git. A configuration that forwards one of these
+  now fails to load; add `allow_dangerous_env = true` to that action if
+  it is intended.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

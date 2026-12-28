@@ -451,18 +451,46 @@ fn is_interpreter_basename(basename: &str) -> bool {
     )
 }
 
+/// Names that make a program load or run code its configuration did not
+/// name: dynamic-loader settings (every `LD_*`, including `LD_AUDIT`),
+/// exported shell functions (`BASH_FUNC_*`), and interpreter start-up,
+/// module-path and option variables.
 fn is_dangerous_environment_name(name: &str) -> bool {
-    matches!(
-        name,
-        "LD_PRELOAD"
-            | "LD_LIBRARY_PATH"
-            | "PYTHONPATH"
-            | "PERL5LIB"
-            | "RUBYOPT"
-            | "BASH_ENV"
-            | "ENV"
-            | "PATH"
-    )
+    name.starts_with("LD_")
+        || name.starts_with("BASH_FUNC_")
+        || matches!(
+            name,
+            "PATH"
+                | "IFS"
+                | "BASH_ENV"
+                | "ENV"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PS4"
+                | "GCONV_PATH"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+                | "PYTHONSTARTUP"
+                | "PYTHONUSERBASE"
+                | "PERL5LIB"
+                | "PERLLIB"
+                | "PERL5OPT"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "LUA_INIT"
+                | "LUA_PATH"
+                | "LUA_CPATH"
+                | "TCLLIBPATH"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "CLASSPATH"
+                | "GIT_EXEC_PATH"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+        )
 }
 
 /// Complete broker configuration.
@@ -1038,6 +1066,35 @@ mod tests {
         assert!(config.validate().is_err());
         config.allow_dangerous_env = true;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn loader_shell_and_interpreter_injection_names_are_dangerous() {
+        for name in [
+            "LD_AUDIT",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_FUNC_echo%%",
+            "SHELLOPTS",
+            "GCONV_PATH",
+            "PYTHONHOME",
+            "PERL5OPT",
+            "NODE_OPTIONS",
+            "JAVA_TOOL_OPTIONS",
+            "GIT_CONFIG_COUNT",
+        ] {
+            assert!(is_dangerous_environment_name(name), "{name}");
+        }
+        for name in [
+            "HOME",
+            "LANG",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "OLD_PWD",
+            "XLD_X",
+        ] {
+            assert!(!is_dangerous_environment_name(name), "{name}");
+        }
     }
 
     #[test]
