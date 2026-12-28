@@ -870,6 +870,18 @@ async fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The system temporary directory, or `/tmp` when that path is too long to
+    /// hold a test's directory name and a Unix socket file name under the
+    /// kernel's 108-byte `sun_path` limit. For tests that create sockets: with a
+    /// long `TMPDIR` they failed with "path must be shorter than SUN_LEN".
+    fn short_temp_dir() -> std::path::PathBuf {
+        let base = std::env::temp_dir();
+        if base.as_os_str().len() <= 40 {
+            base
+        } else {
+            std::path::PathBuf::from("/tmp")
+        }
+    }
     use super::*;
 
     #[test]
@@ -976,7 +988,7 @@ mod tests {
         };
 
         for iteration in 0..24 {
-            let root = std::env::temp_dir().join(format!(
+            let root = short_temp_dir().join(format!(
                 "wayexpand-broker-io-shutdown-{}-{iteration}",
                 std::process::id()
             ));
@@ -1047,7 +1059,7 @@ mod tests {
 
     #[test]
     fn broker_health_is_published_atomically_with_private_permissions() {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = short_temp_dir().join(format!(
             "wayexpand-broker-health-test-{}-{}",
             std::process::id(),
             HEALTH_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)

@@ -1669,7 +1669,8 @@ mod tests {
             Some(std::path::PathBuf::from("/run/user/1/eis-0"))
         );
 
-        let directory = std::env::temp_dir().join(format!("wx-eis-probe-{}", std::process::id()));
+        let directory =
+            crate::short_temp_dir().join(format!("wx-eis-probe-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let socket = directory.join("eis-0");
         let _ = std::fs::remove_file(&socket);

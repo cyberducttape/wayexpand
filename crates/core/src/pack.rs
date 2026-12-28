@@ -1740,7 +1740,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let unique = TEST_PACK_ID.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        crate::short_temp_dir().join(format!(
             "wayexpand-pack-{}-{nonce}-{unique}",
             std::process::id()
         ))

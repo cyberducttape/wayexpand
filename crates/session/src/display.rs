@@ -163,7 +163,8 @@ mod tests {
 
     #[test]
     fn the_kernel_names_the_process_serving_a_socket() {
-        let directory = std::env::temp_dir().join(format!("wx-display-{}", std::process::id()));
+        let directory =
+            wayexpand_core::short_temp_dir().join(format!("wx-display-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let socket = directory.join("wayland-test");
         let _ = std::fs::remove_file(&socket);
