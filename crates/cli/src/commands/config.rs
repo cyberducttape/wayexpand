@@ -1208,15 +1208,26 @@ pub(crate) fn install_local_pack(
     // An error the library already has without the pack is not the pack's
     // fault and does not block it; only a new or different error does.
     let id = inspection.manifest.id.clone();
-    let existing = library_check(None).err().map(|error| format!("{error:#}"));
-    let unchanged_or_ok = |result: Result<()>| match (result, &existing) {
-        (Ok(()), _) => Ok(()),
-        (Err(error), Some(existing)) if format!("{error:#}") == *existing => Ok(()),
-        (Err(error), _) => Err(error),
+    let path = default_config_path();
+    let policy = load_policy()?;
+    let current = wayexpand_core::EffectiveLibrary::load_with_policy(&path, &policy);
+    let regresses = |candidate| match wayexpand_core::candidate_regresses(&current, candidate) {
+        None => Ok(()),
+        Some(error) => Err(config_error(error.safe_summary())),
     };
     let checks = PackLibraryChecks {
-        candidate: &|staged: &Path| unchanged_or_ok(library_check(Some((&id, staged)))),
-        activated: &|| unchanged_or_ok(library_check(None)),
+        candidate: &|staged: &Path| {
+            regresses(wayexpand_core::EffectiveLibrary::load_candidate(
+                &path,
+                &policy,
+                &wayexpand_core::Candidate::staged_pack(&id, staged),
+            ))
+        },
+        activated: &|| {
+            regresses(wayexpand_core::EffectiveLibrary::load_with_policy(
+                &path, &policy,
+            ))
+        },
     };
     install_local_pack_at(
         source,
@@ -1228,39 +1239,6 @@ pub(crate) fn install_local_pack(
         &checks,
         &PackFsOps::REAL,
     )
-}
-
-/// Load the default configuration with every layer, as the daemon does,
-/// without writing anything (no legacy-ID migration), optionally with the
-/// installed pack `id` replaced by a staged candidate directory.
-fn library_check(candidate: Option<(&str, &Path)>) -> Result<()> {
-    let path = default_config_path();
-    let policy = load_policy()?;
-    let loaded = Config::load_read_only(&path).map_err(|error| config_load_error(&path, error))?;
-    let base_source = loaded.source().to_owned();
-    let fleet = match candidate {
-        Some((id, staged)) => FleetConfig::load_standard_candidate(
-            loaded.config,
-            &base_source,
-            &policy,
-            &wayexpand_core::CandidateLayers {
-                user: None,
-                pack: Some((id, staged)),
-            },
-        ),
-        None => FleetConfig::load_standard_with_base_source_and_policy(
-            loaded.config,
-            &base_source,
-            &policy,
-        ),
-    };
-    let mut config = fleet
-        .map_err(|error| config_error(error.safe_summary()))?
-        .config;
-    config
-        .apply_administrator_policy(&policy)
-        .map_err(|error| config_error(error.safe_summary()))?;
-    Ok(())
 }
 
 /// The effective-library checks an install runs: on the staged candidate
