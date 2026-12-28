@@ -691,7 +691,7 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
         crate::recovery::CopyStart::Backpressure => {
             return ControlCopy::Failed(
                 id,
-                "earlier copies of this text are still stopping; try again in a moment",
+                "earlier copies are still stopping; try again in a moment",
             )
         }
     };

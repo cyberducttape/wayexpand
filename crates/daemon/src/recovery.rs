@@ -44,6 +44,16 @@ pub(crate) const MAX_RETIRED_PER_ITEM: usize = 4;
 /// How many unconfirmed withdrawals the store keeps watching.
 const MAX_UNCONFIRMED: usize = 32;
 
+/// How many copy sessions, store-wide, may still be running before any new
+/// copy is refused with backpressure (WX-1227-09). The per-item limit alone
+/// does not bound the store: evicting or expiring an item moves its stalled
+/// sessions to the sweeper, and each new item could stall more, until the
+/// watch list overflowed and stopped tracking the oldest. A new session
+/// starts only below this limit, so at most this many are ever alive and
+/// every one of them fits in the watch list.
+pub(crate) const MAX_LIVE_SESSIONS: usize = 24;
+const _: () = assert!(MAX_LIVE_SESSIONS <= MAX_UNCONFIRMED);
+
 /// This daemon run's recovery instance: random, never reused by a later
 /// run. Item IDs start again at 1 after a restart, so a client that shows
 /// items sends this back with its copy or discard and is refused, instead
@@ -315,6 +325,20 @@ impl Store {
     /// Copies of texts that are no longer held: cancelled now, while the
     /// text is dropped (cancelling never blocks), and handed to the sweeper
     /// only to wait for them to confirm stopping.
+    /// Copy sessions that have not been seen to end, wherever the store
+    /// keeps them: on items (pending, unconfirmed or retired), queued for
+    /// withdrawal, being withdrawn, or watched after an unconfirmed one.
+    fn live_sessions(&self) -> usize {
+        self.items
+            .iter()
+            .flat_map(Item::pending_tickets)
+            .chain(self.to_withdraw.iter().cloned())
+            .chain(self.in_flight.iter().cloned())
+            .chain(self.unconfirmed.iter().cloned())
+            .filter(|ticket| !ticket.is_done())
+            .count()
+    }
+
     fn retire(&mut self, tickets: impl IntoIterator<Item = CopyTicket>) {
         for ticket in tickets {
             crate::clipboard::cancel_copy(&ticket);
@@ -633,8 +657,9 @@ pub(crate) enum CopyStart {
     AlreadyPending(u64),
     /// The item no longer holds that text.
     Gone,
-    /// Too many earlier copies of this item are still stopping (see
-    /// [`MAX_RETIRED_PER_ITEM`]); nothing was started or cancelled.
+    /// Too many earlier copies of this item, or of all items, are still
+    /// stopping (see [`MAX_RETIRED_PER_ITEM`] and [`MAX_LIVE_SESSIONS`]);
+    /// nothing was started or cancelled.
     Backpressure,
 }
 
@@ -644,6 +669,7 @@ pub(crate) enum CopyStart {
 pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
     let mut store = store();
     let next = store.next_op.wrapping_add(1).max(1);
+    let saturated = store.live_sessions() >= MAX_LIVE_SESSIONS;
     let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
         return CopyStart::Gone;
     };
@@ -659,14 +685,18 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
         // that one first (cancelling never blocks), and keep its ticket
         // until it is known to have stopped, so it is never lost track of.
         CopyState::Unconfirmed { ticket, .. } => {
-            if stopping >= MAX_RETIRED_PER_ITEM {
+            if saturated || stopping >= MAX_RETIRED_PER_ITEM {
                 return CopyStart::Backpressure;
             }
             let ticket = ticket.clone();
             crate::clipboard::cancel_copy(&ticket);
             item.retired.push(ticket);
         }
-        CopyState::Idle | CopyState::Failed { .. } => {}
+        CopyState::Idle | CopyState::Failed { .. } => {
+            if saturated {
+                return CopyStart::Backpressure;
+            }
+        }
     }
     *item.copy_state_mut(part) = CopyState::Pending {
         op: next,
@@ -1568,6 +1598,51 @@ mod tests {
         for session in &sessions {
             session.finish_for_test();
         }
+        clear_for_test();
+    }
+    // WX-1227-09: stalled sessions moved off evicted items still count, so
+    // repeated eviction cannot grow the store past MAX_LIVE_SESSIONS, and
+    // the watch list never has to stop tracking one.
+    #[test]
+    fn stalled_sessions_of_evicted_items_bound_new_copies_store_wide() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let mut sessions = Vec::new();
+        let mut refused = false;
+        for _ in 0..(MAX_LIVE_SESSIONS * 2) {
+            let id = record("interrupted", text("secret"), text(";t"), Instant::now()).unwrap();
+            let mut started = false;
+            for part in [Part::Snippet, Part::Trigger] {
+                let ticket = ticket();
+                match begin_copy(id, part, ticket.clone()) {
+                    CopyStart::Started(_) => {
+                        started = true;
+                        sessions.push(ticket);
+                    }
+                    CopyStart::Backpressure => refused = true,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            if !started {
+                break;
+            }
+        }
+        assert!(refused, "new copies must be refused once the store is full");
+        let store_view = store();
+        assert!(store_view.live_sessions() <= MAX_LIVE_SESSIONS);
+        assert_eq!(store_view.unconfirmed_untracked_total, 0);
+        drop(store_view);
+        assert!(sessions.len() <= MAX_LIVE_SESSIONS);
+
+        // As soon as stalled sessions end, copies start again.
+        for session in &sessions {
+            session.finish_for_test();
+        }
+        let id = record("interrupted", text("secret"), None, Instant::now()).unwrap();
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, ticket()),
+            CopyStart::Started(_)
+        ));
         clear_for_test();
     }
 }
