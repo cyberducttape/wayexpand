@@ -730,11 +730,9 @@ mod tests {
 
     #[test]
     fn sends_command_and_reads_response() {
-        let socket = std::env::temp_dir().join(format!(
-            "wayexpand-daemon-client-{}-{}.sock",
-            std::process::id(),
-            thread::current().name().unwrap_or("test")
-        ));
+        // Short: the full test-thread name made the path exceed the 108-byte
+        // Unix socket limit under any TMPDIR longer than /tmp.
+        let socket = std::env::temp_dir().join(format!("wx-dc-{}.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind test socket");
         let server = thread::spawn(move || {

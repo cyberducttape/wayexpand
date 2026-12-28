@@ -37,6 +37,13 @@ CONCURRENCY_ROOTS = (
     "crates/backend-selection",
     "crates/session",
     "crates/backend-gnome-window",
+    # Window trackers and X11 run on their own threads and reach the
+    # daemon's focus handling through backend-selection (WE-1211-51).
+    "crates/backend-kwin-window",
+    "crates/backend-ipc-window",
+    "crates/backend-cosmic-window",
+    "crates/backend-toplevel-window",
+    "crates/backend-x11",
     "crates/cli",
     "crates/gui",
     "crates/ui",
@@ -68,6 +75,11 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
     if full or any(is_workflow_or_classifier(path) for path in changed):
         return {name: True for name in OUTPUT_NAMES}
 
+    shared_desktop = ("crates/core", "crates/daemon", "crates/backend-selection", "crates/session")
+    # A workspace dependency or toolchain change can affect every desktop,
+    # so it runs every desktop lane (WE-1211-52, WX-1227-07). Shared Cargo
+    # build configuration counts too, should it ever be committed.
+    root_dependencies = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"}
     integration = any(
         under(
             path,
@@ -85,11 +97,11 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
             "tests",
             "udev",
         )
-        or path in {"Cargo.toml", "Cargo.lock", "PKGBUILD", "wayexpand.spec"}
+        or path in root_dependencies
+        or path in {"PKGBUILD", "wayexpand.spec"}
         for path in changed
     )
 
-    shared_desktop = ("crates/core", "crates/daemon", "crates/backend-selection", "crates/session")
     # Scenarios and harness helpers shared by every compositor suite.
     shared_e2e = {"scripts/e2e-lib.sh", "scripts/e2e-required-scenarios.txt"}
     kwin = any(
@@ -99,6 +111,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path in shared_e2e
         or path.startswith("scripts/test-kwin")
         or path.startswith("scripts/kwin-e2e")
+        or path in root_dependencies
         for path in changed
     )
     sway = any(
@@ -115,6 +128,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path in shared_e2e
         or path.startswith("scripts/test-sway")
         or path.startswith("scripts/sway-e2e")
+        or path in root_dependencies
         for path in changed
     )
     ibus = any(
@@ -123,21 +137,24 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path == "desktop/wayexpand-ibus.xml"
         or path.startswith("scripts/test-ibus")
         or path.startswith("scripts/test-gnome")
+        or path in root_dependencies
         for path in changed
     )
     gnome_extension = any(
         under(path, "gnome-extension", "crates/backend-gnome-window", "crates/cli", "crates/gui")
         or path.startswith("scripts/test-gnome")
+        or path in root_dependencies
         for path in changed
     )
     x11 = any(
         under(path, *shared_desktop, "crates/backend-x11", "crates/e2e")
         or path in shared_e2e
         or path in {"scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
+        or path in root_dependencies
         for path in changed
     )
     concurrency = any(
-        under(path, *CONCURRENCY_ROOTS) or path in CONCURRENCY_SCRIPTS or path in {"Cargo.toml", "Cargo.lock"}
+        under(path, *CONCURRENCY_ROOTS) or path in CONCURRENCY_SCRIPTS or path in root_dependencies
         for path in changed
     )
     return {
