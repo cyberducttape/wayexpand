@@ -4,6 +4,19 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand pack install` checks the library a pack would produce, with the
+  staged copy in place of the installed one, before activating it, so a pack
+  that breaks the library is never visible to the daemon or IBus engine. If
+  a layer changes meanwhile and the check after activation fails, the
+  previous version is restored before the rejected copy is deleted, and a
+  failed restore, deactivation or directory sync is reported with where each
+  copy is and how to recover, instead of being ignored. The check no longer
+  writes the configuration (it used a migrating load).
+- `wayexpand pack install` (and pack update, rollback and lock sync) now
+  checks that the combined library still loads with the new pack, and undoes
+  the install if it doesn't, restoring a replaced version. A pack whose
+  trigger or hotkey clashed with another layer used to install successfully
+  and then stop the daemon from starting.
 - `wayexpand ibus status` (and the doctor's IBus chain) reports the
   `compatibility_mode` the engine actually uses, resolved across snippet
   layers and organization policy. A mode set in `snippets.d` or the
