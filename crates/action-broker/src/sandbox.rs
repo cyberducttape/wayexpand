@@ -42,7 +42,14 @@ pub(crate) fn prepare(
         _ => ABI::V9,
     };
     let all_rights = AccessFs::from_all(abi);
-    let read_rights = AccessFs::from_read(abi);
+    // Landlock ABI 9 and later also mediate connecting to named Unix
+    // sockets (`ResolveUnix`). Handling every right the kernel offers while
+    // granting that one nowhere refused every such connection there, unlike
+    // older kernels and unlike `deny_network`'s documented AF_UNIX access
+    // to local proxies and services. A path the action may read also lets
+    // it connect to sockets beneath it; the rest of the filesystem stays
+    // closed. The intersection drops the right on kernels without it.
+    let read_rights = AccessFs::from_read(abi) | (all_rights & AccessFs::ResolveUnix);
     let write_rights = AccessFs::from_write(abi) & !AccessFs::IoctlDev & !AccessFs::ResolveUnix;
 
     let ruleset = Ruleset::default()
@@ -341,6 +348,21 @@ mod tests {
         let mut proxy_response = [0; 4];
         std::io::Read::read_exact(&mut proxy, &mut proxy_response).unwrap();
         assert_eq!(&proxy_response, b"pong");
+        // A socket outside the read paths: refused where Landlock mediates
+        // Unix socket connections (ABI 9 and later), reachable otherwise.
+        let outside = std::env::var("WAYEXPAND_TEST_OUTSIDE_SOCKET")
+            .expect("the outside socket should be explicitly forwarded");
+        let outside_refused = std::env::var("WAYEXPAND_TEST_OUTSIDE_REFUSED").as_deref() == Ok("1");
+        match std::os::unix::net::UnixStream::connect(&outside) {
+            Ok(_) => assert!(
+                !outside_refused,
+                "a socket outside the read paths was reachable"
+            ),
+            Err(error) => {
+                assert!(outside_refused, "outside socket refused: {error}");
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        }
         let io_uring = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_setup,

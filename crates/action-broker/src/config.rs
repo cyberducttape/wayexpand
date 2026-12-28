@@ -182,6 +182,9 @@ pub struct ActionSandbox {
     /// Deny direct creation of IP, packet, and netlink sockets in this action.
     /// AF_UNIX remains available for local IPC, including connections to
     /// local proxies or services that may themselves have network access.
+    /// On kernels whose Landlock mediates connections to named Unix sockets
+    /// (ABI 9 and later), a sandboxed action connects only to sockets under
+    /// its read paths, including the compatible profile's runtime paths.
     /// This is not a no-egress guarantee. The packaged broker service also
     /// blocks direct IP networking; strict egress isolation requires a
     /// separately isolated network namespace.

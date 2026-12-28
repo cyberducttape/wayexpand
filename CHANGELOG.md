@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Sandboxed broker actions can reach local Unix sockets again on recent
+  kernels. On a kernel whose Landlock mediates connections to named Unix
+  sockets (Landlock ABI 9 and later), the sandbox handled that right but
+  granted it nowhere, so every such connection was refused, contrary to
+  `deny_network`'s documented local `AF_UNIX` access. A read path now also
+  allows connecting to sockets beneath it; sockets elsewhere stay refused.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
