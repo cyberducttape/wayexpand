@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Espanso import no longer fails a whole file over one `random` or
+  `choice` variable that WayExpand's templates cannot hold. A `random`
+  with a single choice now imports as that text. A `random` with more
+  than 32 choices, or a list with an empty value, leaves just that
+  snippet out and says why. Before, the import stopped with an error
+  about template text the user never wrote.
+- Espanso import also leaves out, on their own, matches whose converted
+  replacement WayExpand cannot parse (for example `{{{v}}`, which Espanso
+  reads as a literal `{` before `{{v}}`), and nested matches that include
+  a snippet with a cursor marker. A nested match is now also left out when
+  the match it includes was itself left out; before, such a chain failed
+  the whole import.
+- An Espanso import that is still invalid (for example, snippets that
+  include each other in a cycle) reports the problem without quoting
+  snippet text, and no longer repeats the same message three times.
+  A malformed Espanso YAML file is reported by line and column only;
+  before, the error printed the surrounding lines of the file twice.
+- AutoKey import reports a phrase it cannot import, and an invalid
+  result, by the configuration error's safe summary instead of quoting
+  the phrase.
 - Stopping the daemon while the remote-desktop portal's consent dialog is
   open at startup now cancels the portal request at once. Before, the
   daemon waited up to 30 s for the portal, so systemd's stop timeout

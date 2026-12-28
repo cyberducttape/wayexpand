@@ -129,13 +129,20 @@ pub(super) fn convert_espanso_variables<'a>(
                     ));
                 };
                 let values = option_strings(choices, &variable.name)?;
-                if values.is_empty() || values.len() > 64 {
-                    return Err(format!(
-                        "random variable `{}` needs between 1 and 64 string values",
-                        variable.name
-                    ));
+                // `{{random:...}}` takes 2 to 32 options; a single choice
+                // is always that value, so it becomes plain text.
+                match values.as_slice() {
+                    [only] => escape_template_literal(only),
+                    _ if (2..=32).contains(&values.len()) => {
+                        format!("{{{{random:{}}}}}", values.join("|"))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "random variable `{}` needs between 1 and 32 string values",
+                            variable.name
+                        ))
+                    }
                 }
-                format!("{{{{random:{}}}}}", values.join("|"))
             }
             "match" => {
                 let trigger = variable.params.trigger.as_deref().ok_or_else(|| {
@@ -190,7 +197,8 @@ fn option_strings(options: &[EspansoOption], name: &str) -> Result<Vec<String>, 
         })
         .collect::<Result<Vec<_>, _>>()?;
     if values.iter().any(|value| {
-        value.trim() != value
+        value.is_empty()
+            || value.trim() != value
             || value.contains(['|', ';'])
             || value.contains("{{")
             || value.contains("}}")
