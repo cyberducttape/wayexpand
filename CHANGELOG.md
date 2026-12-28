@@ -13,6 +13,9 @@ All notable changes to WayExpand are documented here.
   creates it. Both now notice the directory and watch it. Likewise, when a
   symlinked library is re-pointed into another directory (by a dotfile
   manager, say), the daemon now watches the new directory, not the old one.
+  The IBus engine watched only the symlink's own directory, so an edit to
+  the real file waited up to 30 s while its watcher read as active; it now
+  watches the real file's directory too, following a re-point.
 
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
