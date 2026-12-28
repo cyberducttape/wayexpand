@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal paste no longer reports a delivered expansion as "may have
+  partially applied" when the terminal reads the clipboard before the
+  post-dispatch barrier. A dispatch-window read now counts as the paste
+  only when the clipboard manager already declined the offer (it read
+  KDE's secret hint, and no text, before the paste key) and no other read
+  came first; every other case stays unattributed.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
