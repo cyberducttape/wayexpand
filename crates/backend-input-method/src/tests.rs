@@ -3458,3 +3458,27 @@ fn early_emergency_bypass_bounds_burst_and_boundary_discard_is_counted() {
     tap(&mut state, &output, 48);
     assert_eq!(output.commits.borrow().concat(), "b");
 }
+
+/// A configured chord naming Return, KP_Enter or Escape by its keysym must
+/// equal the chord this backend reports for that key.
+#[test]
+fn configured_keysym_names_match_captured_chords() {
+    let state = default_state();
+    for (keysym, configured) in [
+        ("Return", "Return"),
+        ("Return", "Enter"),
+        ("KP_Enter", "KP_Enter"),
+        ("Escape", "Escape"),
+        ("Escape", "Esc"),
+        ("Tab", "Tab"),
+        ("F5", "F5"),
+    ] {
+        let key = evdev_key_for_keysym(&state, keysym).expect("key in default keymap");
+        let captured = key_chord(&state, key).expect("captured chord");
+        assert_eq!(
+            KeyChord::parse(configured).unwrap(),
+            captured,
+            "{configured} vs captured {keysym}"
+        );
+    }
+}
