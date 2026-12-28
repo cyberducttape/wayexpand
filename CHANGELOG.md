@@ -8,6 +8,11 @@ All notable changes to WayExpand are documented here.
   highest layer's list replacing the others. A pack that declared its own
   `{{env:NAME}}` name, installed alongside a user `template_env`, made the
   whole layered configuration fail to load.
+- The layered library is validated with the settings every layer resolves
+  to. When the primary configuration was added on top, only its own settings
+  were used, so any pack relying on its own `template_env` or
+  `allow_clipboard` made the whole library fail to load, even when the user
+  had set neither.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

@@ -911,6 +911,12 @@ impl FleetConfig {
         // used by portable-library validation. This preserves stable-ID layer
         // updates instead of appending duplicate IDs and then rejecting them
         // during Config::validate().
+        // Validate against the settings every layer resolved to, not the
+        // base file's alone: a pack's own `template_env` or `allow_clipboard`
+        // otherwise made its `{{env:...}}` or `{{clipboard}}` snippets
+        // invalid, and the whole library failed to load.
+        let mut base = base;
+        base.settings = fleet_settings.clone();
         let mut merger = ConfigMerger::new();
         merger.add_config(
             base,
@@ -2297,6 +2303,18 @@ disable_commands = true
             fleet.effective_settings_sources["template_env"].layer,
             "user"
         );
+
+        // The daemon adds the primary configuration on top. Its own settings
+        // must not hide the layers' when the combined library is validated.
+        let base: Config = toml::from_str(
+            "[settings]\nallow_clipboard = false\n\n[[expansion]]\ntrigger=';base'\nreplacement='plain'\n",
+        )
+        .unwrap();
+        let combined =
+            FleetConfig::apply_base_and_policy(fleet, base, &OrganizationPolicy::default())
+                .unwrap();
+        assert_eq!(combined.config.expansion.len(), 3);
+        assert_eq!(combined.config.settings.template_env, ["HOME", "USER"]);
     }
 
     #[test]
