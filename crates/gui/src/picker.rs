@@ -4387,6 +4387,13 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
         #[test]
         fn snippets_in_a_switched_off_group_are_hidden_and_not_copyable() {
             let directory = tempfile::tempdir().unwrap();
+            // The loader refuses a group-writable parent; don't depend on
+            // the umask the tests run under.
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
             let path = directory.path().join("expansions.toml");
             std::fs::write(
                 &path,
