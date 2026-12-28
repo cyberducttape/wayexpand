@@ -5645,6 +5645,14 @@ fn explicit_insert_by_trigger_follows_the_typed_expansion_safety_rules() {
         trigger = ";off"
         replacement = "disabled"
         enabled = false
+
+        [[expansion]]
+        trigger = ";work"
+        replacement = "in a switched-off group"
+        group = "work"
+
+        [settings]
+        disabled_groups = ["work"]
         "#,
     )
     .unwrap();
@@ -5658,6 +5666,7 @@ fn explicit_insert_by_trigger_follows_the_typed_expansion_safety_rules() {
     assert!(!result.undoable && !result.command_backed);
 
     assert_eq!(engine.prepare_insert(";off"), Err(InsertError::NotFound));
+    assert_eq!(engine.prepare_insert(";work"), Err(InsertError::NotFound));
     assert_eq!(engine.prepare_insert("missing"), Err(InsertError::NotFound));
     assert_eq!(
         engine.prepare_insert(";cmd"),
