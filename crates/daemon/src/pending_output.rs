@@ -2502,6 +2502,63 @@ mod tests {
         }
     }
 
+    /// WX-1228-16: a picker insert that fails with an uncertain outcome may
+    /// have partly reached the application, so the previous expansion's
+    /// undo record must not survive, even when the failure is not retryable
+    /// (no reconnect, no end-of-input). A clean refusal keeps the record.
+    #[test]
+    fn an_uncertain_insert_clears_the_previous_undo_record() {
+        let mut harness = Harness::new(false);
+        let config = wayexpand_core::Config::parse(
+            "[settings]\nundo_chord = \"Ctrl+Z\"\n[[expansion]]\ntrigger = \":x\"\nreplacement = \"value\"\n",
+        )
+        .unwrap();
+        harness.daemon.config.engine = ExpansionEngine::new(config).unwrap();
+        let chord = wayexpand_core::KeyChord::parse("Ctrl+Z").unwrap();
+        let injector_error = || InjectorError {
+            backend: "gated-test",
+            message: "commit rejected".into(),
+            retryable: false,
+        };
+
+        harness
+            .daemon
+            .config
+            .engine
+            .commit_applied_expansion(&result(":sig", "regards"));
+        harness.daemon.recover_from_insert_error(&EventError {
+            result: result(":x", "value"),
+            source: wayexpand_core::TransactionOutcome::NotApplied {
+                source: injector_error(),
+            },
+        });
+        assert!(
+            harness.daemon.config.engine.prepare_undo(&chord).is_some(),
+            "a clean refusal changed nothing"
+        );
+
+        for uncertain in [
+            wayexpand_core::TransactionOutcome::UnknownPartialFailure {
+                source: injector_error(),
+            },
+            wayexpand_core::TransactionOutcome::UnknownApplicationOutcome {
+                source: injector_error(),
+            },
+        ] {
+            harness
+                .daemon
+                .config
+                .engine
+                .commit_applied_expansion(&result(":sig", "regards"));
+            assert!(harness.daemon.config.engine.prepare_undo(&chord).is_some());
+            harness.daemon.recover_from_insert_error(&EventError {
+                result: result(":x", "value"),
+                source: uncertain,
+            });
+            assert!(harness.daemon.config.engine.prepare_undo(&chord).is_none());
+        }
+    }
+
     #[test]
     fn output_reconnect_runs_off_the_reactor_and_is_collected_later() {
         let mut harness = Harness::new(false);

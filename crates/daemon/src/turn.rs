@@ -655,6 +655,20 @@ impl Daemon {
             outcome = error.diagnostic_category(),
             "requested snippet insert failed"
         );
+        // An uncertain insert may have partly reached the application, so
+        // an older expansion's undo record may no longer describe the text
+        // before the caret. A typed expansion's failure clears it through
+        // its deferred reservation; an explicit insert has none, and an undo
+        // chord would then erase unrelated text (WX-1228-16). An insert
+        // result is always fresh, never a stale duplicate, so clearing here
+        // is safe. A clean refusal changed nothing and keeps the record.
+        if matches!(
+            error.source,
+            wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { .. }
+                | wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. }
+        ) {
+            self.config.engine.discard_undo();
+        }
         if error.retryable() {
             // A timed-out or partially applied picker insert has an unknown
             // outcome. Retire this actor and wait for its worker to stop

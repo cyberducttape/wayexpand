@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A picker insert that fails with an uncertain outcome (it may have partly
+  reached the application) clears the previous expansion's undo record, as
+  a typed expansion's failure already did; the undo chord could otherwise
+  erase unrelated text. A clean refusal keeps it.
 - Applying an output that cannot be undone, such as a `{{cursor}}` snippet
   inserted from the picker or `wayexpand insert`, now clears the previous
   expansion's undo record. With no typed key to invalidate it, the undo
