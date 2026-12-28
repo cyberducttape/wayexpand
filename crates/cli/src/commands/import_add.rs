@@ -29,11 +29,7 @@ pub(crate) struct ImportAddReport {
 pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAddReport> {
     let current =
         Config::load_versioned(path).map_err(|error| crate::config_load_error(path, error))?;
-    let layer_expansions = if same_path(path, &wayexpand_core::default_config_path()) {
-        other_layer_expansions(&current)
-    } else {
-        Vec::new()
-    };
+    let layer_expansions = other_layer_expansions(path, &current);
     add_to_library_with_layers(path, imported, current, layer_expansions)
 }
 
@@ -105,18 +101,29 @@ fn add_to_library_with_layers(
     Ok(report)
 }
 
-/// Snippets the daemon loads from layers other than the base file. Empty
-/// when the layered library does not load now: the import then cannot make
-/// it worse, and the base file is still validated on its own.
-fn other_layer_expansions(current: &wayexpand_core::LoadedConfig) -> Vec<ExpansionConfig> {
+/// Snippets the daemon loads from layers other than the base file, from
+/// the shared [`wayexpand_core::EffectiveLibrary`] loader (the daemon's rule
+/// for when layers apply). They let a clashing import be skipped as a
+/// conflict. This is only a pre-filter: the save itself is refused if the
+/// served library would fail to load with the result (see
+/// `Config::apply_mutation_if_revision_matches`), so an empty list here when
+/// the layers do not load now never lets a breaking import through.
+fn other_layer_expansions(
+    path: &Path,
+    current: &wayexpand_core::LoadedConfig,
+) -> Vec<ExpansionConfig> {
     let Ok(policy) = crate::doctor::policy::load_policy() else {
         return Vec::new();
     };
-    let Ok(fleet) = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
-        current.config.clone(),
-        current.source(),
+    let Ok(library) = wayexpand_core::EffectiveLibrary::with_primary_revision(
+        path,
         &policy,
+        current.config.clone(),
+        &current.revision,
     ) else {
+        return Vec::new();
+    };
+    let Some(fleet) = library.fleet else {
         return Vec::new();
     };
     // A layer entry sharing a base entry's ID replaces it in place; that is
