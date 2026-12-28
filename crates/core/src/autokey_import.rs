@@ -898,7 +898,12 @@ mod tests {
         else {
             panic!("strict import must reject the phrase");
         };
-        assert!(!reason.contains("{cursor"), "{reason}");
+        // A fixed message: the reason can carry a file owner's uid, which
+        // CodeQL treats as sensitive in a log line.
+        assert!(
+            !reason.contains("{cursor"),
+            "the strict rejection quotes the phrase"
+        );
     }
 
     #[test]
