@@ -253,8 +253,11 @@ pub enum MigrationError {
     NotRegular { path: String },
     #[error("Espanso files contain duplicate trigger {trigger:?} in {path}")]
     DuplicateTrigger { path: String, trigger: String },
-    #[error("could not parse Espanso YAML: {0}")]
-    Parse(#[from] serde_saphyr::Error),
+    /// Described by location only, and deliberately not exposed as the error
+    /// source: the parser's own message renders an excerpt of the file and
+    /// can quote values, either of which may be snippet text.
+    #[error("could not parse Espanso YAML{}", yaml_error_location(.0))]
+    Parse(serde_saphyr::Error),
     /// Shown through [`ConfigError::safe_summary`], and deliberately not
     /// exposed as the error source, so neither this message nor a printed
     /// cause chain quotes snippet text.
@@ -262,6 +265,21 @@ pub enum MigrationError {
     Invalid(ConfigError),
     #[error("strict Espanso import rejected {trigger}: {details}")]
     StrictRejected { trigger: String, details: String },
+}
+
+impl From<serde_saphyr::Error> for MigrationError {
+    fn from(error: serde_saphyr::Error) -> Self {
+        Self::Parse(error)
+    }
+}
+
+/// " at line L, column C", or nothing when the parser knows no location.
+fn yaml_error_location(error: &serde_saphyr::Error) -> String {
+    error
+        .location()
+        .filter(|location| location.line() > 0)
+        .map(|location| format!(" at line {}, column {}", location.line(), location.column()))
+        .unwrap_or_default()
 }
 
 impl From<ConfigError> for MigrationError {
@@ -1429,6 +1447,29 @@ matches:
         }
         assert!(chained.starts_with("imported configuration is invalid: "));
         assert!(!chained.contains("secret-token"), "{chained}");
+    }
+
+    /// A YAML error names its location only: the parser's message renders
+    /// an excerpt of the file and can quote values, which may be snippets.
+    #[test]
+    fn yaml_errors_do_not_quote_the_file() {
+        let error = import_text(
+            "bad-yaml",
+            "matches:\n  - trigger: ':pw'\n    replace: hunter2-secret\n    vars: [\n",
+        )
+        .expect_err("malformed YAML must fail");
+        let mut chained = error.to_string();
+        let mut cause = std::error::Error::source(&error);
+        while let Some(current) = cause {
+            chained.push_str(&format!(": {current}"));
+            cause = current.source();
+        }
+        assert!(
+            chained.starts_with("could not parse Espanso YAML"),
+            "{chained}"
+        );
+        assert!(!chained.contains("hunter2"), "{chained}");
+        assert!(!chained.contains('\n'), "{chained}");
     }
 
     #[test]

@@ -19,6 +19,8 @@ All notable changes to WayExpand are documented here.
 - An Espanso import that is still invalid (for example, snippets that
   include each other in a cycle) reports the problem without quoting
   snippet text, and no longer repeats the same message three times.
+  A malformed Espanso YAML file is reported by line and column only;
+  before, the error printed the surrounding lines of the file twice.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
