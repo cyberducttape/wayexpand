@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand explain` (without a running daemon), `test-hotkey` and the
+  diagnostics trigger explanation use the library the daemon serves. A
+  snippet or hotkey from `snippets.d`, organization snippets or a pack was
+  reported as not existing, and a longer pack trigger was said to be cut off
+  by a shorter one of yours.
 - `wayexpand test`, `preview`, `context render` and the `debug` desktop
   test use the library the daemon serves: the default configuration with
   `snippets.d`, organization snippets and installed packs, plus

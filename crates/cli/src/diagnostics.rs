@@ -267,9 +267,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         if typed.is_empty() || typed.chars().any(char::is_control) {
             return None;
         }
-        let config = wayexpand_core::Config::load_read_only(&config_path)
-            .map(|loaded| loaded.config)
-            .ok()?;
+        let config = crate::errors::load_effective_config(&config_path).ok()?;
         let policy = policy.as_ref()?;
         let mut engine = wayexpand_core::ExpansionEngine::new(config).ok()?;
         engine.apply_administrator_policy(policy).ok()?;

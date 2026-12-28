@@ -1541,7 +1541,7 @@ pub(crate) fn explain_command(mut args: Args) -> Result<()> {
     }
 
     let path = config_path.unwrap_or_else(default_config_path);
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = crate::errors::load_effective_config(&path)?;
     let policy = load_policy()
         .map_err(|error| config_error(format!("organization policy is invalid: {error}")))?;
     let mut engine = ExpansionEngine::new(config).map_err(|error| {
