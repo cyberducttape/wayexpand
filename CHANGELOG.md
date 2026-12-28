@@ -24,6 +24,11 @@ All notable changes to WayExpand are documented here.
   the install if it doesn't, restoring a replaced version. A pack whose
   trigger or hotkey clashed with another layer used to install successfully
   and then stop the daemon from starting.
+- `wayexpand ibus status` (and the doctor's IBus chain) reports the
+  `compatibility_mode` the engine actually uses, resolved across snippet
+  layers and organization policy. A mode set in `snippets.d` or the
+  organization layer was ignored, and the check wrongly failed with "every
+  IBus replacement is refused".
 - `wayexpand sync` on the default library also checks that pulled changes
   still load together with installed packs and organization snippets, and
   keeps the local library if they don't. A synced trigger that a pack also
