@@ -33,7 +33,14 @@ All notable changes to WayExpand are documented here.
   keeps any other displaced version as `expansions.toml.conflict-*` beside
   the configuration, naming it in the error and saying whether this save
   was applied. A daemon reload whose legacy-ID migration races an editor
-  retries on the newer file a few times before reporting the conflict.
+  retries on the newer file a few times before reporting the conflict. On
+  filesystems without rename-exchange, an editor that rewrote the file in
+  place after WayExpand checked it was still overwritten; the live file is
+  now set aside and the new one hard-linked in, so neither kind of edit is
+  lost, and such filesystems without hard links refuse the save instead.
+  The error says when a kept file's permissions could not be restricted or
+  the directory could not be synced, and never moves a kept file that is
+  not a regular file owned by you.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,

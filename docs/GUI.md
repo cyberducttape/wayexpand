@@ -21,10 +21,23 @@ that lock protocol (for example, a text editor) are handled as follows:
   swap back failed), that version is kept beside the configuration as
   `expansions.toml.conflict-<time>-<pid>`, readable only by its owner, and
   the error names it. Compare it with the live file, merge, and delete it.
+  The error also says if this save was applied, and if the kept file's
+  permissions could not be restricted or the directory could not be synced.
+  A kept file that is not a regular file owned by you (an editor replaced
+  the configuration with a symlink, say) is left where the save found it,
+  under its temporary name, and is never followed or moved.
 - On filesystems without `RENAME_EXCHANGE` (some network and FUSE
-  filesystems), the file is re-verified immediately before a plain rename.
-  That narrows but cannot close the window: an editor that saves in the gap
-  between those two system calls is overwritten.
+  filesystems), the live file is renamed aside and the new one hard-linked
+  into place, which never replaces a file that appeared in between. The set
+  aside file is compared only afterwards, so an edit written into it in
+  place is caught and put back too. For that instant the configuration path
+  does not exist; a reader sees no file, never a wrong one. Where hard links
+  are unsupported as well, revision-checked saves are refused (edit the file
+  directly, or keep it on a local filesystem).
+- One limit remains on every filesystem: an editor that keeps the old file
+  open and writes to it after WayExpand compared it (and, finding it
+  unchanged, removed it) writes to a file that is no longer at the path.
+  Only editors that take the advisory lock can be coordinated with fully.
 
 Start it with:
 
