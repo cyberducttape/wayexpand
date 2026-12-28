@@ -1202,6 +1202,11 @@ pub(crate) fn install_local_pack(
     trusted_signers: Option<&Path>,
 ) -> Result<PathBuf> {
     let root = installed_pack_root()?;
+    // A pack whose trigger or hotkey collides with another layer makes the
+    // whole layered library fail to load, and the daemon loads it at start.
+    // Only check when the library loads now, so an unrelated existing
+    // problem doesn't block installing.
+    let check_library = active_library_loads().is_ok();
     install_local_pack_at(
         source,
         inspection,
@@ -1209,7 +1214,33 @@ pub(crate) fn install_local_pack(
         allow_downgrade,
         trusted_signers,
         &root,
+        &|| {
+            if check_library {
+                active_library_loads()
+            } else {
+                Ok(())
+            }
+        },
     )
+}
+
+/// Load the default configuration with every layer, as the daemon does.
+fn active_library_loads() -> Result<()> {
+    let path = default_config_path();
+    let policy = load_policy()?;
+    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    let base_source = loaded.source().to_owned();
+    let mut config = FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config,
+        &base_source,
+        &policy,
+    )
+    .map_err(|error| config_error(error.safe_summary()))?
+    .config;
+    config
+        .apply_administrator_policy(&policy)
+        .map_err(|error| config_error(error.safe_summary()))?;
+    Ok(())
 }
 
 fn install_local_pack_at(
@@ -1219,6 +1250,7 @@ fn install_local_pack_at(
     allow_downgrade: bool,
     trusted_signers: Option<&Path>,
     root: &Path,
+    check_activated: &dyn Fn() -> Result<()>,
 ) -> Result<PathBuf> {
     let id = &inspection.manifest.id;
     ensure_pack_id(id)?;
@@ -1349,6 +1381,26 @@ fn install_local_pack_at(
         )));
     }
     sync_directory(root)?;
+    if let Err(error) = check_activated() {
+        let rejected = backup_root.join(format!("{id}-rejected-{suffix}"));
+        let removed = std::fs::rename(&target, &rejected).is_ok();
+        if removed {
+            let _ = std::fs::remove_dir_all(&rejected);
+            if let Some(backup) = &backup {
+                let _ = std::fs::rename(backup, &target);
+            }
+        }
+        let _ = sync_directory(root);
+        if !removed {
+            return Err(config_error(format!(
+                "pack {id} breaks the combined library ({error:#}), and it could not be removed again; remove {} by hand",
+                target.display()
+            )));
+        }
+        return Err(config_error(format!(
+            "pack {id} was not installed: the combined library would not load with it ({error:#})"
+        )));
+    }
     Ok(target)
 }
 
@@ -3252,7 +3304,8 @@ mod pack_install_tests {
         let inspection = inspect_pack(&source).unwrap();
 
         let installed =
-            install_local_pack_at(&source, &inspection, false, false, None, &root).unwrap();
+            install_local_pack_at(&source, &inspection, false, false, None, &root, &|| Ok(()))
+                .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(installed.join("examples/nested/generated.txt")).unwrap(),
@@ -3305,7 +3358,10 @@ mod pack_install_tests {
             "[[expansion]]\ntrigger=\";;local-pack-test\"\nreplacement=\"changed after review\"\n",
         )
         .unwrap();
-        assert!(install_local_pack_at(&source, &reviewed, false, false, None, &root).is_err());
+        assert!(
+            install_local_pack_at(&source, &reviewed, false, false, None, &root, &|| Ok(()))
+                .is_err()
+        );
         assert!(!root.join("sample.local").exists());
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -3318,13 +3374,18 @@ mod pack_install_tests {
         let root = base.join("packs");
         let first = make_pack(&source_v1, "1.0.0");
         let first_path =
-            install_local_pack_at(&source_v1, &first, false, false, None, &root).unwrap();
+            install_local_pack_at(&source_v1, &first, false, false, None, &root, &|| Ok(()))
+                .unwrap();
         assert_eq!(inspect_pack(&first_path).unwrap().manifest.version, "1.0.0");
-        assert!(install_local_pack_at(&source_v1, &first, false, false, None, &root).is_err());
+        assert!(
+            install_local_pack_at(&source_v1, &first, false, false, None, &root, &|| Ok(()))
+                .is_err()
+        );
 
         let second = make_pack(&source_v2, "1.1.0");
         let second_path =
-            install_local_pack_at(&source_v2, &second, true, false, None, &root).unwrap();
+            install_local_pack_at(&source_v2, &second, true, false, None, &root, &|| Ok(()))
+                .unwrap();
         assert_eq!(
             inspect_pack(&second_path).unwrap().manifest.version,
             "1.1.0"
@@ -3337,11 +3398,47 @@ mod pack_install_tests {
                 .to_string_lossy()
                 .starts_with("sample.local-1.0.0-")
         }));
-        assert!(install_local_pack_at(&source_v1, &first, true, false, None, &root).is_err());
+        assert!(
+            install_local_pack_at(&source_v1, &first, true, false, None, &root, &|| Ok(()))
+                .is_err()
+        );
         let backup = latest_pack_backup(&root.join("sample.local")).unwrap();
         assert_eq!(inspect_pack(backup).unwrap().manifest.version, "1.0.0");
-        let restored = install_local_pack_at(&source_v1, &first, true, true, None, &root).unwrap();
+        let restored =
+            install_local_pack_at(&source_v1, &first, true, true, None, &root, &|| Ok(())).unwrap();
         assert_eq!(inspect_pack(restored).unwrap().manifest.version, "1.0.0");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A pack that makes the combined library unloadable (for example a
+    /// trigger another layer already uses) would stop the daemon starting.
+    /// The install is undone, and a replaced version comes back.
+    #[test]
+    fn a_pack_that_breaks_the_library_is_not_left_installed() {
+        let base = temp_dir("pack-install-check");
+        let source_v1 = base.join("source-v1");
+        let source_v2 = base.join("source-v2");
+        let root = base.join("packs");
+        let broken = || Err(config_error("duplicate trigger"));
+
+        let first = make_pack(&source_v1, "1.0.0");
+        let error = install_local_pack_at(&source_v1, &first, false, false, None, &root, &broken)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("was not installed"));
+        assert!(!root.join("sample.local").exists());
+
+        install_local_pack_at(&source_v1, &first, false, false, None, &root, &|| Ok(())).unwrap();
+        let second = make_pack(&source_v2, "1.1.0");
+        assert!(
+            install_local_pack_at(&source_v2, &second, true, false, None, &root, &broken).is_err()
+        );
+        assert_eq!(
+            inspect_pack(root.join("sample.local"))
+                .unwrap()
+                .manifest
+                .version,
+            "1.0.0"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -3401,7 +3498,10 @@ mod pack_install_tests {
         let inspection = make_pack(&source, "1.0.0");
         std::fs::create_dir_all(&outside).unwrap();
         symlink(&outside, &root).unwrap();
-        assert!(install_local_pack_at(&source, &inspection, false, false, None, &root).is_err());
+        assert!(
+            install_local_pack_at(&source, &inspection, false, false, None, &root, &|| Ok(()))
+                .is_err()
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }

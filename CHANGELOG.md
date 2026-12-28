@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand pack install` (and pack update, rollback and lock sync) now
+  checks that the combined library still loads with the new pack, and undoes
+  the install if it doesn't, restoring a replaced version. A pack whose
+  trigger or hotkey clashed with another layer used to install successfully
+  and then stop the daemon from starting.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
