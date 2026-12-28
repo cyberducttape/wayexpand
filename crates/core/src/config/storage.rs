@@ -294,12 +294,11 @@ fn commit_if_unchanged(
             .ok()
             .map(|stat| stat.st_ino)
     };
-    let mut rollback_error = None;
     if inode_at(file_name) == Some(ours) {
         (ops.point)(CommitPoint::BeforeRollback);
-        if let Err(error) = (ops.exchange)(parent_fd, temp_name, file_name) {
-            rollback_error = Some(error);
-        }
+        // A failed swap back leaves the displaced edit at `temp_name`; it is
+        // kept below like any other, and the error reports what is live.
+        let _ = (ops.exchange)(parent_fd, temp_name, file_name);
     }
     // `temp_name` holds ours, or a file someone else wrote: the edit we failed
     // to put back, or a newer save the swap back displaced.
@@ -309,10 +308,13 @@ fn commit_if_unchanged(
     }
     let preserved = preserve_conflict(parent_fd, temp_name, file_name).map_err(io_error)?;
     let _ = parent_fd.sync_all();
+    // Judged by inode, not by whether the swap back failed: it can fail
+    // because the file was deleted or replaced meanwhile.
+    let replaced_live = inode_at(file_name) == Some(ours);
     Err(ConfigError::RevisionConflictPreserved {
         path: resolved.display().to_string(),
         preserved: resolved.with_file_name(&preserved).display().to_string(),
-        replaced_live: rollback_error.is_some(),
+        replaced_live,
     })
 }
 
@@ -756,6 +758,41 @@ mod durability_tests {
         };
         assert!(replaced_live);
         assert_eq!(fs::read(root.join("expansions.toml")).unwrap(), b"ours");
+        assert_eq!(fs::read_to_string(preserved).unwrap(), "A");
+        assert_eq!(leftover_temporary_files(&root), Vec::<String>::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A swap back that fails because the file was deleted meanwhile must
+    /// not report this save's text as live.
+    #[test]
+    fn a_rollback_that_fails_on_a_deleted_file_does_not_claim_ours_is_live() {
+        let (root, revision) = race_fixture("rollback-deleted", ORIGINAL);
+        let mut calls = 0;
+        let error = commit_with(
+            &root,
+            &revision,
+            &mut || editor_save(&root, "A"),
+            &mut |parent, from, to| {
+                calls += 1;
+                if calls == 2 {
+                    fs::remove_file(root.join("expansions.toml")).unwrap();
+                }
+                real_exchange(parent, from, to)
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let ConfigError::RevisionConflictPreserved {
+            preserved,
+            replaced_live,
+            ..
+        } = &error
+        else {
+            panic!("expected a preserved conflict, got {error:?}");
+        };
+        assert!(!replaced_live);
+        assert!(!root.join("expansions.toml").exists());
         assert_eq!(fs::read_to_string(preserved).unwrap(), "A");
         assert_eq!(leftover_temporary_files(&root), Vec::<String>::new());
         fs::remove_dir_all(root).unwrap();
