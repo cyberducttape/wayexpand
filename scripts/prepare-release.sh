@@ -81,17 +81,22 @@ sed -i.bak "s/^version = \"[^\"]*\"/version = \"$new_version\"/" Cargo.toml
 rm -f Cargo.toml.bak
 
 printf '%s\n' "Updating Cargo.lock workspace package versions..."
-lock_tmp=$(mktemp)
-awk -v version="$new_version" '
-    /^\[\[package\]\]$/ { wayexpand_package = 0 }
-    /^name = "(action-broker|wayexpand(-|\"))/ { wayexpand_package = 1 }
-    wayexpand_package && /^version = "/ {
-        sub(/^version = "[^"]*"/, "version = \"" version "\"")
-        wayexpand_package = 0
-    }
-    { print }
-' Cargo.lock > "$lock_tmp"
-mv "$lock_tmp" Cargo.lock
+# fuzz/Cargo.lock pins the same workspace crates for the fuzz workflow, which
+# does not build with --locked; keep it current so its third-party versions
+# stay the workspace's. The fuzz crate itself keeps its own version.
+for lock_file in Cargo.lock fuzz/Cargo.lock; do
+    lock_tmp=$(mktemp)
+    awk -v version="$new_version" '
+        /^\[\[package\]\]$/ { wayexpand_package = 0 }
+        /^name = "(action-broker|wayexpand(-|\"))/ && !/^name = "wayexpand-fuzz"$/ { wayexpand_package = 1 }
+        wayexpand_package && /^version = "/ {
+            sub(/^version = "[^"]*"/, "version = \"" version "\"")
+            wayexpand_package = 0
+        }
+        { print }
+    ' "$lock_file" > "$lock_tmp"
+    mv "$lock_tmp" "$lock_file"
+done
 
 # 2. Update the human and distro changelogs.
 printf '%s\n' "Updating CHANGELOG.md..."
@@ -218,7 +223,7 @@ grep -q "\"version-name\": \"$new_version\"" "$gnome_metadata"
 # release tree and the release workflow recreates the same archive from the
 # resulting tag.
 printf '%s\n' "Creating deterministic source archive and PKGBUILD checksum..."
-git add Cargo.toml Cargo.lock CHANGELOG.md debian/changelog PKGBUILD wayexpand.spec \
+git add Cargo.toml Cargo.lock fuzz/Cargo.lock CHANGELOG.md debian/changelog PKGBUILD wayexpand.spec \
     io.github.cyberducttape.WayExpand.metainfo.xml desktop/wayexpand-ibus.xml \
     docs/ACTION_BROKER_ARCHITECTURE.md docs/CERTIFICATION_MATRIX.md docs/wayexpand.1 \
     "$gnome_metadata" .gitattributes
@@ -239,7 +244,7 @@ test "$(awk -F"'" '/^sha256sums=/ { print $2; exit }' PKGBUILD)" = "$checksum"
 
 # 6. Commit changes with the project maintainer identity.
 printf '%s\n' "Committing version updates..."
-git add Cargo.toml Cargo.lock CHANGELOG.md debian/changelog PKGBUILD wayexpand.spec \
+git add Cargo.toml Cargo.lock fuzz/Cargo.lock CHANGELOG.md debian/changelog PKGBUILD wayexpand.spec \
     io.github.cyberducttape.WayExpand.metainfo.xml desktop/wayexpand-ibus.xml \
     docs/ACTION_BROKER_ARCHITECTURE.md docs/CERTIFICATION_MATRIX.md docs/wayexpand.1 \
     "$gnome_metadata" .gitattributes

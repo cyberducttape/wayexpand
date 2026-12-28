@@ -73,7 +73,9 @@ workflow pin deliberately when changing the release compiler.
    the same tree differently. Review the generated release
    section before publishing; no post-tag metadata edits are expected.
 7. Regenerate `Cargo.lock` if dependency versions changed, then run the
-   release checks again.
+   release checks again. Keep `fuzz/Cargo.lock` on the same versions: copy
+   `Cargo.lock` over it and run `cargo metadata --format-version 1` in
+   `fuzz/`, which adds only the fuzz-only crates.
 
 ## Publish
 
