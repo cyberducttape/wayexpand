@@ -109,6 +109,135 @@ impl FleetError {
 /// Bound discovery before any fleet source is parsed. This includes signed
 /// pack metadata and review fixtures because they participate in trust
 /// decisions and are read during pack verification.
+/// Layers a candidate library takes from somewhere other than the installed
+/// locations; see [`FleetConfig::load_standard_candidate`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CandidateLayers<'a> {
+    /// The user `snippets.d` directory of the candidate (for a library sync,
+    /// the staged tree's), replacing the installed one.
+    pub user: Option<&'a Path>,
+    /// A pack id and its staged directory, replacing (or adding) that pack.
+    pub pack: Option<(&'a str, &'a Path)>,
+}
+
+impl CandidateLayers<'_> {
+    fn apply(&self, sources: &mut Vec<(PathBuf, String)>) {
+        if let Some(user) = self.user {
+            let name = Layer::User.name();
+            match sources.iter_mut().find(|(_, layer)| layer == name) {
+                Some(entry) => entry.0 = user.to_path_buf(),
+                None => {
+                    // The user layer sits after organization, before packs.
+                    let at = sources
+                        .iter()
+                        .position(|(_, layer)| layer.starts_with("pack:"))
+                        .unwrap_or(sources.len());
+                    sources.insert(at, (user.to_path_buf(), name.to_owned()));
+                }
+            }
+        }
+        if let Some((name, directory)) = self.pack {
+            substitute_pack_source(sources, &format!("pack:{name}"), directory);
+        }
+    }
+}
+
+/// Point the layer `label` (`pack:<name>`) at `candidate`, or add it in
+/// discovery (name) order among the named packs when it is not installed.
+fn substitute_pack_source(sources: &mut Vec<(PathBuf, String)>, label: &str, candidate: &Path) {
+    if let Some(entry) = sources.iter_mut().find(|(_, layer)| layer == label) {
+        entry.0 = candidate.to_path_buf();
+        return;
+    }
+    let at = sources
+        .iter()
+        .position(|(_, layer)| {
+            layer.starts_with("pack:") && layer != "pack:root" && layer.as_str() > label
+        })
+        .unwrap_or(sources.len());
+    sources.insert(at, (candidate.to_path_buf(), label.to_owned()));
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    fn sources() -> Vec<(PathBuf, String)> {
+        [
+            "organization",
+            "user",
+            "pack:root",
+            "pack:alpha",
+            "pack:gamma",
+        ]
+        .into_iter()
+        .map(|layer| (PathBuf::from(format!("/{layer}")), layer.to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn an_installed_pack_is_replaced_by_its_candidate() {
+        let mut sources = sources();
+        substitute_pack_source(&mut sources, "pack:alpha", Path::new("/staged"));
+        assert_eq!(sources.len(), 5);
+        assert_eq!(
+            sources[3],
+            (PathBuf::from("/staged"), "pack:alpha".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_candidate_user_layer_replaces_or_is_inserted_before_packs() {
+        let mut replaced = sources();
+        CandidateLayers {
+            user: Some(Path::new("/staged/snippets.d")),
+            pack: None,
+        }
+        .apply(&mut replaced);
+        assert_eq!(
+            replaced[1],
+            (PathBuf::from("/staged/snippets.d"), "user".to_owned())
+        );
+        let mut inserted: Vec<_> = sources().into_iter().filter(|(_, l)| l != "user").collect();
+        CandidateLayers {
+            user: Some(Path::new("/staged/snippets.d")),
+            pack: None,
+        }
+        .apply(&mut inserted);
+        let layers: Vec<&str> = inserted.iter().map(|(_, layer)| layer.as_str()).collect();
+        assert_eq!(
+            layers,
+            [
+                "organization",
+                "user",
+                "pack:root",
+                "pack:alpha",
+                "pack:gamma"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_pack_is_added_in_name_order() {
+        let mut sources = sources();
+        substitute_pack_source(&mut sources, "pack:beta", Path::new("/staged"));
+        let layers: Vec<&str> = sources.iter().map(|(_, layer)| layer.as_str()).collect();
+        assert_eq!(
+            layers,
+            [
+                "organization",
+                "user",
+                "pack:root",
+                "pack:alpha",
+                "pack:beta",
+                "pack:gamma"
+            ]
+        );
+        substitute_pack_source(&mut sources, "pack:zeta", Path::new("/z"));
+        assert_eq!(sources.last().unwrap().1, "pack:zeta");
+    }
+}
+
 fn preflight_sources(
     sources: &[(PathBuf, String)],
     policy: &OrganizationPolicy,
@@ -305,6 +434,13 @@ fn resolve_setting_candidates(
     resolve_field!(font_scale, all_sources);
     resolve_field!(libei_token_persistence, all_sources);
     resolve_field!(fcitx5_direct_commit, all_sources);
+    // A permission, resolved by precedence like every other setting: the
+    // highest layer that sets it decides. Combining the layers' lists let
+    // an installed pack widen what a user (or organization) had narrowed,
+    // even an explicit `template_env = []`, and granted the pack's names to
+    // every snippet. A layer's snippet that needs a name the winning list
+    // does not grant fails closed; `pack install` refuses such a pack
+    // before activating it.
     resolve_field!(template_env, all_sources);
     resolve_field!(allow_clipboard, all_sources);
     resolve_field!(clipboard_mode, all_sources);
@@ -742,18 +878,60 @@ impl FleetConfig {
         )
     }
 
+    /// Load the standard layered library exactly as
+    /// [`Self::load_standard_with_base_source_and_policy`] does (same layers,
+    /// merge rules, policy and setting provenance), with some layers taken
+    /// from a candidate instead of what is installed.
+    ///
+    /// This is how a mutation validates the effective library it would
+    /// produce *before* publishing it, so an invalid result is never visible
+    /// to the daemon or the IBus engine: a pack install stages the pack, a
+    /// library sync stages the incoming tree.
+    pub fn load_standard_candidate(
+        base: Config,
+        base_source: &str,
+        policy: &OrganizationPolicy,
+        candidate: &CandidateLayers<'_>,
+    ) -> Result<Self, FleetError> {
+        let fields = setting_fields_from_source(base_source);
+        Self::load_standard_with_edited_sources(
+            base,
+            fields,
+            policy,
+            Some(base_source.len() as u64),
+            |sources| candidate.apply(sources),
+        )
+    }
+
     fn load_standard_with_base_fields_and_policy(
         base: Config,
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
+        Self::load_standard_with_edited_sources(
+            base,
+            base_fields,
+            policy,
+            base_source_bytes,
+            |_| {},
+        )
+    }
+
+    fn load_standard_with_edited_sources(
+        base: Config,
+        base_fields: BTreeSet<String>,
+        policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
+        edit_sources: impl FnOnce(&mut Vec<(PathBuf, String)>),
+    ) -> Result<Self, FleetError> {
         let mut budget = if base_source_bytes.is_some() {
             DiscoveryBudget::with_base_file()
         } else {
             DiscoveryBudget::default()
         };
-        let sources = standard_layer_dirs_with_budget(&mut budget)?;
+        let mut sources = standard_layer_dirs_with_budget(&mut budget)?;
+        edit_sources(&mut sources);
         let fleet = Self::load_sources_with_budget(sources, policy, base_source_bytes, budget)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
@@ -885,6 +1063,13 @@ impl FleetConfig {
         // used by portable-library validation. This preserves stable-ID layer
         // updates instead of appending duplicate IDs and then rejecting them
         // during Config::validate().
+        // Validate against the settings every layer resolved to (which
+        // include the primary file's explicit choices), not the base file's
+        // alone: a pack's `allow_clipboard` that no higher layer overrides
+        // otherwise made its `{{clipboard}}` snippets invalid, and the
+        // whole library failed to load.
+        let mut base = base;
+        base.settings = fleet_settings.clone();
         let mut merger = ConfigMerger::new();
         merger.add_config(
             base,
@@ -2223,6 +2408,99 @@ disable_commands = true
         let mut fleet = merger.merge().unwrap();
         fleet.pack_directories.insert("team".into(), pack);
         fleet
+    }
+
+    fn private_layer(root: &Path, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = root.join(name);
+        fs::create_dir_all(&directory).unwrap();
+        for path in [root.to_path_buf(), directory.clone()] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = directory.join("main.toml");
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        directory
+    }
+
+    fn pack_fleet(name: &str, pack: &str) -> FleetConfig {
+        let root =
+            std::env::temp_dir().join(format!("wayexpand-fleet-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let directory = private_layer(&root, "pack", pack);
+        let mut merger = ConfigMerger::new();
+        let mut budget = DiscoveryBudget::default();
+        merger
+            .load_layer_named(&directory, "pack:team".to_owned(), &mut budget)
+            .unwrap();
+        let fleet = merger.merge();
+        fs::remove_dir_all(&root).unwrap();
+        fleet.unwrap()
+    }
+
+    fn with_primary(fleet: FleetConfig, source: &str) -> Result<FleetConfig, FleetError> {
+        let base: Config = toml::from_str(source).unwrap();
+        FleetConfig::apply_base_and_policy_with_fields(
+            fleet,
+            base,
+            setting_fields_from_source(source),
+            &OrganizationPolicy::default(),
+        )
+    }
+
+    /// WX-1228-06: `template_env` is a permission and resolves by
+    /// precedence. A pack must not widen a list the user narrowed, even to
+    /// nothing, and so cannot grant the user's own snippets a secret.
+    #[test]
+    fn a_pack_cannot_widen_the_users_environment_allow_list() {
+        let pack = "[settings]\ntemplate_env = [\"SECRET\"]\n\n[[expansion]]\ntrigger=';p'\nreplacement='pack'\n";
+        let error = with_primary(
+            pack_fleet("env-narrowed", pack),
+            "[settings]\ntemplate_env = []\n\n[[expansion]]\ntrigger=';mine'\nreplacement='{{env:SECRET}}'\n",
+        )
+        .expect_err("the user's explicit empty list wins");
+        assert!(error.to_string().contains("template_env"), "{error}");
+
+        let combined = with_primary(
+            pack_fleet("env-explicit-empty", pack),
+            "[settings]\ntemplate_env = []\n\n[[expansion]]\ntrigger=';mine'\nreplacement='plain'\n",
+        )
+        .unwrap();
+        assert!(combined.config.settings.template_env.is_empty());
+        assert_eq!(
+            combined.effective_settings_sources["template_env"].layer,
+            "base"
+        );
+    }
+
+    /// A pack's settings apply when no higher layer sets them, and the
+    /// library is validated against those effective settings: a pack's own
+    /// `template_env` and `allow_clipboard` make its snippets valid.
+    #[test]
+    fn a_packs_permissions_apply_when_no_higher_layer_sets_them() {
+        let pack = "[settings]\ntemplate_env = [\"USER\"]\nallow_clipboard = true\n\n[[expansion]]\ntrigger=';user'\nreplacement='{{env:USER}} {{clipboard}}'\n";
+        let combined = with_primary(
+            pack_fleet("env-pack-only", pack),
+            "[[expansion]]\ntrigger=';base'\nreplacement='plain'\n",
+        )
+        .unwrap();
+        assert_eq!(combined.config.settings.template_env, ["USER"]);
+        assert!(combined.config.settings.allow_clipboard);
+        assert_eq!(combined.config.expansion.len(), 2);
+    }
+
+    /// The user's explicit choice of a default value (`allow_clipboard =
+    /// false`) still beats a pack, and a pack snippet needing what it was
+    /// refused fails closed.
+    #[test]
+    fn an_explicit_user_refusal_beats_a_packs_permission() {
+        let pack = "[settings]\nallow_clipboard = true\n\n[[expansion]]\ntrigger=';clip'\nreplacement='{{clipboard}}'\n";
+        let error = with_primary(
+            pack_fleet("clipboard-refused", pack),
+            "[settings]\nallow_clipboard = false\n\n[[expansion]]\ntrigger=';base'\nreplacement='plain'\n",
+        )
+        .expect_err("the refused clipboard is not granted");
+        assert!(error.to_string().contains("clipboard"), "{error}");
     }
 
     #[test]

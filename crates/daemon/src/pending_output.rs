@@ -1229,6 +1229,30 @@ mod tests {
         assert!(harness.daemon.injector.is_none());
     }
 
+    /// A panicking reactor tears the output backend down too, and the
+    /// panic still propagates.
+    #[test]
+    fn a_panicking_reactor_still_tears_the_output_backend_down() {
+        let mut harness = Harness::new(false);
+        let torn_down = probe_output(&mut harness.daemon, None);
+        let daemon = &mut harness.daemon;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            daemon.run_then_shut_down(Duration::from_secs(5), |_| -> anyhow::Result<()> {
+                panic!("injected reactor panic")
+            })
+        }));
+        let panic = outcome.expect_err("the panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"injected reactor panic")
+        );
+        assert!(
+            torn_down.load(Ordering::Acquire),
+            "the backend finished its teardown before the panic resumed"
+        );
+        assert!(harness.daemon.injector.is_none());
+    }
+
     /// A backend whose teardown never finishes cannot hold the daemon past
     /// its single shutdown budget (WX-1226A-02/04).
     #[test]
@@ -2499,6 +2523,63 @@ mod tests {
         while harness.daemon.retiring_output_workers[0].is_running() {
             assert!(Instant::now() < deadline, "retired worker never stopped");
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// WX-1228-16: a picker insert that fails with an uncertain outcome may
+    /// have partly reached the application, so the previous expansion's
+    /// undo record must not survive, even when the failure is not retryable
+    /// (no reconnect, no end-of-input). A clean refusal keeps the record.
+    #[test]
+    fn an_uncertain_insert_clears_the_previous_undo_record() {
+        let mut harness = Harness::new(false);
+        let config = wayexpand_core::Config::parse(
+            "[settings]\nundo_chord = \"Ctrl+Z\"\n[[expansion]]\ntrigger = \":x\"\nreplacement = \"value\"\n",
+        )
+        .unwrap();
+        harness.daemon.config.engine = ExpansionEngine::new(config).unwrap();
+        let chord = wayexpand_core::KeyChord::parse("Ctrl+Z").unwrap();
+        let injector_error = || InjectorError {
+            backend: "gated-test",
+            message: "commit rejected".into(),
+            retryable: false,
+        };
+
+        harness
+            .daemon
+            .config
+            .engine
+            .commit_applied_expansion(&result(":sig", "regards"));
+        harness.daemon.recover_from_insert_error(&EventError {
+            result: result(":x", "value"),
+            source: wayexpand_core::TransactionOutcome::NotApplied {
+                source: injector_error(),
+            },
+        });
+        assert!(
+            harness.daemon.config.engine.prepare_undo(&chord).is_some(),
+            "a clean refusal changed nothing"
+        );
+
+        for uncertain in [
+            wayexpand_core::TransactionOutcome::UnknownPartialFailure {
+                source: injector_error(),
+            },
+            wayexpand_core::TransactionOutcome::UnknownApplicationOutcome {
+                source: injector_error(),
+            },
+        ] {
+            harness
+                .daemon
+                .config
+                .engine
+                .commit_applied_expansion(&result(":sig", "regards"));
+            assert!(harness.daemon.config.engine.prepare_undo(&chord).is_some());
+            harness.daemon.recover_from_insert_error(&EventError {
+                result: result(":x", "value"),
+                source: uncertain,
+            });
+            assert!(harness.daemon.config.engine.prepare_undo(&chord).is_none());
         }
     }
 

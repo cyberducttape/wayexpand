@@ -755,7 +755,8 @@ mod tests {
 
     #[test]
     fn saturated_unix_backlog_does_not_block_connection_establishment() {
-        let socket = std::env::temp_dir().join(format!("wx-backlog-{}.sock", std::process::id()));
+        let socket =
+            crate::short_temp_dir().join(format!("wx-backlog-{}.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind test socket");
         // Keep the test deterministic and avoid depending on the system's
@@ -801,7 +802,7 @@ mod tests {
     #[test]
     fn trickling_daemon_response_cannot_outlast_the_total_deadline() {
         let socket =
-            std::env::temp_dir().join(format!("wayexpand-trickle-{}.sock", std::process::id()));
+            crate::short_temp_dir().join(format!("wayexpand-trickle-{}.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind test socket");
         let server = thread::spawn(move || {
@@ -839,7 +840,7 @@ mod tests {
     #[test]
     fn converts_machine_readable_busy_response_to_a_typed_error() {
         let socket =
-            std::env::temp_dir().join(format!("wayexpand-busy-{}.sock", std::process::id()));
+            crate::short_temp_dir().join(format!("wayexpand-busy-{}.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind test socket");
         let server = thread::spawn(move || {

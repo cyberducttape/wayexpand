@@ -365,6 +365,8 @@ struct DeviceLayoutState {
     generation: Option<u64>,
     available: bool,
     state: Option<State>,
+    /// LED writes and lock changes of this device's own state.
+    locks: translation::LockWatch,
 }
 
 impl Drop for EvdevSource {

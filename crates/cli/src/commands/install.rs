@@ -1616,18 +1616,19 @@ fn terminal_match_self_test(
     }
     let config_path = wayexpand_core::default_config_path();
     let configuration_source = "cli_default_path";
-    let config =
-        match wayexpand_core::Config::load_read_only(&config_path).map(|loaded| loaded.config) {
-            Ok(config) => config,
-            Err(error) => {
-                return serde_json::json!({
-                    "status":"fail",
-                    "detail":format!("configuration could not be loaded: {}", error.safe_summary()),
-                    "configuration_path":config_path,
-                    "configuration_source":configuration_source,
-                })
-            }
-        };
+    // The daemon resolves terminal_apps and raw_capture_apps across the
+    // snippet layers; test the library it serves.
+    let config = match crate::errors::load_effective_config(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            return serde_json::json!({
+                "status":"fail",
+                "detail":format!("configuration could not be loaded: {error:#}"),
+                "configuration_path":config_path,
+                "configuration_source":configuration_source,
+            })
+        }
+    };
     let mut report = terminal_match_self_test_for(&config);
     report["configuration_path"] = serde_json::json!(config_path);
     report["configuration_source"] = serde_json::json!(configuration_source);

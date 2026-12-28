@@ -1536,7 +1536,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-kwin-runtime-dir-{}-{suffix}",
             process::id()
         ));
@@ -1575,7 +1575,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-kwin-orphan-cleanup-{}-{suffix}",
             process::id()
         ));
@@ -1627,7 +1627,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-kwin-orphan-unload-{}-{suffix}",
             process::id()
         ));
@@ -1686,7 +1686,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-kwin-orphan-limit-{}-{suffix}",
             process::id()
         ));
@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn session_bus_authentication_is_cancelled_at_connection_deadline() {
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-kwin-timeout-{}-{}.sock",
             std::process::id(),
             SystemTime::now()

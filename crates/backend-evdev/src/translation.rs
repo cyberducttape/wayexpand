@@ -16,8 +16,13 @@ impl EvdevSource {
     }
 
     pub(super) fn translate_for_device(&mut self, device_index: usize, event: evdev::InputEvent) {
-        let evdev::EventSummary::Key(_, key_code, value) = event.destructure() else {
-            return;
+        let (key_code, value) = match event.destructure() {
+            evdev::EventSummary::Key(_, key_code, value) => (key_code, value),
+            evdev::EventSummary::Led(_, led, value) => {
+                self.record_lock_led(device_index, led, value != 0);
+                return;
+            }
+            _ => return,
         };
         self.raw_key_events_total = self.raw_key_events_total.saturating_add(1);
         let stale = self.key_is_stale(device_index, &event);
@@ -43,6 +48,9 @@ impl EvdevSource {
                     self.layout_unavailable_key_events_total.saturating_add(1);
                 return;
             }
+            // A repeat produces text like a press, so it is translated under
+            // the same reconciled lock state.
+            self.reconcile_lock_leds(device_index);
             let action = if device_specific {
                 self.device_layout_states
                     .get(device_index)
@@ -86,6 +94,10 @@ impl EvdevSource {
             }
             return;
         }
+        if key_state == KeyState::Pressed {
+            self.reconcile_lock_leds(device_index);
+        }
+        let locked_before = self.locked_mods(device_index);
         if stale {
             // Keep modifiers and dead keys in step with the keyboard, but
             // match nothing from the key, and end the trigger it interrupts.
@@ -97,6 +109,7 @@ impl EvdevSource {
             } else {
                 key_action_and_update(&mut self.state, keycode, key_state)
             };
+            self.note_lock_change(device_index, locked_before, &event);
             if key_state == KeyState::Pressed {
                 self.queue_event(InputEvent::Reset);
             }
@@ -123,7 +136,196 @@ impl EvdevSource {
         } else {
             key_action_and_update(&mut self.state, keycode, key_state)
         };
+        self.note_lock_change(device_index, locked_before, &event);
         self.queue_action(action);
+    }
+
+    /// The locked modifiers of the state that translates `device_index`'s
+    /// keys.
+    fn locked_mods(&self, device_index: usize) -> Option<u32> {
+        use xkbcommon_rs::xkb_state::StateComponent;
+        let state = if self.layout_provider.has_device_specific_snapshots() {
+            self.device_layout_states
+                .get(device_index)
+                .and_then(|layout| layout.state.as_ref())?
+        } else {
+            &self.state
+        };
+        Some(state.serialize_mods(StateComponent::MODS_LOCKED))
+    }
+
+    /// Remember which locks a key changed in the state that translated it,
+    /// and when. An LED value recorded before that change is no longer
+    /// evidence of anything (it described the state the key just changed),
+    /// so it is discarded; and the compositor's LED write for the change
+    /// itself is held back for [`LOCK_LED_SETTLE`] so it is not mistaken
+    /// for an external change. Each lock is tracked on its own: Caps Lock
+    /// never holds back Num Lock.
+    fn note_lock_change(
+        &mut self,
+        device_index: usize,
+        before: Option<u32>,
+        _event: &evdev::InputEvent,
+    ) {
+        let after = self.locked_mods(device_index);
+        let (Some(before), Some(after)) = (before, after) else {
+            return;
+        };
+        let changed = before ^ after;
+        if changed == 0 {
+            return;
+        }
+        let bits = self.lock_bits(device_index);
+        let now = (self.boottime_now)();
+        if let Some(watch) = self.lock_watch_mut(device_index) {
+            for (slot, bit) in bits.into_iter().enumerate() {
+                if bit.is_some_and(|bit| changed & bit != 0) {
+                    watch.leds[slot] = None;
+                    // Without a clock, no LED is applied at all (see reconcile).
+                    watch.last_change_ns[slot] = Some(now.unwrap_or(u64::MAX));
+                }
+            }
+        }
+    }
+
+    /// The Lock and Mod2 modifier bits of the state translating
+    /// `device_index`'s keys, in [`LockWatch`] slot order.
+    fn lock_bits(&self, device_index: usize) -> [Option<u32>; 2] {
+        let state = if self.layout_provider.has_device_specific_snapshots() {
+            match self
+                .device_layout_states
+                .get(device_index)
+                .and_then(|layout| layout.state.as_ref())
+            {
+                Some(state) => state,
+                None => return [None, None],
+            }
+        } else {
+            &self.state
+        };
+        LOCKS.map(|(_, modifier)| {
+            state
+                .get_keymap()
+                .mod_get_index(modifier)
+                .and_then(|index| 1u32.checked_shl(index as u32))
+        })
+    }
+
+    /// The lock watch of the state that translates `device_index`'s keys.
+    fn lock_watch_mut(&mut self, device_index: usize) -> Option<&mut LockWatch> {
+        if self.layout_provider.has_device_specific_snapshots() {
+            if self.device_layout_states.len() <= device_index {
+                self.device_layout_states
+                    .resize_with(device_index + 1, DeviceLayoutState::default);
+            }
+            self.device_layout_states
+                .get_mut(device_index)
+                .map(|layout| &mut layout.locks)
+        } else {
+            Some(&mut self.seeded_locks.watch)
+        }
+    }
+
+    /// Record the compositor's write of a Caps Lock or Num Lock LED. It is
+    /// applied, if it still disagrees, before the next key press: see
+    /// [`Self::reconcile_lock_leds`].
+    fn record_lock_led(&mut self, device_index: usize, led: evdev::LedCode, lit: bool) {
+        let slot = match led {
+            evdev::LedCode::LED_CAPSL => 0,
+            evdev::LedCode::LED_NUML => 1,
+            _ => return,
+        };
+        if let Some(watch) = self.lock_watch_mut(device_index) {
+            watch.leds[slot] = Some(lit);
+        }
+    }
+
+    /// Take Caps Lock and Num Lock from the keyboard LEDs the compositor
+    /// wrote, before a key press is translated.
+    ///
+    /// The compositor owns the lock state and writes it to every keyboard's
+    /// LEDs; the kernel passes those writes to this reader as `EV_LED`
+    /// events. Key events alone can miss a lock change: a toggle lost in a
+    /// `SYN_DROPPED` gap (the evdev crate resynchronizes held keys, not
+    /// toggles), a lock the compositor set itself, or one changed from a
+    /// device this source does not read. Once seeded, the tracked state
+    /// would otherwise stay wrong until a layout change.
+    ///
+    /// * The latest LED value is recorded and compared here, at the next
+    ///   press, when matching depends on it. So the order in which several
+    ///   keyboards' events were read does not matter, and a change that
+    ///   arrives while the comparison is held back is applied later, not
+    ///   dropped.
+    /// * The comparison is held back for [`LOCK_LED_SETTLE`] after this
+    ///   state itself changed a lock, measured on the monotonic clock when
+    ///   events are processed (never on event timestamps, which the evdev
+    ///   crate's resynchronization stamps from another clock): the LED write
+    ///   for that change may not have arrived yet, and applying a stale LED
+    ///   would double-apply the toggle. Each per-device state has its own
+    ///   hold-back, since another keyboard's lock key never changed it.
+    /// * An LED is applied only if the keymap's indicator follows the
+    ///   modifier: flipping only that modifier must make the indicator match
+    ///   the LED. With `grp_led:caps` the Caps Lock LED shows the layout
+    ///   group, and nothing is changed.
+    /// * A correction sets the lock to the LED's state (never a toggle) and
+    ///   ends any trigger typed under the wrong one.
+    fn reconcile_lock_leds(&mut self, device_index: usize) {
+        use xkbcommon_rs::xkb_state::StateComponent;
+        let Some(now) = (self.boottime_now)() else {
+            return;
+        };
+        let settle = LOCK_LED_SETTLE.as_nanos() as u64;
+        let device_specific = self.layout_provider.has_device_specific_snapshots();
+        let Some(watch) = self.lock_watch_mut(device_index).copied() else {
+            return;
+        };
+        let settled = |slot: usize| {
+            watch.last_change_ns[slot].is_none_or(|last| now >= last.saturating_add(settle))
+        };
+        let state = if device_specific {
+            match self
+                .device_layout_states
+                .get_mut(device_index)
+                .and_then(|layout| layout.state.as_mut())
+            {
+                Some(state) => state,
+                None => return,
+            }
+        } else {
+            &mut self.state
+        };
+        let mut corrected = false;
+        for (slot, (indicator, modifier)) in LOCKS.into_iter().enumerate() {
+            let Some(lit) = watch.leds[slot].filter(|_| settled(slot)) else {
+                continue;
+            };
+            let Some(locked) = lock_matching_indicator(state, indicator, modifier, lit) else {
+                continue;
+            };
+            let depressed = state.serialize_mods(StateComponent::MODS_DEPRESSED);
+            let latched = state.serialize_mods(StateComponent::MODS_LATCHED);
+            let base_group = state.serialize_layout(StateComponent::LAYOUT_DEPRESSED);
+            let latched_group = state.serialize_layout(StateComponent::LAYOUT_LATCHED);
+            let locked_group = state.serialize_layout(StateComponent::LAYOUT_LOCKED);
+            state.update_mask(
+                depressed,
+                latched,
+                locked,
+                base_group,
+                latched_group,
+                locked_group,
+            );
+            tracing::info!(lock = modifier, lit, "lock state taken from keyboard LED");
+            corrected = true;
+        }
+        if !device_specific && corrected {
+            // The LEDs now decide; the one-time seeding must not override.
+            self.seeded_locks.caps |= watch.leds[0].is_some();
+            self.seeded_locks.num |= watch.leds[1].is_some();
+        }
+        if corrected {
+            self.queue_event(InputEvent::Reset);
+        }
     }
 
     /// Whether `event` was pressed more than [`STALE_KEY_AFTER`] ago.
@@ -376,7 +578,61 @@ impl EvdevSource {
 pub(crate) struct SeededLocks {
     caps: bool,
     num: bool,
+    /// LED writes and lock changes of the shared state.
+    watch: LockWatch,
 }
+
+/// The latest Caps Lock and Num Lock LED writes seen for one tracked state,
+/// and when (monotonic ns) that state last changed a lock from a key; see
+/// [`EvdevSource::reconcile_lock_leds`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockWatch {
+    /// The latest LED write per lock seen since this state last changed
+    /// that lock itself; `None` when there is no such evidence.
+    leds: [Option<bool>; 2],
+    last_change_ns: [Option<u64>; 2],
+}
+
+/// The keymap indicator and modifier of each [`LockWatch`] slot.
+const LOCKS: [(&str, &str); 2] = [("Caps Lock", "Lock"), ("Num Lock", "Mod2")];
+
+/// The locked modifiers that make `indicator` show `lit`, if they differ
+/// from the current ones only in `modifier`: the indicator must follow that
+/// modifier, which it does not when, for example, the keymap drives the
+/// Caps Lock LED from the layout group (`grp_led:caps`).
+fn lock_matching_indicator(
+    state: &State,
+    indicator: &str,
+    modifier: &str,
+    lit: bool,
+) -> Option<u32> {
+    use xkbcommon_rs::xkb_state::StateComponent;
+    if state.led_name_is_active(indicator).ok()? == lit {
+        return None;
+    }
+    let bit = state
+        .get_keymap()
+        .mod_get_index(modifier)
+        .and_then(|index| 1u32.checked_shl(index as u32))?;
+    let locked = state.serialize_mods(StateComponent::MODS_LOCKED) ^ bit;
+    let mut probe = state.clone();
+    probe.update_mask(
+        state.serialize_mods(StateComponent::MODS_DEPRESSED),
+        state.serialize_mods(StateComponent::MODS_LATCHED),
+        locked,
+        state.serialize_layout(StateComponent::LAYOUT_DEPRESSED),
+        state.serialize_layout(StateComponent::LAYOUT_LATCHED),
+        state.serialize_layout(StateComponent::LAYOUT_LOCKED),
+    );
+    (probe.led_name_is_active(indicator).ok()? == lit).then_some(locked)
+}
+
+/// How long after a state changed a lock from a key its recorded LEDs are
+/// not compared: the compositor's LED write for that change may still be on
+/// its way. Compositors write LEDs within milliseconds; a longer hold-back
+/// only delays (never drops) correcting a lock changed elsewhere right after
+/// a local lock key.
+pub(super) const LOCK_LED_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Each lock across the keyboards that report it. The compositor keeps
 /// keyboard LEDs in step, so a disagreement means one has not been updated

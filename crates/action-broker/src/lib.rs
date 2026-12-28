@@ -44,6 +44,20 @@ pub use ipc::{BrokerServer, IpcError};
 pub use protocol::{ActionError, ActionOutput, ActionRequest, ActionResponse};
 pub use wayexpand_broker_client::BrokerClient;
 
+/// The system temporary directory, or `/tmp` when that path is too long to
+/// hold a test's directory name and a Unix socket file name under the
+/// kernel's 108-byte `sun_path` limit. For tests that create sockets: with a
+/// long `TMPDIR` they failed with "path must be shorter than SUN_LEN".
+#[cfg(test)]
+pub(crate) fn short_temp_dir() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    if base.as_os_str().len() <= 40 {
+        base
+    } else {
+        std::path::PathBuf::from("/tmp")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

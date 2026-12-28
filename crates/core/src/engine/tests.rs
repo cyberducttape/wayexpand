@@ -1017,7 +1017,7 @@ fn rejected_command_job_does_not_consume_the_trigger() {
 
 #[test]
 fn deferred_dispatch_rejects_a_saturated_queue_without_running_command() {
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-deferred-queue-full-{}",
         std::process::id()
     ));
@@ -1368,7 +1368,7 @@ fn command_expansion_times_out_without_blocking_forever() {
 #[test]
 fn command_expansion_cache_reuses_recent_output() {
     let counter =
-        std::env::temp_dir().join(format!("wayexpand-command-cache-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-command-cache-{}", std::process::id()));
     std::fs::write(&counter, "0").unwrap();
     let script = format!(
         "n=$(cat '{}'); n=$((n+1)); printf '%s' \"$n\" > '{}'; printf '%s' \"$n\"",
@@ -1467,7 +1467,7 @@ fn command_cache_budget_is_shared_and_released_when_engines_drop() {
 
 #[test]
 fn synchronous_command_cache_keeps_raw_output_before_case_propagation() {
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-command-case-cache-{}",
         std::process::id()
     ));
@@ -2691,7 +2691,7 @@ fn oversized_configuration_is_rejected_before_parsing() {
 #[test]
 fn non_regular_configuration_path_is_rejected() {
     let path =
-        std::env::temp_dir().join(format!("wayexpand-config-directory-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-config-directory-{}", std::process::id()));
     std::fs::create_dir(&path).unwrap();
     assert!(matches!(
         Config::load(&path),
@@ -2703,7 +2703,7 @@ fn non_regular_configuration_path_is_rejected() {
 #[test]
 fn symlinked_configuration_validates_the_resolved_parent() {
     let root =
-        std::env::temp_dir().join(format!("wayexpand-config-symlink-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-config-symlink-{}", std::process::id()));
     let target = root.join("target.toml");
     let link = root.join("link.toml");
     std::fs::create_dir(&root).unwrap();
@@ -2728,7 +2728,8 @@ fn symlinked_configuration_validates_the_resolved_parent() {
 
 #[test]
 fn fifo_configuration_path_is_rejected_without_blocking() {
-    let path = std::env::temp_dir().join(format!("wayexpand-config-fifo-{}", std::process::id()));
+    let path =
+        crate::short_temp_dir().join(format!("wayexpand-config-fifo-{}", std::process::id()));
     rustix::fs::mkfifoat(
         rustix::fs::CWD,
         &path,
@@ -2744,7 +2745,7 @@ fn fifo_configuration_path_is_rejected_without_blocking() {
 
 #[test]
 fn group_writable_configuration_is_rejected() {
-    let path = std::env::temp_dir().join(format!(
+    let path = crate::short_temp_dir().join(format!(
         "wayexpand-config-permissions-{}",
         std::process::id()
     ));
@@ -2763,7 +2764,7 @@ fn group_writable_configuration_is_rejected() {
 
 #[test]
 fn user_owned_configuration_requires_private_mode() {
-    let path = std::env::temp_dir().join(format!(
+    let path = crate::short_temp_dir().join(format!(
         "wayexpand-config-user-private-{}",
         std::process::id()
     ));
@@ -2782,7 +2783,7 @@ fn user_owned_configuration_requires_private_mode() {
 
 #[test]
 fn writable_non_sticky_configuration_parent_is_rejected() {
-    let parent = std::env::temp_dir().join(format!(
+    let parent = crate::short_temp_dir().join(format!(
         "wayexpand-config-parent-permissions-{}",
         std::process::id()
     ));
@@ -4381,7 +4382,7 @@ fn child_process_is_cleaned_up_when_output_exceeds_limit() {
     // consuming CPU/memory even though WayExpand reported the error.
     use std::fs;
 
-    let temp_dir = std::env::temp_dir().join("wayexpand-tests");
+    let temp_dir = crate::short_temp_dir().join("wayexpand-tests");
     let _ = fs::create_dir_all(&temp_dir);
     let pid_file = temp_dir.join(format!("child-cleanup-test-{}.pid", std::process::id()));
 
@@ -4438,7 +4439,7 @@ fn child_process_is_cleaned_up_when_output_exceeds_limit() {
 fn output_size_policy_must_be_checked_post_execution() {
     // Command output is checked after execution as well as the empty
     // template placeholder used during preflight.
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-command-completed-{}",
         std::process::id()
     ));
@@ -5046,7 +5047,7 @@ fn deferred_multi_scalar_text_invalidates_undo_after_a_mid_event_match() {
 
 #[test]
 fn deferred_command_output_over_policy_limit_is_rejected_after_completion() {
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-deferred-policy-output-{}",
         std::process::id()
     ));
@@ -5093,9 +5094,9 @@ fn deferred_command_output_over_policy_limit_is_rejected_after_completion() {
 #[test]
 fn deferred_command_preserves_case_cache_and_undo_semantics() {
     let sync_marker =
-        std::env::temp_dir().join(format!("wayexpand-sync-cache-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-sync-cache-{}", std::process::id()));
     let deferred_marker =
-        std::env::temp_dir().join(format!("wayexpand-deferred-cache-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-deferred-cache-{}", std::process::id()));
     let _ = std::fs::remove_file(&sync_marker);
     let _ = std::fs::remove_file(&deferred_marker);
     let config_for = |marker: &std::path::Path| {
@@ -5163,7 +5164,7 @@ fn deferred_command_preserves_case_cache_and_undo_semantics() {
 #[cfg(unix)]
 #[test]
 fn deferred_command_without_workers_fails_closed_without_running() {
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-deferred-no-workers-{}",
         std::process::id()
     ));
@@ -5200,7 +5201,7 @@ fn deferred_command_without_workers_fails_closed_without_running() {
 #[test]
 fn deferred_command_is_not_run_after_input_generation_changes() {
     let marker =
-        std::env::temp_dir().join(format!("wayexpand-deferred-stale-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-deferred-stale-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
     let config = Config::parse(&format!(
         r#"
@@ -5232,7 +5233,7 @@ fn deferred_command_is_not_run_after_input_generation_changes() {
 #[test]
 fn deferred_command_is_not_run_after_focus_changes_without_input() {
     let marker =
-        std::env::temp_dir().join(format!("wayexpand-deferred-focus-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-deferred-focus-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
     let config = Config::parse(&format!(
         r#"
@@ -5281,9 +5282,9 @@ fn queued_async_command_that_becomes_stale_is_discarded_before_spawn() {
         Instant::now().elapsed().as_nanos()
     );
     let starts: Vec<_> = (0..ASYNC_COMMAND_WORKER_COUNT)
-        .map(|index| std::env::temp_dir().join(format!("wayexpand-worker-{suffix}-{index}")))
+        .map(|index| crate::short_temp_dir().join(format!("wayexpand-worker-{suffix}-{index}")))
         .collect();
-    let stale_marker = std::env::temp_dir().join(format!("wayexpand-worker-{suffix}-stale"));
+    let stale_marker = crate::short_temp_dir().join(format!("wayexpand-worker-{suffix}-stale"));
     for path in starts.iter().chain(std::iter::once(&stale_marker)) {
         let _ = std::fs::remove_file(path);
     }
@@ -5404,11 +5405,11 @@ fn queued_async_command_that_becomes_stale_is_discarded_before_spawn() {
 #[test]
 fn dropping_async_runtime_discards_queued_commands() {
     let first_marker =
-        std::env::temp_dir().join(format!("wayexpand-shutdown-first-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-shutdown-first-{}", std::process::id()));
     let second_marker =
-        std::env::temp_dir().join(format!("wayexpand-shutdown-second-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-shutdown-second-{}", std::process::id()));
     let release =
-        std::env::temp_dir().join(format!("wayexpand-shutdown-release-{}", std::process::id()));
+        crate::short_temp_dir().join(format!("wayexpand-shutdown-release-{}", std::process::id()));
     let _ = std::fs::remove_file(&first_marker);
     let _ = std::fs::remove_file(&second_marker);
     let _ = std::fs::remove_file(&release);
@@ -5515,7 +5516,7 @@ fn completion_backpressure_yields_to_shutdown() {
 
 #[test]
 fn deferred_command_respects_engine_disable_commands_policy() {
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-deferred-disabled-{}",
         std::process::id()
     ));
@@ -5645,6 +5646,14 @@ fn explicit_insert_by_trigger_follows_the_typed_expansion_safety_rules() {
         trigger = ";off"
         replacement = "disabled"
         enabled = false
+
+        [[expansion]]
+        trigger = ";work"
+        replacement = "in a switched-off group"
+        group = "work"
+
+        [settings]
+        disabled_groups = ["work"]
         "#,
     )
     .unwrap();
@@ -5658,6 +5667,7 @@ fn explicit_insert_by_trigger_follows_the_typed_expansion_safety_rules() {
     assert!(!result.undoable && !result.command_backed);
 
     assert_eq!(engine.prepare_insert(";off"), Err(InsertError::NotFound));
+    assert_eq!(engine.prepare_insert(";work"), Err(InsertError::NotFound));
     assert_eq!(engine.prepare_insert("missing"), Err(InsertError::NotFound));
     assert_eq!(
         engine.prepare_insert(";cmd"),
@@ -6435,7 +6445,7 @@ fn usage_report_saturates_daily_expansion_totals() {
 #[test]
 fn usage_stats_round_trip_through_a_private_file() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = std::env::temp_dir().join(format!("wayexpand-usage-{}", std::process::id()));
+    let directory = crate::short_temp_dir().join(format!("wayexpand-usage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let path = crate::usage_stats_path(&directory.join("expansions.toml"));
@@ -6499,7 +6509,7 @@ impl FakeFormHelper {
         let guard = FORM_HELPER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::short_temp_dir().join(format!(
             "wayexpand-form-helper-{name}-{}",
             std::process::id()
         ));
@@ -6675,7 +6685,7 @@ fn form_helper_reports_incomplete_output_when_detached_descendant_holds_pipe() {
     // signal that it started before letting the helper exit; otherwise a
     // heavily scheduled runner can finish the helper before `setsid` starts,
     // turning this into a malformed-JSON test instead of a pipe-lifetime test.
-    let marker = std::env::temp_dir().join(format!(
+    let marker = crate::short_temp_dir().join(format!(
         "wayexpand-form-pipe-holder-started-{}",
         std::process::id()
     ));
@@ -6976,7 +6986,7 @@ fn form_values_are_sent_to_the_named_broker_action_and_its_result_inserts() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
+    let directory = crate::short_temp_dir().join(format!(
         "wayexpand-form-action-{}-{nonce}",
         std::process::id()
     ));
@@ -7055,7 +7065,7 @@ fn named_hotkey_action_is_sent_to_broker_without_capturing_output() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
+    let directory = crate::short_temp_dir().join(format!(
         "wayexpand-hotkey-action-{}-{nonce}",
         std::process::id()
     ));
@@ -9873,4 +9883,27 @@ fn an_apostrophe_after_evicted_text_is_not_a_word_boundary() {
         let fired = run(&mut engine, "xy 'bar ");
         assert_eq!(fired.len(), 1, "deferred={deferred}");
     }
+}
+
+/// An explicit insert involves no typed key, so nothing else invalidates
+/// the previous expansion's undo record. When the inserted output cannot be
+/// undone itself (here a `{{cursor}}` snippet), that older record must go,
+/// or the undo chord would erase text around the moved caret.
+#[test]
+fn an_output_that_cannot_be_undone_clears_the_older_undo_record() {
+    let config = Config::parse(
+        "[settings]\nundo_chord = \"Ctrl+Z\"\n[[expansion]]\ntrigger = \":sig\"\nreplacement = \"regards\"\n[[expansion]]\ntrigger = \":cur\"\nreplacement = \"a{{cursor}}b\"\n",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    let first = engine.process(InputEvent::Text(":sig".into()))[0].clone();
+    engine.commit_applied_expansion(&first);
+    assert!(engine.prepare_undo(&chord).is_some());
+
+    let inserted = engine.prepare_insert(":cur").unwrap();
+    assert!(inserted.cursor_offset.is_some());
+    engine.commit_applied_expansion(&inserted);
+
+    assert!(engine.prepare_undo(&chord).is_none());
 }

@@ -14,7 +14,11 @@
 //! wx-e2e-clip [--primary] read TYPE
 //!     Write the selection's TYPE bytes to stdout; nothing when the
 //!     selection does not offer TYPE.
+//! wx-e2e-clip [--primary] clear
+//!     Clear the selection.
 //! ```
+//!
+//! Exits with status 3 when the compositor lacks ext-data-control.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -145,6 +149,11 @@ wayland_client::delegate_noop!(State: ignore ExtDataControlManagerV1);
 
 const USAGE: &str = "usage: wx-e2e-clip [--primary] offer TYPE=FILE... | types | read TYPE";
 
+/// Exit status when the compositor lacks `ext_data_control_manager_v1` (or
+/// a seat): the only failure after which scripts may use wl-clipboard,
+/// which maps a surface and moves keyboard focus on KWin.
+const UNSUPPORTED_EXIT: i32 = 3;
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let primary = args.first().is_some_and(|arg| arg == "--primary");
@@ -166,7 +175,7 @@ fn main() -> Result<()> {
                 state.payloads.push((mime_type.to_owned(), payload));
             }
         }
-        ("types", 0) | ("read", 1) => {}
+        ("types", 0) | ("read", 1) | ("clear", 0) => {}
         _ => bail!(USAGE),
     }
 
@@ -176,9 +185,24 @@ fn main() -> Result<()> {
     connection.display().get_registry(&handle, ());
     queue.roundtrip(&mut state)?;
     let (Some(seat), Some(manager)) = (state.seat.clone(), state.manager.clone()) else {
-        bail!("the compositor offers no wl_seat or ext_data_control_manager_v1");
+        // A distinct status, so scripts fall back to wl-clipboard only where
+        // the protocol is missing, never after a transient failure.
+        eprintln!("the compositor offers no wl_seat or ext_data_control_manager_v1");
+        std::process::exit(UNSUPPORTED_EXIT);
     };
     let device = manager.get_data_device(&seat, &handle, ());
+
+    if command == "clear" {
+        if primary {
+            device.set_primary_selection(None);
+        } else {
+            device.set_selection(None);
+        }
+        queue.roundtrip(&mut state)?;
+        device.destroy();
+        connection.flush()?;
+        return Ok(());
+    }
 
     if command == "offer" {
         let source = manager.create_data_source(&handle, ());

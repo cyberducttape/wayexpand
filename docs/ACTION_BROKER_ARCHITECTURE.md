@@ -112,10 +112,18 @@ program before launch.
 
 `server_env` values are read from the broker's environment and cannot be
 overridden by an IPC client. Use `client_forward_env` only for values that a
-same-UID client is explicitly allowed to provide. Loader and interpreter
-variables such as `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PERL5LIB`,
-`RUBYOPT`, `BASH_ENV`, `ENV`, and `PATH` are rejected unless an action opts into
-`allow_dangerous_env = true`. Socket peer credentials identify the connecting
+same-UID client is explicitly allowed to provide. Loader, shell and
+interpreter variables are rejected unless an action opts into
+`allow_dangerous_env = true`: every `LD_*` name (including `LD_AUDIT`),
+exported shell functions (`BASH_FUNC_*`), `PATH`, `IFS`, `BASH_ENV`, `ENV`,
+`SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, and the module-path, start-up and
+option variables of Python, Perl, Ruby, Node.js, Lua, Tcl, Java and Git (for
+example `PYTHONPATH`, `PERL5OPT`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS` and
+`GIT_CONFIG_PARAMETERS`), Git's config-file and helper-program variables
+(`GIT_CONFIG_GLOBAL`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS` and the
+like), `GLIBC_TUNABLES`, and `OPENSSL_CONF`/`OPENSSL_ENGINES`. This is a
+denylist, so it cannot name every variable some program reads; forward only
+the names an action needs. Socket peer credentials identify the connecting
 process, but UID equality alone does not authorize an action. Before every
 execution, the broker asks the active desktop's polkit authority to authorize
 that kernel-identified PID, process start time, UID, and action ID. The
@@ -343,6 +351,12 @@ loader and every library or data file the application needs in `read_paths`.
 This is an explicit compatibility tradeoff: an incomplete dependency list
 causes the action to fail closed when it starts or accesses a missing file.
 Add `/proc` to `read_paths` only for a reviewed action that needs it.
+On kernels whose Landlock mediates connections to named `AF_UNIX` sockets
+(Landlock ABI 9 and later), a sandboxed action can connect only to sockets
+under its read paths, including the compatible profile's runtime
+directories. To let it reach a session service or a local proxy, list that
+socket or its directory in `read_paths`. Older kernels do not mediate these
+connections.
 When `deny_network` is true, a child seccomp filter rejects creation of
 IPv4, IPv6, packet, and netlink sockets, and rejects `io_uring_setup`; local
 `AF_UNIX` sockets remain available. The child receives no pre-opened network
@@ -354,7 +368,12 @@ then determine what happens. The packaged service also blocks direct IP
 networking for every action but does not block such local IPC proxying.
 `deny_devices` blocks access to paths outside the
 Landlock allowlist (including `/dev`), `ioctl`, receipt of file descriptors via
-`recvmsg`/`recvmmsg`, and creation of device nodes. It rejects `log_output`
+`recvmsg`/`recvmmsg` and io_uring (whose `IORING_OP_RECVMSG` would otherwise
+receive them), taking a descriptor from another process (`pidfd_getfd`,
+`ptrace`, `process_vm_readv`/`process_vm_writev`, also denied by
+`deny_network`, since a copied socket would bypass it), and creation of
+device nodes. Blocking `recvmsg` also stops
+client libraries that read through it, such as D-Bus and Wayland clients. It rejects `log_output`
 because inherited broker output could be a terminal descriptor. This is a
 restricted device-access profile, not a complete device namespace: descriptors
 already inherited by the broker or device nodes inside explicitly granted

@@ -41,15 +41,18 @@ impl ExpansionEngine {
     /// Prepare an explicit insertion of the snippet whose configured trigger
     /// is `trigger`, at the cursor, with nothing erased. The same safety rules
     /// as typed expansion apply: pause and sensitive fields refuse, app filters
-    /// fail closed, and command-backed snippets are never run this way.
+    /// fail closed, switched-off groups are not found, and command-backed
+    /// snippets are never run this way.
     pub fn prepare_insert(&self, trigger: &str) -> Result<ExpansionResult, InsertError> {
         let (config_index, expansion) = self
             .config
             .expansion
             .iter()
             .enumerate()
+            // A snippet in a switched-off group is treated like a disabled
+            // one, as it is for typed expansion and `{{snippet:...}}`.
             .find(|(_, expansion)| {
-                expansion.is_keyboard_matchable() && expansion.answers_to(trigger)
+                self.config.expansion_is_active(expansion) && expansion.answers_to(trigger)
             })
             .ok_or(InsertError::NotFound)?;
         if self.user_paused {

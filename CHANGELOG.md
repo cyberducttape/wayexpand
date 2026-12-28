@@ -4,6 +4,192 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal paste no longer reports a delivered expansion as "may have
+  partially applied" when the terminal reads the clipboard before the
+  post-dispatch barrier. A dispatch-window read now counts as the paste
+  only when the clipboard manager already declined the offer (it read
+  KDE's secret hint, and no text, before the paste key) and no other read
+  came first; every other case stays unattributed.
+- `wayexpand sync` combines and validates pulled changes in a private
+  staging worktree and moves the live library only to an already validated
+  commit, with `git reset --keep`, which refuses rather than overwrite an
+  edit saved during the sync. A rejected pull no longer hard-resets the
+  library, and the check against installed packs and organization snippets
+  runs on the staged result (read-only), and still runs when the library
+  already had an unrelated error: only a new or different error is refused.
+- `wayexpand pack install` checks the library a pack would produce, with the
+  staged copy in place of the installed one, before activating it, so a pack
+  that breaks the library is never visible to the daemon or IBus engine. If
+  a layer changes meanwhile and the check after activation fails, the
+  previous version is restored before the rejected copy is deleted, and a
+  failed restore, deactivation or directory sync is reported with where each
+  copy is and how to recover, instead of being ignored. The check no longer
+  writes the configuration (it used a migrating load).
+- `wayexpand pack install` (and pack update, rollback and lock sync) now
+  checks that the combined library still loads with the new pack, and undoes
+  the install if it doesn't, restoring a replaced version. A pack whose
+  trigger or hotkey clashed with another layer used to install successfully
+  and then stop the daemon from starting.
+- `wayexpand explain` (without a running daemon), `test-hotkey` and the
+  diagnostics trigger explanation use the library the daemon serves. A
+  snippet or hotkey from `snippets.d`, organization snippets or a pack was
+  reported as not existing, and a longer pack trigger was said to be cut off
+  by a shorter one of yours.
+- `wayexpand setup --check`'s terminal matching self-test (without a
+  running terminal-only daemon) reads `terminal_apps` from every snippet
+  layer. Terminals listed only in `snippets.d` were ignored and the test
+  reported "not applicable".
+- `wayexpand test`, `preview`, `context render` and the `debug` desktop
+  test use the library the daemon serves: the default configuration with
+  `snippets.d`, organization snippets and installed packs, plus
+  administrator policy. They used to read the primary file alone, so a
+  snippet from a layer was reported as missing, or a shorter trigger from
+  the primary file was shown as the match instead.
+- The GUI's test playground includes the other snippet layers when editing
+  the default library, so a pack trigger typed there shows the pack's
+  expansion instead of a shorter trigger of yours.
+- `wayexpand doctor` (text and `--json`) reports the `fcitx5_direct_commit`
+  value the daemon actually uses, resolved across snippet layers. A value set
+  in `snippets.d` or the organization layer was reported as off.
+- `wayexpand ibus status` (and the doctor's IBus chain) reports the
+  `compatibility_mode` the engine actually uses, resolved across snippet
+  layers and organization policy. A mode set in `snippets.d` or the
+  organization layer was ignored, and the check wrongly failed with "every
+  IBus replacement is refused".
+- `wayexpand sync` on the default library also checks that pulled changes
+  still load together with installed packs and organization snippets, and
+  keeps the local library if they don't. A synced trigger that a pack also
+  defined used to be applied, and the daemon then failed to load.
+- Saving the default library from the GUI, the TUI or a CLI command is
+  refused when the edit would stop it loading together with its other layers
+  (for example a trigger an installed pack already uses). Such a save used to
+  succeed, and the daemon then failed to start.
+- `wayexpand import ... --add` into the default library now skips imported
+  snippets whose trigger another layer (an installed pack, `snippets.d`, or
+  organization snippets) already uses, and reports them as conflicts. They
+  used to be added, and the daemon then failed to load the combined library.
+- CLI error messages no longer repeat a cause. Errors whose message
+  already includes their cause (for example "could not parse Espanso
+  YAML: …") printed that cause a second time.
+- `wayexpand setup` paths for the evdev, uinput and IBus routes now report
+  an invalid configuration through its safe summary with the configuration
+  exit code, as other commands do. Before, they printed the raw parse
+  error, which quotes the offending line of the file, and exited with 1.
+  The GUI's configuration status does the same for layered configuration
+  errors.
+- `wayexpand import … --add` and `wayexpand setup --verify-unverified` do
+  the same. A destination library that did not parse printed its
+  offending line, and a merge that failed validation could quote
+  template text.
+- `wayexpand import … --add` no longer adds an imported snippet that
+  includes (`{{snippet:...}}`) a trigger the library already defines
+  differently. The library's definition is kept, so the imported snippet
+  would have expanded the library's text instead of the text it was
+  imported with. It is now counted as a conflict, as is anything that
+  includes it. The GUI's import screen had its own copy of the merge with
+  the same flaw; both now use one shared merge in `wayexpand-core`.
+- The GUI's "Replace current library" import no longer resets settings,
+  removes hotkeys, or clears the `[organization]` section. It replaced the
+  whole configuration with the import, which carries only defaults for
+  those; it now replaces the snippets only, as the dialog describes.
+- The layered library is validated with the settings every layer resolves
+  to. When the primary configuration was added on top, only its own settings
+  were used, so any pack relying on its own `template_env` or
+  `allow_clipboard` made the whole library fail to load, even when the user
+  had set neither. These permissions still resolve by precedence: a pack
+  cannot widen an allow-list or clipboard choice a higher layer made.
+- A picker insert that fails with an uncertain outcome (it may have partly
+  reached the application) clears the previous expansion's undo record, as
+  a typed expansion's failure already did; the undo chord could otherwise
+  erase unrelated text. A clean refusal keeps it.
+- Applying an output that cannot be undone, such as a `{{cursor}}` snippet
+  inserted from the picker or `wayexpand insert`, now clears the previous
+  expansion's undo record. With no typed key to invalidate it, the undo
+  chord could afterwards erase text around the moved caret.
+- Snippets in a switched-off group (`settings.disabled_groups`) are no
+  longer offered by the quick-insert picker, inserted by `wayexpand insert`,
+  or copied by the picker's clipboard fallback. They already stopped
+  expanding when typed and could not be included by other snippets.
+- Security: the IBus engine no longer writes the whole configuration file
+  to its log when the file does not parse. It returned the error from
+  `main`, which prints its debug form, and a TOML parse error carries the
+  entire document, so every snippet replacement reached the journal. It
+  now prints the error's location only and exits with status 1 (it
+  exited 0 before).
+- Espanso import no longer fails a whole file over one `random` or
+  `choice` variable that WayExpand's templates cannot hold. A `random`
+  with a single choice now imports as that text. A `random` with more
+  than 32 choices, or a list with an empty value, leaves just that
+  snippet out and says why. Before, the import stopped with an error
+  about template text the user never wrote.
+- Espanso import also leaves out, on their own, matches whose converted
+  replacement WayExpand cannot parse (for example `{{{v}}`, which Espanso
+  reads as a literal `{` before `{{v}}`), and nested matches that include
+  a snippet with a cursor marker. A nested match is now also left out when
+  the match it includes was itself left out; before, such a chain failed
+  the whole import.
+- An Espanso import that is still invalid (for example, snippets that
+  include each other in a cycle) reports the problem without quoting
+  snippet text, and no longer repeats the same message three times.
+  A malformed Espanso YAML file is reported by line and column only;
+  before, the error printed the surrounding lines of the file twice.
+- AutoKey import reports a phrase it cannot import, and an invalid
+  result, by the configuration error's safe summary instead of quoting
+  the phrase.
+- Stopping the daemon while the remote-desktop portal's consent dialog is
+  open at startup now cancels the portal request at once. Before, the
+  daemon waited up to 30 s for the portal, so systemd's stop timeout
+  killed it and marked the unit failed.
+- A panic in the daemon's event loop no longer skips backend teardown.
+  Like a fatal error, it now restores X11 spare keycodes and closes the
+  portal session (within the shutdown budget) before the panic ends the
+  process.
+- Clicking a refusal notice's copy action while earlier copies are still
+  stopping now shows "Snippet copy rejected: earlier copies are still
+  stopping; try again in a moment", as `wayexpand recovery` already
+  reports, instead of silently doing nothing.
+- The action broker rejects more code-injecting environment names in
+  `server_env` and `client_forward_env` unless `allow_dangerous_env` is
+  set. The list named `LD_PRELOAD` and `LD_LIBRARY_PATH` but not
+  `LD_AUDIT`, which loads code the same way, nor exported shell functions
+  (`BASH_FUNC_*`), `SHELLOPTS`, `GCONV_PATH` or the option variables of
+  Perl, Node.js, Java and Git. A configuration that forwards one of these
+  now fails to load; add `allow_dangerous_env = true` to that action if
+  it is intended.
+- Broker actions with `deny_devices` or `deny_network` can no longer take a
+  descriptor from another process (`pidfd_getfd`, `ptrace`,
+  `process_vm_readv`/`process_vm_writev`). Where Yama's `ptrace_scope` is 0,
+  an action could otherwise copy a device descriptor or a connected socket
+  from a same-user process.
+- A broker action with `deny_devices` can no longer receive a file
+  descriptor through io_uring. The profile blocked `recvmsg` and
+  `recvmmsg`, but io_uring's `IORING_OP_RECVMSG` receives descriptors
+  without either, and io_uring was blocked only by `deny_network`.
+- Sandboxed broker actions can reach local Unix sockets again on recent
+  kernels. On a kernel whose Landlock mediates connections to named Unix
+  sockets (Landlock ABI 9 and later), the sandbox handled that right but
+  granted it nowhere, so every such connection was refused, contrary to
+  `deny_network`'s documented local `AF_UNIX` access. A read path now also
+  allows connecting to sockets beneath it; sockets elsewhere stay refused.
+- `wayexpand profile switch` no longer loses an edit saved while it runs.
+  It read the library, saved that copy into the outgoing profile, then
+  wrote the selected profile over the library unconditionally; an edit
+  saved in between (by the GUI or an editor) ended up in neither. The
+  switch now refuses with a conflict and leaves the edit in place, and its
+  rollback after a failure no longer overwrites a newer save.
+- Edits in a snippet layer directory created after WayExpand started, or
+  one removed and recreated (a package upgrade can do that), are picked up
+  immediately again. Such a directory had no filesystem watch, so its edits
+  waited for the periodic check: up to 60 s in the daemon (fleet mode),
+  until the daemon restarted, and up to 30 s in the IBus engine. One
+  example is the user's `snippets.d` after the first `wayexpand sync`
+  creates it. Both now notice the directory and watch it. Likewise, when a
+  symlinked library is re-pointed into another directory (by a dotfile
+  manager, say), the daemon now watches the new directory, not the old one.
+  The IBus engine watched only the symlink's own directory, so an edit to
+  the real file waited up to 30 s while its watcher read as active; it now
+  watches the real file's directory too, following a re-point.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
@@ -25,6 +211,35 @@ All notable changes to WayExpand are documented here.
 - CI runs every desktop integration lane when `Cargo.toml`, `Cargo.lock` or
   `rust-toolchain.toml` changes, and the concurrency lanes when a window tracker or the X11
   backend changes.
+- The evdev route follows Caps Lock and Num Lock changes it did not see as
+  key presses: a toggle lost when the kernel dropped events, or a lock the
+  compositor set itself. It read the keyboard LEDs only once, so such a
+  change made it match the wrong case until the next layout change. It now
+  takes the lock from the latest LED the compositor wrote, as an absolute
+  state, before the next key press. The comparison waits half a second after
+  a lock key that state tracked itself, because that key's LED update may
+  still be coming, and it catches up afterwards. Keyboards with their own
+  layout state (Sway) wait for their own lock keys only, each lock waits
+  on its own, an LED write from before a newer lock key is discarded, and
+  key repeats are reconciled like presses. A Caps Lock or
+  Num Lock LED that the keymap uses for something else, such as the layout
+  group with `grp_led:caps`, is ignored.
+- Saving the snippet library can no longer delete an editor's save. When
+  an editor saved during a WayExpand save, WayExpand swapped the editor's
+  version back, and if yet another save raced that swap it swapped again
+  and deleted the version left over; a newer editor save could be lost that
+  way. WayExpand now swaps back at most once, deletes only its own file, and
+  keeps any other displaced version as `expansions.toml.conflict-*` beside
+  the configuration, naming it in the error and saying whether this save
+  was applied. A daemon reload whose legacy-ID migration races an editor
+  retries on the newer file a few times before reporting the conflict. On
+  filesystems without rename-exchange, an editor that rewrote the file in
+  place after WayExpand checked it was still overwritten; the live file is
+  now set aside and the new one hard-linked in, so neither kind of edit is
+  lost, and such filesystems without hard links refuse the save instead.
+  The error says when a kept file's permissions could not be restricted or
+  the directory could not be synced, and never moves a kept file that is
+  not a regular file owned by you.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,

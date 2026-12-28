@@ -42,7 +42,14 @@ pub(crate) fn prepare(
         _ => ABI::V9,
     };
     let all_rights = AccessFs::from_all(abi);
-    let read_rights = AccessFs::from_read(abi);
+    // Landlock ABI 9 and later also mediate connecting to named Unix
+    // sockets (`ResolveUnix`). Handling every right the kernel offers while
+    // granting that one nowhere refused every such connection there, unlike
+    // older kernels and unlike `deny_network`'s documented AF_UNIX access
+    // to local proxies and services. A path the action may read also lets
+    // it connect to sockets beneath it; the rest of the filesystem stays
+    // closed. The intersection drops the right on kernels without it.
+    let read_rights = AccessFs::from_read(abi) | (all_rights & AccessFs::ResolveUnix);
     let write_rights = AccessFs::from_write(abi) & !AccessFs::IoctlDev & !AccessFs::ResolveUnix;
 
     let ruleset = Ruleset::default()
@@ -239,6 +246,24 @@ fn build_action_filter(
         filter.push(statement(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
     }
 
+    if deny_network || deny_devices {
+        // Taking a descriptor from another process bypasses both profiles:
+        // pidfd_getfd copies any open file (a connected TCP socket, a
+        // device), and ptrace or process_vm_* let an action act through a
+        // same-user process that holds one. Whether the kernel allows these
+        // depends on Yama's ptrace_scope (0 on some distributions), so the
+        // sandbox denies them itself.
+        for syscall in [
+            libc::SYS_pidfd_getfd,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+        ] {
+            filter.push(jump(syscall as u32, 0, 1));
+            filter.push(deny());
+        }
+    }
+
     if deny_network {
         // AF_UNIX remains available for local IPC. All other socket families,
         // including IPv4/IPv6, packet, and netlink, fail with EPERM.
@@ -266,7 +291,17 @@ fn build_action_filter(
         // prevents receiving device descriptors over AF_UNIX. The action's
         // stdio is non-device (pipes or /dev/null); log_output is rejected by
         // config validation for this profile.
-        for syscall in [libc::SYS_ioctl, libc::SYS_recvmsg, libc::SYS_recvmmsg] {
+        //
+        // io_uring is denied too: IORING_OP_RECVMSG receives descriptors
+        // (SCM_RIGHTS) without calling recvmsg(2), so an action with only
+        // this profile could otherwise take a device descriptor from a local
+        // socket and read or write it.
+        for syscall in [
+            libc::SYS_ioctl,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_io_uring_setup,
+        ] {
             filter.push(jump(syscall as u32, 0, 1));
             filter.push(deny());
         }
@@ -305,6 +340,108 @@ mod tests {
         assert_eq!(filter[2].k, 0x8000_0000);
     }
 
+    /// The filter's verdict for a native system call `nr` with first
+    /// argument `arg0`, by interpreting the instructions it is built from.
+    fn verdict(filter: &[libc::sock_filter], nr: u32, arg0: u32) -> u32 {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => 0xc000_003e,
+            "aarch64" => 0xc000_00b7,
+            _ => 0xc000_00f3,
+        };
+        let (mut accumulator, mut pc) = (0u32, 0usize);
+        loop {
+            let instruction = filter[pc];
+            let code = u32::from(instruction.code);
+            match code {
+                c if c == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS => {
+                    accumulator = match instruction.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => arg0,
+                        offset => panic!("unexpected load offset {offset}"),
+                    };
+                    pc += 1;
+                }
+                c if c == libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K => {
+                    let taken = accumulator == instruction.k;
+                    pc += 1 + usize::from(if taken {
+                        instruction.jt
+                    } else {
+                        instruction.jf
+                    });
+                }
+                c if c == libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K => {
+                    let taken = accumulator & instruction.k != 0;
+                    pc += 1 + usize::from(if taken {
+                        instruction.jt
+                    } else {
+                        instruction.jf
+                    });
+                }
+                c if c == libc::BPF_RET | libc::BPF_K => return instruction.k,
+                other => panic!("unexpected instruction {other:#x}"),
+            }
+        }
+    }
+
+    const ALLOW: u32 = 0x7fff_0000;
+    const EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
+
+    /// IORING_OP_RECVMSG receives descriptors without recvmsg(2), so the
+    /// device profile must deny io_uring as it denies recvmsg; it was denied
+    /// only by the network profile.
+    #[test]
+    fn the_device_profile_denies_every_way_to_receive_a_descriptor() {
+        let devices = build_action_filter(false, true).unwrap();
+        for syscall in [
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_io_uring_setup,
+            libc::SYS_ioctl,
+        ] {
+            assert_eq!(
+                verdict(&devices, syscall as u32, 0),
+                EPERM,
+                "syscall {syscall}"
+            );
+        }
+        assert_eq!(verdict(&devices, libc::SYS_read as u32, 0), ALLOW);
+        assert_eq!(
+            verdict(&devices, libc::SYS_socket as u32, libc::AF_INET as u32),
+            ALLOW,
+            "the device profile alone leaves networking to the network profile"
+        );
+
+        let network = build_action_filter(true, false).unwrap();
+        assert_eq!(verdict(&network, libc::SYS_io_uring_setup as u32, 0), EPERM);
+        // Neither profile may take a descriptor from another process.
+        for filter in [&devices, &network] {
+            for syscall in [
+                libc::SYS_pidfd_getfd,
+                libc::SYS_ptrace,
+                libc::SYS_process_vm_readv,
+                libc::SYS_process_vm_writev,
+            ] {
+                assert_eq!(
+                    verdict(filter, syscall as u32, 0),
+                    EPERM,
+                    "syscall {syscall}"
+                );
+            }
+        }
+        let unrestricted = build_action_filter(false, false).unwrap();
+        assert_eq!(verdict(&unrestricted, libc::SYS_ptrace as u32, 0), ALLOW);
+        assert_eq!(
+            verdict(&network, libc::SYS_socket as u32, libc::AF_INET as u32),
+            EPERM
+        );
+        assert_eq!(
+            verdict(&network, libc::SYS_socket as u32, libc::AF_UNIX as u32),
+            ALLOW
+        );
+        assert_eq!(verdict(&network, libc::SYS_recvmsg as u32, 0), ALLOW);
+    }
+
     #[test]
     #[ignore = "invoked by ActionExecutor with a per-action sandbox"]
     fn action_executor_restriction_probe_child() {
@@ -341,6 +478,21 @@ mod tests {
         let mut proxy_response = [0; 4];
         std::io::Read::read_exact(&mut proxy, &mut proxy_response).unwrap();
         assert_eq!(&proxy_response, b"pong");
+        // A socket outside the read paths: refused where Landlock mediates
+        // Unix socket connections (ABI 9 and later), reachable otherwise.
+        let outside = std::env::var("WAYEXPAND_TEST_OUTSIDE_SOCKET")
+            .expect("the outside socket should be explicitly forwarded");
+        let outside_refused = std::env::var("WAYEXPAND_TEST_OUTSIDE_REFUSED").as_deref() == Ok("1");
+        match std::os::unix::net::UnixStream::connect(&outside) {
+            Ok(_) => assert!(
+                !outside_refused,
+                "a socket outside the read paths was reachable"
+            ),
+            Err(error) => {
+                assert!(outside_refused, "outside socket refused: {error}");
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        }
         let io_uring = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_setup,

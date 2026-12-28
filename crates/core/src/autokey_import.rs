@@ -84,8 +84,17 @@ pub enum AutoKeyImportError {
     DuplicateTrigger { path: String, trigger: String },
     #[error("strict AutoKey import rejected {entry}: {reason}")]
     StrictRejected { entry: String, reason: String },
-    #[error("imported AutoKey configuration is invalid: {0}")]
-    Invalid(#[from] ConfigError),
+    /// Shown through [`ConfigError::safe_summary`], and deliberately not
+    /// exposed as the error source, so neither this message nor a printed
+    /// cause chain quotes phrase text.
+    #[error("imported AutoKey configuration is invalid: {}", .0.safe_summary())]
+    Invalid(ConfigError),
+}
+
+impl From<ConfigError> for AutoKeyImportError {
+    fn from(error: ConfigError) -> Self {
+        Self::Invalid(error)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -282,14 +291,14 @@ pub fn import_autokey(
                     if mode == AutoKeyImportMode::Strict {
                         return Err(AutoKeyImportError::StrictRejected {
                             entry: relative,
-                            reason: error.to_string(),
+                            reason: error.safe_summary(),
                         });
                     }
                     report.skipped += 1;
                     report.needs_review += 1;
                     report.warnings.push(AutoKeyImportWarning {
                         entry: relative,
-                        reason: error.to_string(),
+                        reason: error.safe_summary(),
                         remediation: "Repair the phrase trigger or replacement so it satisfies WayExpand configuration validation, then retry the import.".into(),
                     });
                     continue;
@@ -869,6 +878,32 @@ mod tests {
             import_autokey(&directory.0, AutoKeyImportMode::Strict),
             Err(AutoKeyImportError::StrictRejected { entry, .. }) if entry == "invalid.txt"
         ));
+    }
+
+    /// A phrase WayExpand cannot express is reported by the configuration
+    /// error's safe summary, which never quotes the phrase.
+    #[test]
+    fn rejected_phrases_are_reported_without_quoting_them() {
+        let directory = TestDirectory::new();
+        directory.phrase("code.txt", "if (x) {<cursor>}", &metadata(&[";if"]));
+        directory.phrase("ok.txt", "plain", &metadata(&[";ok"]));
+
+        let imported = import_autokey(&directory.0, AutoKeyImportMode::Permissive).unwrap();
+        assert_eq!(imported.report.imported, 1);
+        let reason = &imported.report.warnings[0].reason;
+        assert!(reason.contains("invalid replacement template"), "{reason}");
+        assert!(!reason.contains("{cursor"), "{reason}");
+        let Err(AutoKeyImportError::StrictRejected { reason, .. }) =
+            import_autokey(&directory.0, AutoKeyImportMode::Strict)
+        else {
+            panic!("strict import must reject the phrase");
+        };
+        // A fixed message: the reason can carry a file owner's uid, which
+        // CodeQL treats as sensitive in a log line.
+        assert!(
+            !reason.contains("{cursor"),
+            "the strict rejection quotes the phrase"
+        );
     }
 
     #[test]

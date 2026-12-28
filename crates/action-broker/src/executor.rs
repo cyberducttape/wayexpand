@@ -978,7 +978,7 @@ mod tests {
     fn pinned_shebang_launch_uses_the_validated_inode_after_path_replacement() {
         use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-pinned-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1150,7 +1150,7 @@ mod tests {
         use std::collections::BTreeSet;
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-minimal-runtime-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1247,7 +1247,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-network-policy-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1262,6 +1262,20 @@ mod tests {
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let proxy_path = directory.join("local-proxy.sock");
         let proxy_listener = UnixListener::bind(&proxy_path).unwrap();
+        // Outside the action's read paths. A pending connection needs no
+        // accept, so whether it is refused is up to the sandbox alone.
+        let outside_directory = directory.with_extension("outside");
+        std::fs::create_dir(&outside_directory).unwrap();
+        let outside_path = outside_directory.join("outside.sock");
+        let _outside_listener = UnixListener::bind(&outside_path).unwrap();
+        let landlock_abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                1u32,
+            )
+        };
         proxy_listener.set_nonblocking(true).unwrap();
         let proxy_thread = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1308,7 +1322,11 @@ mod tests {
                 parameters: std::collections::HashMap::new(),
                 timeout_ms: 5000,
                 server_env: vec![],
-                client_forward_env: vec!["WAYEXPAND_TEST_PROXY_SOCKET".into()],
+                client_forward_env: vec![
+                    "WAYEXPAND_TEST_PROXY_SOCKET".into(),
+                    "WAYEXPAND_TEST_OUTSIDE_SOCKET".into(),
+                    "WAYEXPAND_TEST_OUTSIDE_REFUSED".into(),
+                ],
                 allow_dangerous_env: false,
                 inherit_env: false,
                 cwd: None,
@@ -1329,10 +1347,14 @@ mod tests {
                 action_id: "network-probe".into(),
                 timeout_ms: 5000,
                 inherit_env: false,
-                env_vars: vec![format!(
-                    "WAYEXPAND_TEST_PROXY_SOCKET={}",
-                    proxy_path.display()
-                )],
+                env_vars: vec![
+                    format!("WAYEXPAND_TEST_PROXY_SOCKET={}", proxy_path.display()),
+                    format!("WAYEXPAND_TEST_OUTSIDE_SOCKET={}", outside_path.display()),
+                    format!(
+                        "WAYEXPAND_TEST_OUTSIDE_REFUSED={}",
+                        u8::from(landlock_abi >= 9)
+                    ),
+                ],
                 stdout_capture: true,
                 parameters: std::collections::BTreeMap::new(),
             })
@@ -1340,6 +1362,7 @@ mod tests {
         let response = response.unwrap();
         proxy_thread.join().unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::remove_dir_all(&outside_directory).unwrap();
         let output = response.output().expect("probe action should succeed");
         assert_eq!(output.exit_code, 0, "{}", output.stderr);
         assert!(
@@ -1356,7 +1379,7 @@ mod tests {
     async fn landlock_profile_allows_writes_only_under_granted_directories() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-landlock-write-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1417,7 +1440,7 @@ mod tests {
     async fn executor_revalidates_the_program_immediately_before_launch() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-revalidate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1765,7 +1788,7 @@ mod tests {
     async fn broker_shutdown_kills_action_before_its_delayed_side_effect() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-delayed-side-effect-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1884,7 +1907,7 @@ mod tests {
     async fn executor_does_not_start_action_after_shutdown_is_published() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-shutdown-before-start-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

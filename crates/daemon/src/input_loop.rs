@@ -133,7 +133,6 @@ const IDLE_STDIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Idle maintenance cadence for reload/pause/stop checks.
 pub(crate) const IDLE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 
-pub use crate::output_loop::connect_output_backend;
 use crate::output_loop::OutputConnectError;
 use crate::{control, status};
 
@@ -201,9 +200,16 @@ pub fn connect_input_method_session(
     // ordering is the keyboard-safety boundary: once the source exists, the
     // compositor is allowed to grant it an exclusive keyboard grab.
     let key_injector =
-        connect_output_backend("libei", persist_portal_token, false, portal_token_path).map_err(
-            |error| key_pass_through_failure(control, config_path, config_healthy, error),
-        )?;
+        crate::output_loop::connect_cancelled_on_stop(&control.stop_requested, |cancellation| {
+            crate::output_loop::connect_output_backend_with_cancellation(
+                "libei",
+                persist_portal_token,
+                false,
+                portal_token_path,
+                cancellation,
+            )
+        })
+        .map_err(|error| key_pass_through_failure(control, config_path, config_healthy, error))?;
     attach_key_pass_through(control, config_path, config_healthy, key_injector)
 }
 

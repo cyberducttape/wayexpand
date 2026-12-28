@@ -11,3 +11,12 @@ pub(crate) mod policy;
 pub(crate) mod security;
 pub(crate) mod status;
 pub(crate) mod support;
+
+/// Whether `fcitx5_direct_commit` is on in the configuration the daemon
+/// serves. Settings are resolved across the primary file and its snippet
+/// layers, so the primary file alone can disagree with the daemon. A
+/// library that does not load serves nothing, so the setting is off.
+pub(crate) fn effective_fcitx5_direct_commit(path: &std::path::Path) -> bool {
+    wayexpand_core::EffectiveLibrary::load(path)
+        .is_ok_and(|library| library.config.settings.fcitx5_direct_commit)
+}

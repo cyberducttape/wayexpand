@@ -134,6 +134,49 @@ pub(super) struct ConfigWatcher {
     /// Held so its watches stay registered.
     pub(super) _watcher: RecommendedWatcher,
     pub(super) complete: bool,
+    /// Each fleet layer directory with the device and inode it had when the
+    /// watches were added (`None`: it did not exist). A directory created
+    /// later was never watched, and one removed and recreated lost its
+    /// watch with the old inode.
+    pub(super) fleet_directories: Vec<(PathBuf, Option<(u64, u64)>)>,
+    /// The configuration path, and the directory of the file it resolved to
+    /// when the watches were added. A symlinked library re-pointed into
+    /// another directory (by a dotfile manager, say) is read from there,
+    /// but only the old directory was watched.
+    pub(super) config_path: PathBuf,
+    pub(super) resolved_parent: Option<PathBuf>,
+}
+
+impl ConfigWatcher {
+    /// Whether the directories this watcher must cover changed since it
+    /// started: a fleet layer directory appeared, disappeared or was
+    /// replaced, or the configuration now resolves into another directory.
+    /// A new watcher is then needed to see edits there without waiting for
+    /// the integrity poll.
+    pub(super) fn layout_changed(&self) -> bool {
+        resolved_parent(&self.config_path) != self.resolved_parent
+            || self
+                .fleet_directories
+                .iter()
+                .any(|(directory, identity)| directory_identity(directory) != *identity)
+    }
+}
+
+/// The directory of the file `path` resolves to.
+fn resolved_parent(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| resolved.parent().map(Path::to_path_buf))
+}
+
+/// The device and inode of `path` if it is a directory (following
+/// symlinks, as the watch does).
+pub(super) fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 pub(super) fn start_config_watcher(
@@ -156,6 +199,9 @@ pub(super) fn start_config_watcher(
     }
     filter.trees.push(parent.join("snippets.d"));
     watched_paths.insert(parent);
+    // Recorded before the watches, so a re-point in between is seen by the
+    // next comparison.
+    let resolved_directory = resolved_parent(path);
     if let Ok(resolved) = fs::canonicalize(path) {
         if let Some(parent) = resolved.parent() {
             filter.trees.push(parent.join("snippets.d"));
@@ -201,8 +247,13 @@ pub(super) fn start_config_watcher(
         return None;
     }
 
+    let mut fleet_identities = Vec::with_capacity(fleet_directories.len());
     for directory in fleet_directories {
-        if !directory.is_dir() {
+        // Recorded before the watch, so a replacement in between is seen
+        // by the next comparison.
+        let identity = directory_identity(&directory);
+        fleet_identities.push((directory.clone(), identity));
+        if identity.is_none() {
             continue;
         }
         if let Err(error) = watcher.watch(&directory, RecursiveMode::Recursive) {
@@ -213,5 +264,8 @@ pub(super) fn start_config_watcher(
     Some(ConfigWatcher {
         _watcher: watcher,
         complete,
+        fleet_directories: fleet_identities,
+        config_path: path.to_path_buf(),
+        resolved_parent: resolved_directory,
     })
 }

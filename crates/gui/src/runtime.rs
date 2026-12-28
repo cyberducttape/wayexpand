@@ -871,7 +871,7 @@ fn resolve_compatibility_summary(
     config.settings.compatibility_mode = CompatibilityMode::Off;
     let source = document.to_string();
     let fleet = FleetConfig::load_standard_with_base_source_and_policy(config, &source, &policy)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.safe_summary())?;
     let mode = fleet.config.settings.compatibility_mode;
     let source = fleet
         .effective_settings_sources
@@ -1011,6 +1011,10 @@ pub(crate) fn save_config(
         )
         .map_err(|error| match error {
             wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
+            // A conflict that kept another writer's version aside is shown
+            // as a persistent error naming that file and whether this save
+            // was applied; the merge-and-reload path's own status would
+            // replace that message. The next save then conflicts and merges.
             wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
             error => SaveFailure::Failed(error.safe_summary()),
         })?;
@@ -1069,7 +1073,7 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
                     &source,
                     &policy,
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.safe_summary())
             }) {
                 Ok(fleet) => {
                     let mut status = format!(

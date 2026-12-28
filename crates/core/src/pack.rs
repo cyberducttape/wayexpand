@@ -1740,7 +1740,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let unique = TEST_PACK_ID.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        crate::short_temp_dir().join(format!(
             "wayexpand-pack-{}-{nonce}-{unique}",
             std::process::id()
         ))
@@ -2195,9 +2195,17 @@ mod tests {
         set_nonblocking(&stdout).expect("make stdout nonblocking");
         let mut output = Vec::new();
         let started = Instant::now();
-        let result = drain_signature_tool_output(&mut stdout, &mut output)
-            .expect("bounded drain should yield before the total cap");
-        assert!(!result);
+        // Whether the pipe runs dry (a yield) or the producer outpaces the
+        // reader past the safety limit (an error) depends on scheduling;
+        // both return promptly, which is what is required here.
+        match drain_signature_tool_output(&mut stdout, &mut output) {
+            Ok(finished) => assert!(!finished, "continuous output reported end of output"),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                "ssh-keygen output exceeded the safety limit"
+            ),
+        }
+        assert!(output.len() <= MAX_SIGNATURE_TOOL_OUTPUT_BYTES + 8192);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "continuous output exceeded the drain budget: {:?}",
@@ -2205,6 +2213,25 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// A reader that never ends and never blocks: one call must still
+    /// return after a bounded number of reads, without reaching the cap.
+    #[test]
+    fn signature_output_drain_yields_after_a_bounded_number_of_reads() {
+        struct Endless(usize);
+        impl Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                buffer[..16].fill(b'x');
+                Ok(16)
+            }
+        }
+        let mut reader = Endless(0);
+        let mut output = Vec::new();
+        assert!(!drain_signature_tool_output(&mut reader, &mut output).unwrap());
+        assert_eq!(reader.0, 64);
+        assert_eq!(output.len(), 64 * 16);
     }
 
     #[test]

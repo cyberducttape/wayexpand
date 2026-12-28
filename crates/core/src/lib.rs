@@ -24,6 +24,7 @@ mod config_identity;
 mod daemon_client;
 mod daemon_status;
 mod desktop_name;
+mod effective_library;
 mod engine;
 mod espanso_hub;
 mod executables;
@@ -33,6 +34,7 @@ mod fleet;
 #[doc(hidden)]
 pub mod fuzzing;
 mod grapheme;
+mod import_merge;
 mod insertion_plan;
 mod keys;
 pub mod limits;
@@ -60,6 +62,7 @@ pub use autokey_import::{
     AutoKeyImportWarning,
 };
 pub use desktop_name::DesktopName;
+pub use import_merge::{merge_imported_expansions, ImportMergeStats};
 
 pub use backend::{
     configured_libei_socket, direct_libei_socket_discovered, discover_backends,
@@ -91,6 +94,9 @@ pub use daemon_client::{
     InsertDelivery, InsertFailure,
 };
 pub use daemon_status::{DaemonRouteState, DaemonStatus};
+pub use effective_library::{
+    candidate_regresses, serves_standard_layers, Candidate, EffectiveLibrary, EffectiveLibraryError,
+};
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
@@ -115,7 +121,7 @@ pub use executables::{
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
-pub use fleet::{FleetConfig, FleetError, Layer, MergeStats, Provenance};
+pub use fleet::{CandidateLayers, FleetConfig, FleetError, Layer, MergeStats, Provenance};
 pub use grapheme::remove_last_grapheme;
 pub use insertion_plan::{
     paced_output_duration_ms, paced_replacement_event_count, plan_insertion, plan_replacement,
@@ -168,3 +174,17 @@ pub use usage::{
 };
 pub use wayexpand_broker_client::ActionError;
 pub use wayland_seat::{select_wayland_seat, WaylandSeatCandidate, WaylandSeatSelectionError};
+
+/// The system temporary directory, or `/tmp` when that path is too long to
+/// hold a test's directory name and a Unix socket file name under the
+/// kernel's 108-byte `sun_path` limit. For tests that create sockets: with a
+/// long `TMPDIR` they failed with "path must be shorter than SUN_LEN".
+#[doc(hidden)]
+pub fn short_temp_dir() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    if base.as_os_str().len() <= 40 {
+        base
+    } else {
+        std::path::PathBuf::from("/tmp")
+    }
+}

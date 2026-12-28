@@ -158,8 +158,7 @@ fn render_context(args: Vec<String>) -> Result<()> {
         validate_kubernetes_context(context)?;
     }
 
-    let config =
-        Config::load(&config_path).map_err(|error| config_load_error(&config_path, error))?;
+    let config = crate::errors::load_effective_config(&config_path)?;
     let expansion = config
         .expansion
         .iter()
@@ -167,6 +166,9 @@ fn render_context(args: Vec<String>) -> Result<()> {
         .ok_or_else(|| usage_error("no snippet has that trigger or alias"))?;
     if !expansion.enabled {
         usage_bail!("the selected snippet is disabled");
+    }
+    if !config.group_enabled(&expansion.group) {
+        usage_bail!("the selected snippet's group is switched off");
     }
     if !expansion.is_keyboard_matchable() {
         usage_bail!(

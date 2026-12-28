@@ -752,7 +752,9 @@ pub fn kwin_input_method_available() -> Option<bool> {
 fn replacement_consent_check() -> IbusCheck {
     const TITLE: &str = "Replacements are allowed";
     let path = wayexpand_core::default_config_path();
-    match wayexpand_core::Config::load_read_only(&path).map(|loaded| loaded.config) {
+    // `compatibility_mode` is resolved across layers, so judge it from the
+    // library the engine serves, not the primary file alone.
+    match wayexpand_core::EffectiveLibrary::load(&path).map(|library| library.config) {
         Ok(config) if config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off => check(
             "consent",
             TITLE,
@@ -771,8 +773,10 @@ fn replacement_consent_check() -> IbusCheck {
             "consent",
             TITLE,
             IbusCheckState::Warn,
-            format!("could not read {}: {}", path.display(), error.safe_summary()),
-            Some("run `wayexpand validate`".into()),
+            // The engine serves nothing it cannot load, so a layer failure
+            // is reported, never replaced by the primary file's setting.
+            format!("could not load the library served from {}: {}", path.display(), error.safe_summary()),
+            Some("run `wayexpand validate --fleet`".into()),
         ),
     }
 }

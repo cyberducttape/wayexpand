@@ -182,6 +182,9 @@ pub struct ActionSandbox {
     /// Deny direct creation of IP, packet, and netlink sockets in this action.
     /// AF_UNIX remains available for local IPC, including connections to
     /// local proxies or services that may themselves have network access.
+    /// On kernels whose Landlock mediates connections to named Unix sockets
+    /// (ABI 9 and later), a sandboxed action connects only to sockets under
+    /// its read paths, including the compatible profile's runtime paths.
     /// This is not a no-egress guarantee. The packaged broker service also
     /// blocks direct IP networking; strict egress isolation requires a
     /// separately isolated network namespace.
@@ -189,7 +192,7 @@ pub struct ActionSandbox {
     pub deny_network: bool,
     /// Deny device access for this action. Device paths are excluded by the
     /// Landlock allowlist; device ioctls and Unix-socket descriptor reception
-    /// are blocked by seccomp. This cannot be combined with inherited output.
+    /// (recvmsg, recvmmsg and io_uring) are blocked by seccomp. This cannot be combined with inherited output.
     #[serde(default)]
     pub deny_devices: bool,
 }
@@ -451,18 +454,64 @@ fn is_interpreter_basename(basename: &str) -> bool {
     )
 }
 
+/// Names that make a program load or run code its configuration did not
+/// name: dynamic-loader settings (every `LD_*`, including `LD_AUDIT`),
+/// exported shell functions (`BASH_FUNC_*`), and interpreter start-up,
+/// module-path and option variables.
 fn is_dangerous_environment_name(name: &str) -> bool {
-    matches!(
-        name,
-        "LD_PRELOAD"
-            | "LD_LIBRARY_PATH"
-            | "PYTHONPATH"
-            | "PERL5LIB"
-            | "RUBYOPT"
-            | "BASH_ENV"
-            | "ENV"
-            | "PATH"
-    )
+    name.starts_with("LD_")
+        || name.starts_with("BASH_FUNC_")
+        || matches!(
+            name,
+            "PATH"
+                | "IFS"
+                | "BASH_ENV"
+                | "ENV"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PS4"
+                | "GCONV_PATH"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+                | "PYTHONSTARTUP"
+                | "PYTHONUSERBASE"
+                | "PERL5LIB"
+                | "PERLLIB"
+                | "PERL5OPT"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "LUA_INIT"
+                | "LUA_PATH"
+                | "LUA_CPATH"
+                | "TCLLIBPATH"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "CLASSPATH"
+                | "GIT_EXEC_PATH"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                // A config file can set core.sshCommand or core.fsmonitor.
+                | "GIT_CONFIG"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                // Programs Git runs.
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_PROXY_COMMAND"
+                | "GIT_EXTERNAL_DIFF"
+                // Loader tunables and modules OpenSSL loads.
+                | "GLIBC_TUNABLES"
+                | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
+                // Interpreter hooks that import or run a named module.
+                | "PERL5DB"
+                | "PYTHONBREAKPOINT"
+        )
 }
 
 /// Complete broker configuration.
@@ -1038,6 +1087,41 @@ mod tests {
         assert!(config.validate().is_err());
         config.allow_dangerous_env = true;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn loader_shell_and_interpreter_injection_names_are_dangerous() {
+        for name in [
+            "LD_AUDIT",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_FUNC_echo%%",
+            "SHELLOPTS",
+            "GCONV_PATH",
+            "PYTHONHOME",
+            "PERL5OPT",
+            "NODE_OPTIONS",
+            "JAVA_TOOL_OPTIONS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_SSH_COMMAND",
+            "SSH_ASKPASS",
+            "GLIBC_TUNABLES",
+            "OPENSSL_CONF",
+            "PYTHONBREAKPOINT",
+        ] {
+            assert!(is_dangerous_environment_name(name), "{name}");
+        }
+        for name in [
+            "HOME",
+            "LANG",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "OLD_PWD",
+            "XLD_X",
+        ] {
+            assert!(!is_dangerous_environment_name(name), "{name}");
+        }
     }
 
     #[test]

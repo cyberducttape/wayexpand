@@ -1,10 +1,13 @@
 //! Merge imported expansions into a library after exercising their triggers
 //! and rendering paths through the same core matcher used by the daemon.
 
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use wayexpand_core::{Config, ExpansionConfig, ExpansionEngine, InputEvent};
+use wayexpand_core::{
+    merge_imported_expansions as merge_imported, Config, ExpansionConfig, ExpansionEngine,
+    InputEvent,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct ImportAddReport {
@@ -20,25 +23,41 @@ pub(crate) struct ImportAddReport {
     pub(crate) daemon_reload_confirmed: Option<bool>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct MergeStats {
-    added: usize,
-    identical_duplicates: usize,
-    conflicts_kept: usize,
-}
-
 /// Add imported expansions to `path`, preserving existing settings and
 /// expansions. Every changed expansion is validated and smoke-tested before
 /// an atomic, revision-checked write; the old file is backed up first.
 pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAddReport> {
-    let current = Config::load_versioned(path)
-        .with_context(|| format!("could not load destination library {}", path.display()))?;
-    let (merged, stats, added_expansions) = merge_imported(&current.config, imported);
-    merged
-        .validate()
-        .context("merged import failed configuration validation")?;
+    let current =
+        Config::load_versioned(path).map_err(|error| crate::config_load_error(path, error))?;
+    let layer_expansions = other_layer_expansions(path, &current);
+    add_to_library_with_layers(path, imported, current, layer_expansions)
+}
 
-    let smoke = smoke_test_imported(&merged, &added_expansions)?;
+/// [`add_to_library`] with the snippets of the library's other layers given.
+fn add_to_library_with_layers(
+    path: &Path,
+    imported: &Config,
+    current: wayexpand_core::LoadedConfig,
+    layer_expansions: Vec<ExpansionConfig>,
+) -> Result<ImportAddReport> {
+    // The daemon loads the default library together with every layer
+    // (`snippets.d`, organization snippets, installed packs), and a trigger
+    // defined twice across them stops it loading. Treat other layers'
+    // snippets as existing ones, so a clashing import is skipped like any
+    // other conflict instead of breaking the next daemon start.
+    let mut combined = current.config.clone();
+    combined.expansion.extend(layer_expansions);
+    let (checked, stats, added_expansions) = merge_imported(&combined, imported);
+    checked.validate().map_err(|error| {
+        crate::config_error(format!(
+            "merged import failed configuration validation: {}",
+            error.safe_summary()
+        ))
+    })?;
+
+    let smoke = smoke_test_imported(&checked, &added_expansions)?;
+    let mut merged = current.config.clone();
+    merged.expansion.extend(added_expansions.iter().cloned());
     let mut report = ImportAddReport {
         added: stats.added,
         identical_duplicates: stats.identical_duplicates,
@@ -82,81 +101,57 @@ pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAdd
     Ok(report)
 }
 
+/// Snippets the daemon loads from layers other than the base file, from
+/// the shared [`wayexpand_core::EffectiveLibrary`] loader (the daemon's rule
+/// for when layers apply). They let a clashing import be skipped as a
+/// conflict. This is only a pre-filter: the save itself is refused if the
+/// served library would fail to load with the result (see
+/// `Config::apply_mutation_if_revision_matches`), so an empty list here when
+/// the layers do not load now never lets a breaking import through.
+fn other_layer_expansions(
+    path: &Path,
+    current: &wayexpand_core::LoadedConfig,
+) -> Vec<ExpansionConfig> {
+    let Ok(policy) = crate::doctor::policy::load_policy() else {
+        return Vec::new();
+    };
+    let Ok(library) = wayexpand_core::EffectiveLibrary::with_primary_revision(
+        path,
+        &policy,
+        current.config.clone(),
+        &current.revision,
+    ) else {
+        return Vec::new();
+    };
+    let Some(fleet) = library.fleet else {
+        return Vec::new();
+    };
+    // A layer entry sharing a base entry's ID replaces it in place; that is
+    // the base snippet's slot, not an extra one.
+    let base_ids: std::collections::HashSet<&str> = current
+        .config
+        .expansion
+        .iter()
+        .map(|expansion| expansion.id.as_str())
+        .collect();
+    fleet
+        .config
+        .expansion
+        .iter()
+        .filter(|expansion| {
+            fleet.expansions_source.contains_key(&expansion.trigger)
+                && !base_ids.contains(expansion.id.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     left == right
         || std::fs::canonicalize(left)
             .ok()
             .zip(std::fs::canonicalize(right).ok())
             .is_some_and(|(left, right)| left == right)
-}
-
-fn merge_imported(
-    current: &Config,
-    imported: &Config,
-) -> (Config, MergeStats, Vec<ExpansionConfig>) {
-    let mut merged = current.clone();
-    let mut stats = MergeStats::default();
-    let mut by_id = HashMap::new();
-    let mut by_trigger = HashMap::new();
-    let mut by_effective_trigger = HashMap::new();
-    for (index, existing) in merged.expansion.iter().enumerate() {
-        by_id.entry(existing.id.clone()).or_insert(index);
-        by_trigger.entry(existing.trigger.clone()).or_insert(index);
-        if existing.enabled {
-            for trigger in existing.effective_triggers() {
-                by_effective_trigger.entry(trigger).or_insert(index);
-            }
-        }
-    }
-
-    let mut added = Vec::new();
-    for candidate in &imported.expansion {
-        let candidate_triggers = candidate.effective_triggers();
-        let mut matching_index: Option<usize> = None;
-        let mut consider = |index| {
-            matching_index = Some(matching_index.map_or(index, |current| current.min(index)));
-        };
-        if let Some(&index) = by_id.get(&candidate.id) {
-            consider(index);
-        }
-        if let Some(&index) = by_trigger.get(&candidate.trigger) {
-            consider(index);
-        }
-        if candidate.enabled {
-            for trigger in &candidate_triggers {
-                if let Some(&index) = by_effective_trigger.get(trigger) {
-                    consider(index);
-                }
-            }
-        }
-
-        match matching_index.and_then(|index| merged.expansion.get(index)) {
-            Some(existing) if same_expansion_content(existing, candidate) => {
-                stats.identical_duplicates += 1;
-            }
-            Some(_) => stats.conflicts_kept += 1,
-            None => {
-                let index = merged.expansion.len();
-                merged.expansion.push(candidate.clone());
-                by_id.entry(candidate.id.clone()).or_insert(index);
-                by_trigger.entry(candidate.trigger.clone()).or_insert(index);
-                if candidate.enabled {
-                    for trigger in candidate_triggers {
-                        by_effective_trigger.entry(trigger).or_insert(index);
-                    }
-                }
-                added.push(candidate.clone());
-                stats.added += 1;
-            }
-        }
-    }
-    (merged, stats, added)
-}
-
-fn same_expansion_content(left: &ExpansionConfig, right: &ExpansionConfig) -> bool {
-    let mut left_without_identity = left.clone();
-    left_without_identity.id = right.id.clone();
-    left_without_identity == *right
 }
 
 #[derive(Debug, Default)]
@@ -195,11 +190,18 @@ fn smoke_test_imported(merged: &Config, imported: &[ExpansionConfig]) -> Result<
         }
     }
     smoke_config.organization = Default::default();
-    smoke_config
-        .validate()
-        .context("import smoke-test config is invalid")?;
-    let mut engine = ExpansionEngine::new(smoke_config)
-        .context("could not initialize imported expansions for smoke tests")?;
+    smoke_config.validate().map_err(|error| {
+        crate::config_error(format!(
+            "import smoke-test config is invalid: {}",
+            error.safe_summary()
+        ))
+    })?;
+    let mut engine = ExpansionEngine::new(smoke_config).map_err(|error| {
+        crate::config_error(format!(
+            "could not initialize imported expansions for smoke tests: {}",
+            error.safe_summary()
+        ))
+    })?;
     let mut stats = SmokeTestStats {
         app_filters_not_exercised,
         ..SmokeTestStats::default()
@@ -247,6 +249,7 @@ fn smoke_test_imported(merged: &Config, imported: &[ExpansionConfig]) -> Result<
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use wayexpand_core::ImportMergeStats as MergeStats;
 
     fn config(text: &str) -> Config {
         Config::parse(text).unwrap()
@@ -267,6 +270,40 @@ mod tests {
         assert_eq!(merged.expansion.len(), 4);
         assert_eq!(merged.expansion[1].replacement, "old");
         assert_eq!(added.len(), 1);
+        merged.validate().unwrap();
+    }
+
+    /// An imported snippet that includes a trigger whose import was skipped
+    /// as a conflict would expand the library's text instead of the imported
+    /// text, so it is skipped too, along with anything that includes it.
+    #[test]
+    fn snippets_including_a_conflicting_trigger_are_skipped_too() {
+        let current = config("[[expansion]]\ntrigger=';addr'\nreplacement='old address'\n");
+        let imported = config(
+            "[[expansion]]\ntrigger=';addr'\nreplacement='new address'\n\n\
+             [[expansion]]\ntrigger=';sig'\nreplacement='Regards, {{snippet:;addr}}'\n\n\
+             [[expansion]]\ntrigger=';card'\nreplacement='{{snippet:;sig}} (card)'\n\n\
+             [[expansion]]\ntrigger=';ok'\nreplacement='fine'\n",
+        );
+
+        let (merged, stats, added) = merge_imported(&current, &imported);
+
+        let triggers: Vec<&str> = merged
+            .expansion
+            .iter()
+            .map(|expansion| expansion.trigger.as_str())
+            .collect();
+        assert_eq!(triggers, [";addr", ";ok"]);
+        assert_eq!(merged.expansion[0].replacement, "old address");
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            stats,
+            MergeStats {
+                added: 1,
+                identical_duplicates: 0,
+                conflicts_kept: 3,
+            }
+        );
         merged.validate().unwrap();
     }
 
@@ -309,6 +346,37 @@ mod tests {
         assert_eq!(report.expansions_tested, 1);
     }
 
+    /// A destination library that does not parse is reported by location
+    /// only, with the configuration exit code, as other commands report it.
+    #[test]
+    fn a_broken_destination_library_is_reported_without_quoting_it() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-import-add-broken-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("expansions.toml");
+        std::fs::write(
+            &path,
+            "[[expansion]]\ntrigger = ';pw'\nreplacement = \"hunter2-secret\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let imported = config("[[expansion]]\ntrigger=';new'\nreplacement='new text'\n");
+
+        let error = crate::normalize_error(add_to_library(&path, &imported).unwrap_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        let message = format!("{error:#}");
+        assert!(!message.contains("hunter2"), "{message}");
+        assert_eq!(crate::exit_code_for(&error), crate::EXIT_CONFIG);
+    }
+
     #[test]
     fn add_to_library_tests_then_saves_and_backs_up_atomically() {
         let root = std::env::temp_dir().join(format!(
@@ -346,5 +414,40 @@ mod tests {
             .iter()
             .any(|expansion| expansion.trigger == ";new"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The daemon loads the default library with every other layer, and a
+    /// trigger defined twice across them stops it loading. A snippet whose
+    /// trigger another layer already uses is skipped as a conflict.
+    #[test]
+    fn imported_triggers_another_layer_uses_are_skipped() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-import-layers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("expansions.toml");
+        let current = config("[[expansion]]\ntrigger=';old'\nreplacement='old text'\n");
+        Config::save_atomic_text(&path, &toml::to_string_pretty(&current).unwrap()).unwrap();
+        let layer = config("[[expansion]]\ntrigger=';team'\nreplacement='from a pack'\n");
+        let imported = config(
+            "[[expansion]]\ntrigger=';team'\nreplacement='imported'\n\n[[expansion]]\ntrigger=';new'\nreplacement='new text'\n",
+        );
+
+        let loaded = Config::load_versioned(&path).unwrap();
+        let report =
+            add_to_library_with_layers(&path, &imported, loaded, layer.expansion.clone()).unwrap();
+        let saved = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!((report.added, report.conflicts_kept), (1, 1));
+        let triggers: Vec<_> = saved.expansion.iter().map(|e| e.trigger.as_str()).collect();
+        assert_eq!(triggers, [";old", ";new"]);
     }
 }
