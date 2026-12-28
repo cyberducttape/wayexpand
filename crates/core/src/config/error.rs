@@ -19,6 +19,15 @@ pub enum ConfigError {
     RootOwnedWriteRequiresAdmin { path: String },
     #[error("configuration changed since it was loaded; reload before saving")]
     RevisionConflict,
+    /// Another writer's version of the configuration was displaced while
+    /// saving and kept at `preserved`. When `replaced_live` is set, this
+    /// save's text is live; otherwise the other writer's newest save is.
+    #[error("configuration {path} changed while saving; another version was kept at {preserved}")]
+    RevisionConflictPreserved {
+        path: String,
+        preserved: String,
+        replaced_live: bool,
+    },
     #[error("could not prepare a format-preserving configuration update")]
     FormatPreservingEdit,
     #[error(
@@ -159,6 +168,16 @@ pub enum ConfigError {
 impl ConfigError {
     /// Whether a write failed only because this process may not modify the
     /// target (permissions, a read-only mount, or a root-owned file).
+    /// The configuration changed while it was being saved, whether or not
+    /// a displaced version had to be kept as a conflict file. Callers
+    /// should reload and let the user retry.
+    pub fn is_revision_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::RevisionConflict | Self::RevisionConflictPreserved { .. }
+        )
+    }
+
     pub(super) fn is_unwritable_target(&self) -> bool {
         match self {
             Self::RootOwnedWriteRequiresAdmin { .. } => true,
@@ -186,6 +205,16 @@ impl ConfigError {
             }
             Self::RevisionConflict => {
                 "configuration changed externally; reload before saving".into()
+            }
+            Self::RevisionConflictPreserved { preserved, .. } => {
+                let name = Path::new(preserved)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!(
+                    "configuration changed externally while saving; another version was kept \
+                     as {name} beside it; reload, compare and merge it, then delete it"
+                )
             }
             Self::FormatPreservingEdit => {
                 "could not prepare a format-preserving configuration update".into()

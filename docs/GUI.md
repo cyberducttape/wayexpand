@@ -10,10 +10,21 @@ Both use the same core model and revision-checked atomic-save path. A stale
 GUI/TUI/CLI editor cannot silently overwrite a newer revision; reload and
 reapply the edit after a conflict. The core serializes cooperating WayExpand
 writers with a per-config advisory lock. Editors that do not participate in
-that lock protocol (for example, a manually edited file) are detected by the
-exact source-revision check immediately before replacement, though no userspace
-check can prevent a non-cooperating writer from racing in the final filesystem
-operation window.
+that lock protocol (for example, a text editor) are handled as follows:
+
+- The file is checked against the loaded revision immediately before it is
+  replaced, then swapped in with `RENAME_EXCHANGE` so the file it displaced
+  can be compared afterwards. If an editor saved in between, the editor's
+  save is put back and the WayExpand save fails with a conflict.
+- WayExpand deletes only its own staged file. If an editor's version is
+  displaced and cannot be put back (another save raced the swap back, or the
+  swap back failed), that version is kept beside the configuration as
+  `expansions.toml.conflict-<time>-<pid>`, readable only by its owner, and
+  the error names it. Compare it with the live file, merge, and delete it.
+- On filesystems without `RENAME_EXCHANGE` (some network and FUSE
+  filesystems), the file is re-verified immediately before a plain rename.
+  That narrows but cannot close the window: an editor that saves in the gap
+  between those two system calls is overwritten.
 
 Start it with:
 
