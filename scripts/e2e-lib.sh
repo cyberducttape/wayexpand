@@ -678,7 +678,11 @@ start_daemon() {
     if [ "$e2e_input_source" = stdin ]; then
         rm -f "$case_dir/stdin"
         mkfifo -m 600 "$case_dir/stdin"
-        "$app_bin/wayexpand-daemon" --source=stdin --backend="${e2e_output_backend:?}" \
+        # The daemon's own info lines (refusals, route and paste stages) are
+        # what explain a failed case afterwards; a runner's quieter RUST_LOG
+        # still applies to everything else.
+        RUST_LOG="${RUST_LOG:-info},wayexpand_daemon=info" \
+            "$app_bin/wayexpand-daemon" --source=stdin --backend="${e2e_output_backend:?}" \
             <"$case_dir/stdin" >>"$case_dir/daemon.log" 2>&1 &
         daemon_pid=$!
         exec 3>"$case_dir/stdin"
@@ -686,7 +690,7 @@ start_daemon() {
     else
         # The input method's debug lines mark each keyboard grab; see
         # input_method_grabs.
-        RUST_LOG="${RUST_LOG:-info},wayexpand_backend_input_method=debug" \
+        RUST_LOG="${RUST_LOG:-info},wayexpand_daemon=info,wayexpand_backend_input_method=debug" \
             "$app_bin/wayexpand-daemon" --source=input-method \
             >>"$case_dir/daemon.log" 2>&1 &
         daemon_pid=$!
@@ -1753,6 +1757,7 @@ EOF
             printf 'short browser expansion did not reach the expected field'
         fi
         printf ' (%s)' "$(browser_page_diagnosis)"
+        daemon_status >"$case_dir/status-after-short-browser-trigger.txt" 2>&1 || true
         return 1
     }
     wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
@@ -1780,6 +1785,7 @@ EOF
         else
             printf 'multiline browser expansion did not reach the expected field'
         fi
+        daemon_status >"$case_dir/status-after-multiline-browser-trigger.txt" 2>&1 || true
         return 1
     }
     wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
