@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand validate` notes triggers containing letters with combining
+  signs in Arabic, Hebrew, Armenian, Indic, Thai, Lao, Tibetan, Myanmar,
+  Khmer or Hangul jamo. Pango (GTK) deletes those one code point per
+  Backspace while WayExpand erases one whole letter, so part of such a
+  trigger can stay in front of the expansion. Documented in
+  `SUPPORT_MATRIX.md`.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste

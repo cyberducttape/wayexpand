@@ -747,7 +747,61 @@ pub fn trigger_notes(config: &Config) -> Vec<TriggerRisk> {
             });
         }
     }
+    for expansion in config
+        .expansion
+        .iter()
+        .filter(|expansion| expansion.is_keyboard_matchable() && !expansion.is_regex())
+    {
+        let mut seen = std::collections::HashSet::new();
+        for spelling in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
+            let normalized: String = spelling.nfc().collect();
+            if !seen.insert(normalized.clone())
+                || !has_per_code_point_backspace_cluster(&normalized)
+            {
+                continue;
+            }
+            notes.push(TriggerRisk {
+                reason: "contains letters with combining signs that Backspace removes one code \
+                         point at a time in some applications (GTK, for example); WayExpand \
+                         erases one whole letter per Backspace, so part of the trigger can stay \
+                         in front of the expansion there"
+                    .to_owned(),
+                trigger: normalized,
+            });
+        }
+    }
     notes
+}
+
+/// Whether `text` has a multi-code-point grapheme cluster in a script whose
+/// Backspace deletes one code point rather than the cluster in Pango (and so
+/// GTK): measured for Armenian, Hebrew, Arabic, the Indic scripts, Thai,
+/// Lao, Tibetan, Myanmar, Hangul jamo and Khmer. Latin, Greek, Cyrillic and
+/// Kana clusters, emoji and flags are deleted whole there, as WayExpand
+/// assumes, so they are not reported.
+fn has_per_code_point_backspace_cluster(text: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).any(|cluster| {
+        let mut characters = cluster.chars();
+        let Some(base) = characters.next() else {
+            return false;
+        };
+        characters.next().is_some()
+            && matches!(
+                u32::from(base),
+                0x0530..=0x058F // Armenian
+                    | 0x0590..=0x05FF // Hebrew
+                    | 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic
+                    | 0xFB1D..=0xFB4F // Hebrew presentation forms
+                    | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF // Arabic presentation forms
+                    | 0x0900..=0x0DFF // Devanagari to Sinhala
+                    | 0x0E00..=0x0EFF // Thai, Lao
+                    | 0x0F00..=0x0FFF // Tibetan
+                    | 0x1000..=0x109F // Myanmar
+                    | 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF // Hangul jamo
+                    | 0x1780..=0x17FF // Khmer
+            )
+    })
 }
 
 /// Triggers likely to expand by accident or to shadow each other.
@@ -978,6 +1032,38 @@ mod tests {
 
     /// WE-1225-05: a buffer exactly one longer than a word-boundary trigger
     /// gets a note (not a risk) about apostrophes.
+    #[test]
+    fn triggers_with_per_code_point_backspace_clusters_get_a_note() {
+        let config = |trigger: &str| {
+            Config::parse(&format!(
+                "[[expansion]]\ntrigger = '{trigger}'\nreplacement = 'x'\n"
+            ))
+            .unwrap()
+        };
+        let noted = |trigger: &str| {
+            trigger_notes(&config(trigger))
+                .iter()
+                .any(|note| note.reason.contains("one code point at a time"))
+        };
+        // Devanagari, Thai and Arabic with a sign: one cluster, but Pango's
+        // Backspace removes one code point.
+        assert!(noted(";\u{915}\u{93f}"));
+        assert!(noted(";\u{e01}\u{e33}"));
+        assert!(noted(";\u{628}\u{64e}"));
+        // Deleted whole there: Latin with an accent (decomposed or not),
+        // emoji sequences, flags, plain letters of the same scripts.
+        assert!(!noted(";cafe\u{301}"));
+        assert!(!noted(";\u{1f44d}\u{1f3fd}"));
+        assert!(!noted(";\u{1f1e9}\u{1f1ea}"));
+        assert!(!noted(";\u{915}"));
+        assert!(!noted(";\u{628}"));
+        assert!(!noted(";plain"));
+        // A note, not a risk: `validate --deny-risks` ignores it.
+        assert!(trigger_risks(&config(";\u{915}\u{93f}"))
+            .iter()
+            .all(|risk| !risk.reason.contains("one code point")));
+    }
+
     #[test]
     fn apostrophe_context_is_an_informational_note() {
         let config = |buffer: usize, mode: &str| {
