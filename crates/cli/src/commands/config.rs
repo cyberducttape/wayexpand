@@ -21,7 +21,7 @@ pub(crate) fn test_command(mut args: Args) -> Result<()> {
         .map(crate::args::config_path_arg)
         .transpose()?
         .unwrap_or_else(default_config_path);
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = crate::errors::load_effective_config(&path)?;
     let form_triggers: Vec<(String, bool)> = config
         .expansion
         .iter()
@@ -169,7 +169,7 @@ pub(crate) fn preview_command(mut args: Args) -> Result<()> {
         .map(crate::args::config_path_arg)
         .transpose()?
         .unwrap_or_else(default_config_path);
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = crate::errors::load_effective_config(&path)?;
     let form_triggers: Vec<(String, bool)> = config
         .expansion
         .iter()

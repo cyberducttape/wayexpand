@@ -560,10 +560,8 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
         let trigger = match test_trigger {
             Some(trigger) => trigger,
             None => {
-                let config = wayexpand_core::Config::load(wayexpand_core::default_config_path())
-                    .map_err(|error| {
-                        anyhow::anyhow!("configuration check failed: {}", error.safe_summary())
-                    })?;
+                let config =
+                    crate::errors::load_effective_config(&wayexpand_core::default_config_path())?;
                 safe_default_desktop_test_trigger(&config).ok_or_else(|| {
                     anyhow::anyhow!("no dedicated harmless test snippet is available; create one with the WayExpand GUI Test Expansion flow, or replace `TRIGGER` with the exact trigger (keep the quotes for punctuation), review it with `wayexpand preview 'TRIGGER'`, then select it explicitly with `wayexpand debug --test 'TRIGGER'`")
                 })?
@@ -781,8 +779,7 @@ fn desktop_test_for(
     if trigger.is_empty() || trigger.chars().any(char::is_control) {
         bail!("test trigger must be non-empty and contain no control characters");
     }
-    let config = wayexpand_core::Config::load(wayexpand_core::default_config_path())
-        .map_err(|error| anyhow::anyhow!("configuration check failed: {}", error.safe_summary()))?;
+    let config = crate::errors::load_effective_config(&wayexpand_core::default_config_path())?;
     let Some(expansion) = config
         .expansion
         .iter()
@@ -1130,9 +1127,10 @@ fn gnome_interactive_test() -> Result<()> {
             }
         }
     }
-    let Some(trigger) = wayexpand_core::Config::load(wayexpand_core::default_config_path())
-        .ok()
-        .and_then(|config| crate::commands::system::setup_test_trigger(&config))
+    let Some(trigger) =
+        crate::errors::load_effective_config(&wayexpand_core::default_config_path())
+            .ok()
+            .and_then(|config| crate::commands::system::setup_test_trigger(&config))
     else {
         println!("No enabled static expansion is available for the harmless test.");
         println!(

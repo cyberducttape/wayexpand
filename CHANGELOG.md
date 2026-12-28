@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand test`, `preview`, `context render` and the `debug` desktop
+  test use the library the daemon serves: the default configuration with
+  `snippets.d`, organization snippets and installed packs, plus
+  administrator policy. They used to read the primary file alone, so a
+  snippet from a layer was reported as missing, or a shorter trigger from
+  the primary file was shown as the match instead.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
