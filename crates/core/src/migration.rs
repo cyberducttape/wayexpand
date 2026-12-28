@@ -1233,6 +1233,71 @@ matches:
         assert!(replacement.contains("{{random:First|Second}}"));
     }
 
+    /// Every converted choice list must be one the template parser accepts.
+    /// Otherwise a valid Espanso file fails as a whole with an error about
+    /// template text the user never wrote.
+    #[test]
+    fn choice_lists_outside_the_template_limits_are_converted_or_left_out_alone() {
+        let many = (1..=33)
+            .map(|number| format!("c{number}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let imported = import_text(
+            "choice-limits",
+            &format!(
+                r#"matches:
+  - trigger: ':one'
+    replace: "{{{{r}}}}"
+    vars:
+      - name: r
+        type: random
+        params:
+          choices: ["only {{x}}"]
+  - trigger: ':many'
+    replace: "{{{{r}}}}"
+    vars:
+      - name: r
+        type: random
+        params:
+          choices: [{many}]
+  - trigger: ':emptyrandom'
+    replace: "{{{{r}}}}"
+    vars:
+      - name: r
+        type: random
+        params:
+          choices: ["", "b"]
+  - trigger: ':emptychoice'
+    replace: "{{{{c}}}}"
+    vars:
+      - name: c
+        type: choice
+        params:
+          values: ["", "b"]
+  - trigger: ':ok'
+    replace: "fine"
+"#
+            ),
+        )
+        .unwrap();
+
+        let replacements: Vec<(&str, &str)> = imported
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| (expansion.trigger.as_str(), expansion.replacement.as_str()))
+            .collect();
+        assert_eq!(replacements, [(":one", "only {x}"), (":ok", "fine")]);
+        let mut left_out: Vec<&str> = imported
+            .report
+            .unsupported_matches
+            .iter()
+            .map(|unsupported| unsupported.trigger.as_str())
+            .collect();
+        left_out.sort_unstable();
+        assert_eq!(left_out, [":emptychoice", ":emptyrandom", ":many"]);
+    }
+
     #[test]
     fn imports_supported_global_echo_variables() {
         let imported = import_text(
