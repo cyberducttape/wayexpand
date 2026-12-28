@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
+  zbus stopped reading from D-Bus when a message carried a header field it
+  did not know. On a bus that passes such fields on (dbus-broker, or
+  dbus-daemon before 1.13), any peer that could message WayExpand could
+  silently cut it off: the IBus engine, the GNOME, KWin and session
+  integrations, and the libei portal connection would stop answering
+  without exiting.
 - GNOME rollback no longer removes the WayExpand input source when setup
   cannot tell whether it added it (a failed write that may still have
   landed). It switches away from WayExpand, leaves the inactive source
