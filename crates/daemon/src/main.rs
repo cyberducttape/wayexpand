@@ -62,7 +62,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use wayexpand_backend_evdev::EvdevSource;
 use wayexpand_backend_libei::portal_token_path;
 use wayexpand_backend_selection::auto_select;
@@ -828,7 +828,22 @@ impl Daemon {
         budget: Duration,
         reactor: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let result = reactor(self);
+        // A panic must not skip teardown either: unwinding out of main
+        // would leave X11 spare keycodes remapped (the mapping is X server
+        // state) and a portal session unclosed. Tear down, then resume the
+        // panic so the process still fails as it would have.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reactor(self)))
+        {
+            Ok(result) => result,
+            Err(panic) => {
+                error!(
+                    event = "daemon_panic",
+                    "daemon reactor panicked; tearing backends down first"
+                );
+                self.shut_down(budget);
+                std::panic::resume_unwind(panic);
+            }
+        };
         match &result {
             Ok(()) => warn!("input stream ended; daemon stopping"),
             Err(error) => warn!(

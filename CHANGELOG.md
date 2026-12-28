@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A panic in the daemon's event loop no longer skips backend teardown.
+  Like a fatal error, it now restores X11 spare keycodes and closes the
+  portal session (within the shutdown budget) before the panic ends the
+  process.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
