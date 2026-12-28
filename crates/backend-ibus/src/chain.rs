@@ -748,11 +748,38 @@ pub fn kwin_input_method_available() -> Option<bool> {
     receiver.recv_timeout(Duration::from_secs(1)).ok().flatten()
 }
 
+/// The configuration the engine serves: the primary file with the standard
+/// layers merged on top, then administrator policy. `compatibility_mode` is
+/// resolved across layers, so the primary file alone can disagree with what
+/// the engine actually enforces.
+fn effective_config(
+    path: &std::path::Path,
+) -> Result<wayexpand_core::Config, wayexpand_core::ConfigError> {
+    let loaded = wayexpand_core::Config::load_read_only(path)?;
+    let Ok(policy) = wayexpand_core::load_organization_policy() else {
+        return Ok(loaded.config);
+    };
+    let source = loaded.source().to_owned();
+    let mut config = match wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config.clone(),
+        &source,
+        &policy,
+    ) {
+        Ok(fleet) => fleet.config,
+        Err(wayexpand_core::FleetError::Config(error)) => return Err(error),
+        // Layer problems other than an invalid file are reported by
+        // `wayexpand validate --fleet`; judge consent from the primary file.
+        Err(_) => loaded.config,
+    };
+    config.apply_administrator_policy(&policy)?;
+    Ok(config)
+}
+
 /// Whether the user's configuration lets IBus replace triggers.
 fn replacement_consent_check() -> IbusCheck {
     const TITLE: &str = "Replacements are allowed";
     let path = wayexpand_core::default_config_path();
-    match wayexpand_core::Config::load_read_only(&path).map(|loaded| loaded.config) {
+    match effective_config(&path) {
         Ok(config) if config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off => check(
             "consent",
             TITLE,
