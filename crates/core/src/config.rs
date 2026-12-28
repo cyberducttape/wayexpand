@@ -300,6 +300,11 @@ impl std::fmt::Debug for ConfigRevision {
 }
 
 impl ConfigRevision {
+    /// The validated source text this revision identifies.
+    pub(crate) fn source(&self) -> &str {
+        &self.0
+    }
+
     /// Stable content identifier for binding a review step to an apply step.
     /// The digest discloses no configuration text and prevents an apply from
     /// silently using a backup or active file changed after preview.

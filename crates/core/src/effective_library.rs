@@ -143,6 +143,21 @@ impl EffectiveLibrary {
         Err(EffectiveLibraryError::Unstable)
     }
 
+    /// [`Self::with_primary`] for an editor holding `config` that was loaded
+    /// as `revision` and changed only in ways that do not add or remove
+    /// settings (snippet edits). The revision's exact text decides which
+    /// settings were set explicitly, so a setting the user set to its
+    /// default value still overrides a layer's recommendation, exactly as
+    /// the daemon resolves it.
+    pub fn with_primary_revision(
+        path: &Path,
+        policy: &OrganizationPolicy,
+        config: Config,
+        revision: &crate::ConfigRevision,
+    ) -> Result<Self, EffectiveLibraryError> {
+        Self::with_primary(path, policy, config, revision.source())
+    }
+
     /// One merge attempt; `None` when a layer changed during it.
     fn merge_once(
         layered: bool,
