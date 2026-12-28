@@ -162,6 +162,13 @@ choice. For other settings, use `wayexpand fleet status` to inspect the
 effective value and winning source. Security restrictions in root policy
 remain enforced regardless of the preference displayed by the GUI.
 
+`template_env` is the exception: it is an allow-list, so the effective list
+combines the names from every layer instead of taking one layer's list.
+Otherwise a pack that declares its own `{{env:NAME}}` name would make the
+user's `{{env:...}}` snippets invalid (or the other way round), and the whole
+fleet would fail to load. A pack is still checked against the names it
+declares itself, and root policy's `disable_template_env` still applies.
+
 **Duplicate/Conflict Behavior:**
 
 | Object | Duplicate behavior | Notes |

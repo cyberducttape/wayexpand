@@ -305,7 +305,33 @@ fn resolve_setting_candidates(
     resolve_field!(font_scale, all_sources);
     resolve_field!(libei_token_persistence, all_sources);
     resolve_field!(fcitx5_direct_commit, all_sources);
-    resolve_field!(template_env, all_sources);
+    // An allow-list: every eligible layer's names are allowed. Choosing one
+    // layer's list made another layer's `{{env:NAME}}` snippets invalid, so
+    // a pack that declared its own name failed the whole fleet. Each pack
+    // is still validated against its own declared list on inspection.
+    {
+        let mut contributing: Vec<(usize, &SettingCandidate)> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.fields.contains("template_env")
+                    && settings_source_allowed(&candidate.provenance, policy)
+            })
+            .collect();
+        contributing.sort_by_key(|(index, candidate)| {
+            std::cmp::Reverse((settings_rank(&candidate.provenance), *index))
+        });
+        for (_, candidate) in &contributing {
+            for name in &candidate.settings.template_env {
+                if !settings.template_env.contains(name) {
+                    settings.template_env.push(name.clone());
+                }
+            }
+        }
+        if let Some((_, top)) = contributing.first() {
+            sources.insert("template_env".to_owned(), top.provenance.clone());
+        }
+    }
     resolve_field!(allow_clipboard, all_sources);
     resolve_field!(clipboard_mode, all_sources);
     resolve_field!(usage_stats, all_sources);
@@ -2223,6 +2249,54 @@ disable_commands = true
         let mut fleet = merger.merge().unwrap();
         fleet.pack_directories.insert("team".into(), pack);
         fleet
+    }
+
+    /// `template_env` is an allow-list: a pack that declares its own name
+    /// must not invalidate the user's `{{env:NAME}}` snippets, or the other
+    /// way round, by replacing the user's list.
+    #[test]
+    fn env_allow_lists_from_every_layer_are_combined() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wayexpand-fleet-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layer = |name: &str, text: &str| {
+            let directory = root.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            for path in [root.clone(), directory.clone()] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let file = directory.join("main.toml");
+            fs::write(&file, text).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            directory
+        };
+        let user = layer(
+            "user",
+            "[settings]\ntemplate_env = [\"HOME\"]\n\n[[expansion]]\ntrigger=';home'\nreplacement='{{env:HOME}}'\n",
+        );
+        let pack = layer(
+            "pack",
+            "[settings]\ntemplate_env = [\"USER\", \"HOME\"]\n\n[[expansion]]\ntrigger=';user'\nreplacement='{{env:USER}}'\n",
+        );
+
+        let mut merger = ConfigMerger::new();
+        let mut budget = DiscoveryBudget::default();
+        merger
+            .load_layer_named(&user, "user".to_owned(), &mut budget)
+            .unwrap();
+        merger
+            .load_layer_named(&pack, "pack:team".to_owned(), &mut budget)
+            .unwrap();
+        let fleet = merger.merge();
+        fs::remove_dir_all(&root).unwrap();
+        let fleet = fleet.unwrap();
+
+        assert_eq!(fleet.config.settings.template_env, ["HOME", "USER"]);
+        assert_eq!(fleet.config.expansion.len(), 2);
+        assert_eq!(
+            fleet.effective_settings_sources["template_env"].layer,
+            "user"
+        );
     }
 
     #[test]
