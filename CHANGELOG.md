@@ -9,6 +9,10 @@ All notable changes to WayExpand are documented here.
   snippet or hotkey from `snippets.d`, organization snippets or a pack was
   reported as not existing, and a longer pack trigger was said to be cut off
   by a shorter one of yours.
+- `wayexpand setup --check`'s terminal matching self-test (without a
+  running terminal-only daemon) reads `terminal_apps` from every snippet
+  layer. Terminals listed only in `snippets.d` were ignored and the test
+  reported "not applicable".
 - `wayexpand test`, `preview`, `context render` and the `debug` desktop
   test use the library the daemon serves: the default configuration with
   `snippets.d`, organization snippets and installed packs, plus
