@@ -231,8 +231,11 @@ point** per Backspace for letters with combining signs in Arabic, Hebrew,
 Armenian, the Indic scripts (Devanagari to Sinhala), Thai, Lao, Tibetan,
 Myanmar, Khmer and Hangul jamo (measured with Pango 1.58). In such an
 application a trigger containing such a letter is only partly erased (the
-rest stays in front of the expansion), and a Backspace inside one can stop a
-later trigger from matching. Text is never deleted beyond the trigger.
+rest stays in front of the expansion). Your own Backspace inside such a
+letter leaves WayExpand's view of the text one or more code points behind the
+application's: a later trigger may then fail to match, or a word-boundary
+trigger may expand right after the sign or letter that remained. Text is never
+deleted beyond the trigger.
 `wayexpand validate` notes affected triggers. Other toolkits are not yet
 measured. Triggers made of base letters without combining signs, or of Latin
 punctuation and letters, are unaffected.
