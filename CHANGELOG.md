@@ -4,6 +4,34 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
+  zbus stopped reading from D-Bus when a message carried a header field it
+  did not know. On a bus that passes such fields on (dbus-broker, or
+  dbus-daemon before 1.13), any peer that could message WayExpand could
+  silently cut it off: the IBus engine, the GNOME, KWin and session
+  integrations, and the libei portal connection would stop answering
+  without exiting.
+- `wayexpand why` and the GUI's next step now share one diagnosis of the
+  latest IBus field, so they no longer disagree. Before, for a terminal
+  whose terminal support state was unknown, or a field of unknown type,
+  whose latest input matched no trigger, `wayexpand why` pointed at the
+  trigger while the GUI pointed at the field.
+- Saving the snippet library no longer overwrites an editor's save that
+  lands at the same moment. WayExpand rechecked the file before replacing
+  it, but an editor that saved between that check and the replacement
+  lost its save; under load the gap was milliseconds. The daemon hits this
+  without any GUI involved: on reload it writes IDs into snippets that lack
+  them, so saving such a library quickly in an editor could put an older
+  version back. The replacement is now swapped in atomically and checked
+  afterwards, and an edit that landed in between is restored. This was
+  also the cause of the intermittent configuration reload test failure.
+- The daemon's configuration watcher now reports `partial` (in
+  `wayexpand status`, `doctor` and `doctor --json`) when it runs but could
+  not watch every configuration directory, such as a symlinked library's
+  real directory or a fleet layer directory with the inotify watch limit
+  reached, and tries again every 30 seconds until a watcher covers all of
+  them. Before, it reported `active` and never retried, so edits there
+  waited for the 60-second integrity check for as long as the daemon ran.
 - Raw keyboard capture (evdev) now reads Caps Lock and Num Lock from the
   keyboard LEDs when it first sets up a keyboard. Before, a lock already on
   when the daemon started (or a keyboard was plugged in) was unknown to it:

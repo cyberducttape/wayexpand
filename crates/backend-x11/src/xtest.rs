@@ -887,6 +887,7 @@ impl TextInjector for XTestInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn us() -> Option<(Keymap, X11LayoutSnapshot)> {
         let snapshot = X11LayoutSnapshot {
@@ -1120,6 +1121,146 @@ mod tests {
         injector.layout = None;
         injector.ensure_layout().unwrap();
         injector.check_generation(generation).unwrap();
+    }
+
+    /// Lock or unlock Caps Lock as another client would, returning once
+    /// the server has applied it.
+    fn set_caps_lock(other: &RustConnection, locked: bool) {
+        other
+            .xkb_latch_lock_state(
+                xkb::ID::USE_CORE_KBD.into(),
+                ModMask::LOCK,
+                if locked {
+                    ModMask::LOCK
+                } else {
+                    ModMask::default()
+                },
+                false,
+                xkb::Group::M1,
+                ModMask::default(),
+                false,
+                0,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn other_client() -> Arc<RustConnection> {
+        let (other, _) = crate::connect(None).unwrap();
+        other.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        Arc::new(other)
+    }
+
+    /// A checkpoint that sets Caps Lock to `locked` at its `at`-th check
+    /// (1-based), then gives the state event time to reach the injector's
+    /// connection, as a user's key press between two characters would.
+    fn caps_lock_checkpoint(
+        other: &Arc<RustConnection>,
+        at: usize,
+        locked: bool,
+    ) -> OutputCheckpoint {
+        let other = Arc::clone(other);
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        OutputCheckpoint::new(move || {
+            if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == at {
+                set_caps_lock(&other, locked);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        })
+    }
+
+    /// Keys the server reports as held down.
+    fn held_keys(conn: &RustConnection) -> Vec<u8> {
+        let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+        (0u16..256)
+            .filter(|&keycode| keys[usize::from(keycode / 8)] & (1 << (keycode % 8)) != 0)
+            .map(|keycode| keycode as u8)
+            .collect()
+    }
+
+    /// WX-1226G-01 (second audit): Caps Lock locked between characters of
+    /// output that uses Shift. Output stops before the next character,
+    /// exactly the characters already accepted are reported, and no key or
+    /// modifier is left held.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_caps_lock_locked_mid_output_stops_with_exact_progress() {
+        let other = other_client();
+        set_caps_lock(&other, false);
+        let mut injector = xvfb_injector();
+        // The third check runs before the third character.
+        injector.set_output_checkpoint(caps_lock_checkpoint(&other, 3, true));
+        let result = injector.insert("aBcDeF");
+        let error = result.expect_err("output continued after Caps Lock changed");
+        assert!(error.message.contains("Caps Lock"), "{}", error.message);
+        let progress = injector.output_progress();
+        assert!(progress.tracked);
+        assert_eq!(
+            (progress.erased_units, progress.inserted_units),
+            (0, 2),
+            "only `aB` was sent"
+        );
+        assert_eq!(
+            held_keys(&injector.conn),
+            Vec::<u8>::new(),
+            "a key stayed down"
+        );
+        set_caps_lock(&other, false);
+    }
+
+    /// Caps Lock locked after a spare keycode was mapped for a character
+    /// but before it was typed: nothing is typed, and the spare's original
+    /// mapping is restored when the injector closes.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_caps_lock_locked_during_spare_remapping_types_nothing() {
+        let other = other_client();
+        set_caps_lock(&other, false);
+        let mut injector = xvfb_injector();
+        // Check 1 runs before the character, check 2 before its spare is
+        // mapped, check 3 after it is mapped and before it is typed.
+        injector.set_output_checkpoint(caps_lock_checkpoint(&other, 3, true));
+        let error = injector
+            .insert(&unsupported(1))
+            .expect_err("output continued after Caps Lock changed");
+        assert!(error.message.contains("Caps Lock"), "{}", error.message);
+        assert_eq!(injector.output_progress().inserted_units, 0);
+        assert_eq!(held_keys(&injector.conn), Vec::<u8>::new());
+        let mapped: Vec<u8> = injector
+            .spares
+            .iter()
+            .filter(|spare| spare.assigned_mapping.is_some())
+            .map(|spare| spare.keycode)
+            .collect();
+        assert_eq!(mapped.len(), 1, "the spare was mapped before the change");
+        drop(injector);
+        for keycode in mapped {
+            assert!(
+                mapping_is_unassigned(&current_keysyms(&other, keycode).unwrap()),
+                "spare keycode {keycode} was not restored"
+            );
+        }
+        set_caps_lock(&other, false);
+    }
+
+    /// Caps Lock released mid-output stops it the same way.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_caps_lock_unlocked_mid_output_stops_with_exact_progress() {
+        let other = other_client();
+        set_caps_lock(&other, true);
+        let mut injector = xvfb_injector();
+        assert!(injector.layout().caps_lock);
+        injector.set_output_checkpoint(caps_lock_checkpoint(&other, 4, false));
+        let error = injector
+            .insert("AbCdEf")
+            .expect_err("output continued after Caps Lock changed");
+        assert!(error.message.contains("Caps Lock"), "{}", error.message);
+        assert_eq!(injector.output_progress().inserted_units, 3);
+        assert_eq!(held_keys(&injector.conn), Vec::<u8>::new());
+        set_caps_lock(&other, false);
     }
 
     #[test]

@@ -265,6 +265,12 @@ fi
 # session died part-way: never read the scenarios it finished as a pass.
 E2E_LIB_RESULTS_ONLY=1 . "$project_dir/scripts/e2e-lib.sh"
 e2e_validate_results "$results" "$session_status" "$work/session.out" || exit 2
+# A full default run from a source build must also cover every scenario the
+# manifest requires for this suite, independently of the plan the session
+# wrote. A packaged certification run may run fewer, by installed tools.
+if [ -z "${E2E_BIN:-}" ] && [ "$#" -eq 0 ] && [ -z "${layout:-}" ]; then
+    e2e_require_scenarios "$results" "wayfire-${E2E_INPUT_SOURCE:-stdin}" || exit 2
+fi
 pass=0 fail=0 unverified=0
 while read -r outcome name detail; do
     printf '%-10s %-38s %s\n' "$outcome" "$name" "$detail"
