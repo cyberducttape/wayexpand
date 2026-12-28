@@ -77,6 +77,12 @@ jobs:
           done
           echo "cargo-fuzz installation failed after three attempts" >&2
           exit 1
+      - name: Check that fuzz/Cargo.lock is current
+        # cargo-fuzz has no --locked, and an out-of-date lockfile is
+        # re-resolved silently, fuzzing dependency versions nobody reviewed
+        # (a vulnerable zbus once). Refuse a lockfile that would change.
+        working-directory: fuzz
+        run: cargo +nightly-2026-10-30 metadata --locked --format-version 1 > /dev/null
       - name: Run ${{ matrix.target }}
         working-directory: fuzz
         env:
@@ -84,6 +90,8 @@ jobs:
         run: |
           cargo +nightly-2026-10-30 fuzz run "${{ matrix.target }}" -- \
             -max_total_time="${FUZZ_SECONDS}" -rss_limit_mb=2048
+          # The build must not have re-resolved anything either.
+          git diff --exit-code -- Cargo.lock
       - name: Upload crash input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
