@@ -1265,10 +1265,24 @@ scenario_terminal_paste_shortcut() {
     expected_bytes=$(printf '%s' "$expected" | wc -c)
     wait_until 30 file_has_at_least "$out" "$expected_bytes" || {
         # Terminals send ^V (0x16) for Ctrl+V and for an uncaught
-        # Ctrl+Shift+V alike, so 0x16 means Konsole did not handle the
-        # shortcut; which modifier was missing is not visible here.
-        printf 'Ctrl+Shift+V did not paste the seeded text (received=%s bytes: %s; clipboard types: %s)' \
-            "$(wc -c <"$out")" "$(od -An -tx1 "$out" | tr -s ' ' | cut -c 1-60)" \
+        # Ctrl+Shift+V alike, so 0x16 alone cannot say whether Shift was
+        # lost or Konsole failed to read the clipboard. Shift+K through the
+        # same chord path tells them apart: "K" means Shift arrives.
+        received=$(od -An -tx1 "$out" | tr -s ' ' | cut -c 1-60)
+        received_count=$(wc -c <"$out")
+        shift_check=unknown
+        if "$bin/wx-e2e-type" chord k shift >>"$case_dir/type.log" 2>&1 &&
+            wait_until 30 file_has_at_least "$out" $((received_count + 1)); then
+            case $(tail -c 1 "$out" | od -An -tx1 | tr -d ' ') in
+                4b) shift_check='Shift+K gave K, so Shift arrives and the paste itself failed' ;;
+                6b) shift_check='Shift+K gave k, so Shift was lost' ;;
+                *) shift_check="Shift+K gave byte $(tail -c 1 "$out" | od -An -tx1 | tr -d ' ')" ;;
+            esac
+        else
+            shift_check='Shift+K produced nothing'
+        fi
+        printf 'Ctrl+Shift+V did not paste the seeded text (received=%s bytes: %s; %s; clipboard types: %s)' \
+            "$received_count" "$received" "$shift_check" \
             "$(session_clipboard_types | tr '\n' ' ')"
         return 1
     }
