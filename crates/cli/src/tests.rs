@@ -416,7 +416,8 @@ fn backup_rejects_a_fifo_source_without_blocking_and_copies_files_exactly() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = std::env::temp_dir().join(format!("wayexpand-backup-fifo-{suffix}"));
+    let directory =
+        wayexpand_core::short_temp_dir().join(format!("wayexpand-backup-fifo-{suffix}"));
     fs::create_dir(&directory).unwrap();
     let fifo = directory.join("config.toml");
     let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
@@ -442,8 +443,9 @@ fn backup_refuses_existing_destination_atomically() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("wayexpand-backup-source-{suffix}"));
-    let destination = std::env::temp_dir().join(format!("wayexpand-backup-dest-{suffix}"));
+    let source = wayexpand_core::short_temp_dir().join(format!("wayexpand-backup-source-{suffix}"));
+    let destination =
+        wayexpand_core::short_temp_dir().join(format!("wayexpand-backup-dest-{suffix}"));
     fs::write(&source, "source").unwrap();
     fs::write(&destination, "existing").unwrap();
 
@@ -2006,7 +2008,7 @@ fn control_socket_health_rejects_missing_regular_and_insecure_paths() {
             .expect("system clock must be after the Unix epoch")
             .as_nanos()
     );
-    let root = std::env::temp_dir().join(format!("wx-sock-{unique}"));
+    let root = wayexpand_core::short_temp_dir().join(format!("wx-sock-{unique}"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let missing = root.join("missing.sock");
@@ -2219,8 +2221,8 @@ fn missing_configuration_names_the_path_and_keeps_the_config_exit_code() {
 
 #[test]
 fn repeated_default_backups_get_distinct_names() {
-    let directory =
-        std::env::temp_dir().join(format!("wayexpand-backup-names-{}", std::process::id()));
+    let directory = wayexpand_core::short_temp_dir()
+        .join(format!("wayexpand-backup-names-{}", std::process::id()));
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).unwrap();
     let source = directory.join("expansions.toml");

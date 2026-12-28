@@ -724,7 +724,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-eis-owner-cancel-{}-{nonce}.sock",
             std::process::id()
         ));

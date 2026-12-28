@@ -3202,7 +3202,7 @@ mod tests {
     fn picker_readiness_requires_gui_initialization() {
         use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::Ordering};
 
-        let dir: PathBuf = std::env::temp_dir().join(format!(
+        let dir: PathBuf = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-picker-ready-test-{}-{}",
             unsafe { libc::geteuid() },
             std::process::id()
@@ -3235,7 +3235,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        let dir: PathBuf = std::env::temp_dir().join(format!(
+        let dir: PathBuf = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-picker-singleton-test-{}-{}",
             unsafe { libc::geteuid() },
             std::process::id()
@@ -3361,7 +3361,7 @@ mod tests {
             thread,
         };
 
-        let dir: PathBuf = std::env::temp_dir().join(format!(
+        let dir: PathBuf = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-picker-rejected-focus-test-{}-{}",
             unsafe { libc::geteuid() },
             std::process::id()
@@ -4128,7 +4128,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
         }
 
         fn picker_app() -> PickerApp {
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-delivered-{}.toml",
                 std::process::id()
             ));
@@ -4244,7 +4244,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             let mut app = PickerApp::new(
                 loaded,
                 wayexpand_core::Config::load_versioned(&{
-                    let path = std::env::temp_dir().join(format!(
+                    let path = wayexpand_core::short_temp_dir().join(format!(
                         "wayexpand-picker-close-{}.toml",
                         std::process::id()
                     ));
@@ -4330,7 +4330,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
         #[test]
         fn copy_instead_applies_the_copy_only_rules() {
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-copy-rules-{}.toml",
                 std::process::id()
             ));
@@ -4429,7 +4429,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
         fn picker(toml: &str, safe_direct_insert: bool) -> PickerApp {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-availability-{}-{}.toml",
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -4502,7 +4502,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
         #[test]
         fn copy_only_refresh_uses_the_latest_saved_library() {
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-copy-refresh-{}-{}.toml",
                 std::process::id(),
                 std::time::SystemTime::now()
@@ -4558,7 +4558,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
         #[test]
         fn focus_request_refreshes_the_latest_saved_library_and_policy() {
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-focus-refresh-{}-{}.toml",
                 std::process::id(),
                 std::time::SystemTime::now()
@@ -4620,7 +4620,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
         #[test]
         fn copy_only_refresh_enforces_the_latest_clipboard_policy() {
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wayexpand-picker-policy-refresh-{}-{}.toml",
                 std::process::id(),
                 std::time::SystemTime::now()

@@ -2229,8 +2229,8 @@ replacement = "signature"
             let guard = BROKER_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let root =
-                std::env::temp_dir().join(format!("wayexpand-ibus-{name}-{}", std::process::id()));
+            let root = wayexpand_core::short_temp_dir()
+                .join(format!("wayexpand-ibus-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let socket = root.join("broker.sock");
@@ -2755,7 +2755,7 @@ replacement = "signature"
         use std::os::unix::fs::PermissionsExt;
 
         let _env_lock = crate::FORM_HELPER_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
+        let root = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-ibus-form-pump-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -3165,7 +3165,7 @@ replacement = "signature"
     }
 
     fn temporary_directory(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-ibus-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -3260,7 +3260,7 @@ replacement = "signature"
 
     #[test]
     fn the_configuration_watcher_starts_once_its_directory_can_be_watched() {
-        let root = std::env::temp_dir().join(format!(
+        let root = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-ibus-watcher-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

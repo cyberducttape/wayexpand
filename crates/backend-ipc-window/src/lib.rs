@@ -320,7 +320,7 @@ pub(crate) mod test_support {
     impl TempDir {
         pub fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = wayexpand_core::short_temp_dir().join(format!(
                 "wx-ipc-window-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)

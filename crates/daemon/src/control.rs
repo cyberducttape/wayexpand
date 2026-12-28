@@ -1888,7 +1888,7 @@ mod tests {
 
     #[test]
     fn socket_diagnostic_flood_does_not_stall_keyboard_processing_with_slow_clipboard() {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-explain-stress-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2160,7 +2160,7 @@ mod tests {
 
     #[test]
     fn shutdown_completes_when_the_socket_path_was_removed() {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-control-removed-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2685,7 +2685,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_are_deadlined_and_control_workers_recover() {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = wayexpand_core::short_temp_dir().join(format!(
             "wayexpand-control-saturation-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2746,8 +2746,8 @@ mod tests {
 
     #[test]
     fn stale_socket_policy_requires_socket_and_matching_owner() {
-        let path =
-            std::env::temp_dir().join(format!("wayexpand-control-test-{}", std::process::id()));
+        let path = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-control-test-{}", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
         let metadata = fs::symlink_metadata(&path).unwrap();
         let uid = rustix::process::geteuid().as_raw();
@@ -2759,8 +2759,8 @@ mod tests {
         drop(listener);
         fs::remove_file(path).unwrap();
 
-        let regular =
-            std::env::temp_dir().join(format!("wayexpand-control-regular-{}", std::process::id()));
+        let regular = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-control-regular-{}", std::process::id()));
         fs::write(&regular, b"not a socket").unwrap();
         let metadata = fs::metadata(&regular).unwrap();
         assert!(!is_owned_socket(&metadata, uid));
@@ -2785,8 +2785,8 @@ mod tests {
 
     #[test]
     fn socket_parent_must_be_private_and_user_owned() {
-        let parent =
-            std::env::temp_dir().join(format!("wayexpand-control-parent-{}", std::process::id()));
+        let parent = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-control-parent-{}", std::process::id()));
         fs::create_dir(&parent).unwrap();
         // Explicit mode rather than the ambient umask: a default of 002
         // (Debian/Ubuntu user-private-group setups) creates this 0775, which
@@ -2815,8 +2815,8 @@ mod tests {
         if rustix::process::geteuid().as_raw() != 0 {
             return;
         }
-        let root =
-            std::env::temp_dir().join(format!("wayexpand-control-ancestor-{}", std::process::id()));
+        let root = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-control-ancestor-{}", std::process::id()));
         let untrusted = root.join("untrusted");
         let inner = untrusted.join("inner");
         fs::create_dir_all(&inner).unwrap();
@@ -2831,8 +2831,8 @@ mod tests {
 
     #[test]
     fn socket_parent_symlink_is_resolved_before_binding() {
-        let root =
-            std::env::temp_dir().join(format!("wayexpand-control-symlink-{}", std::process::id()));
+        let root = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-control-symlink-{}", std::process::id()));
         let target = root.join("target");
         let link = root.join("link");
         fs::create_dir_all(&target).unwrap();

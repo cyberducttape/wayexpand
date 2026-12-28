@@ -978,7 +978,7 @@ mod tests {
     fn pinned_shebang_launch_uses_the_validated_inode_after_path_replacement() {
         use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-pinned-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1150,7 +1150,7 @@ mod tests {
         use std::collections::BTreeSet;
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-minimal-runtime-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1247,7 +1247,7 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-network-policy-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1356,7 +1356,7 @@ mod tests {
     async fn landlock_profile_allows_writes_only_under_granted_directories() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-landlock-write-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1417,7 +1417,7 @@ mod tests {
     async fn executor_revalidates_the_program_immediately_before_launch() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-revalidate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1765,7 +1765,7 @@ mod tests {
     async fn broker_shutdown_kills_action_before_its_delayed_side_effect() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-delayed-side-effect-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1884,7 +1884,7 @@ mod tests {
     async fn executor_does_not_start_action_after_shutdown_is_published() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = crate::short_temp_dir().join(format!(
             "wayexpand-broker-shutdown-before-start-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
