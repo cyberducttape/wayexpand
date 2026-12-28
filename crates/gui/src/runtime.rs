@@ -1011,6 +1011,10 @@ pub(crate) fn save_config(
         )
         .map_err(|error| match error {
             wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
+            // A conflict that kept another writer's version aside is shown
+            // as a persistent error naming that file and whether this save
+            // was applied; the merge-and-reload path's own status would
+            // replace that message. The next save then conflicts and merges.
             wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
             error => SaveFailure::Failed(error.safe_summary()),
         })?;

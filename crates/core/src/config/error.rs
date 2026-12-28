@@ -19,6 +19,33 @@ pub enum ConfigError {
     RootOwnedWriteRequiresAdmin { path: String },
     #[error("configuration changed since it was loaded; reload before saving")]
     RevisionConflict,
+    /// Another writer's version of the configuration was displaced while
+    /// saving and kept at `preserved`. When `replaced_live` is set, this
+    /// save's text is live; otherwise the other writer's newest save is.
+    ///
+    /// `restricted` says the kept file's group and other permissions were
+    /// removed (it was a regular file owned by this user); `durable` says
+    /// the directory change was synced. Neither is claimed when it failed.
+    #[error(
+        "configuration {path} changed while saving; {} another version was kept at {preserved}{}{}",
+        if *replaced_live { "this save was applied, and" } else { "this save was not applied;" },
+        if *restricted { "" } else { " (its permissions could not be restricted)" },
+        if *durable { "" } else { " (it may not survive a crash)" }
+    )]
+    RevisionConflictPreserved {
+        path: String,
+        preserved: String,
+        replaced_live: bool,
+        restricted: bool,
+        durable: bool,
+    },
+    /// The filesystem holding the configuration supports neither
+    /// `RENAME_EXCHANGE` nor hard links, so a revision-checked save cannot
+    /// guarantee that a concurrent edit survives; it is refused.
+    #[error(
+        "the filesystem holding {path} cannot replace it without risking a concurrent edit (no rename-exchange or hard links); the save was refused"
+    )]
+    ConditionalSaveUnsupported { path: String },
     #[error("could not prepare a format-preserving configuration update")]
     FormatPreservingEdit,
     #[error(
@@ -159,9 +186,21 @@ pub enum ConfigError {
 impl ConfigError {
     /// Whether a write failed only because this process may not modify the
     /// target (permissions, a read-only mount, or a root-owned file).
+    /// The configuration changed while it was being saved, whether or not
+    /// a displaced version had to be kept as a conflict file. Callers
+    /// should reload and let the user retry.
+    pub fn is_revision_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::RevisionConflict | Self::RevisionConflictPreserved { .. }
+        )
+    }
+
     pub(super) fn is_unwritable_target(&self) -> bool {
         match self {
-            Self::RootOwnedWriteRequiresAdmin { .. } => true,
+            Self::RootOwnedWriteRequiresAdmin { .. } | Self::ConditionalSaveUnsupported { .. } => {
+                true
+            }
             Self::Read { source, .. } => matches!(
                 source.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
@@ -186,6 +225,44 @@ impl ConfigError {
             }
             Self::RevisionConflict => {
                 "configuration changed externally; reload before saving".into()
+            }
+            Self::ConditionalSaveUnsupported { .. } => {
+                "this filesystem cannot replace the configuration without risking a concurrent \
+                 edit (no rename-exchange or hard links); the save was refused. Edit the file \
+                 directly, or keep it on a local filesystem"
+                    .into()
+            }
+            Self::RevisionConflictPreserved {
+                preserved,
+                replaced_live,
+                restricted,
+                durable,
+                ..
+            } => {
+                let name = Path::new(preserved)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let applied = if *replaced_live {
+                    "this save was applied, but"
+                } else {
+                    "this save was not applied, and"
+                };
+                let restricted = if *restricted {
+                    ""
+                } else {
+                    " (its permissions could not be restricted; check who can read it)"
+                };
+                let durable = if *durable {
+                    ""
+                } else {
+                    " (the directory could not be synced; it may not survive a crash)"
+                };
+                format!(
+                    "configuration changed externally while saving; {applied} another \
+                     version was kept as {name} beside it{restricted}{durable}; reload, compare \
+                     and merge it, then delete it"
+                )
             }
             Self::FormatPreservingEdit => {
                 "could not prepare a format-preserving configuration update".into()

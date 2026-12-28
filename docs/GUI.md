@@ -10,10 +10,34 @@ Both use the same core model and revision-checked atomic-save path. A stale
 GUI/TUI/CLI editor cannot silently overwrite a newer revision; reload and
 reapply the edit after a conflict. The core serializes cooperating WayExpand
 writers with a per-config advisory lock. Editors that do not participate in
-that lock protocol (for example, a manually edited file) are detected by the
-exact source-revision check immediately before replacement, though no userspace
-check can prevent a non-cooperating writer from racing in the final filesystem
-operation window.
+that lock protocol (for example, a text editor) are handled as follows:
+
+- The file is checked against the loaded revision immediately before it is
+  replaced, then swapped in with `RENAME_EXCHANGE` so the file it displaced
+  can be compared afterwards. If an editor saved in between, the editor's
+  save is put back and the WayExpand save fails with a conflict.
+- WayExpand deletes only its own staged file. If an editor's version is
+  displaced and cannot be put back (another save raced the swap back, or the
+  swap back failed), that version is kept beside the configuration as
+  `expansions.toml.conflict-<time>-<pid>`, readable only by its owner, and
+  the error names it. Compare it with the live file, merge, and delete it.
+  The error also says if this save was applied, and if the kept file's
+  permissions could not be restricted or the directory could not be synced.
+  A kept file that is not a regular file owned by you (an editor replaced
+  the configuration with a symlink, say) is left where the save found it,
+  under its temporary name, and is never followed or moved.
+- On filesystems without `RENAME_EXCHANGE` (some network and FUSE
+  filesystems), the live file is renamed aside and the new one hard-linked
+  into place, which never replaces a file that appeared in between. The set
+  aside file is compared only afterwards, so an edit written into it in
+  place is caught and put back too. For that instant the configuration path
+  does not exist; a reader sees no file, never a wrong one. Where hard links
+  are unsupported as well, revision-checked saves are refused (edit the file
+  directly, or keep it on a local filesystem).
+- One limit remains on every filesystem: an editor that keeps the old file
+  open and writes to it after WayExpand compared it (and, finding it
+  unchanged, removed it) writes to a file that is no longer at the path.
+  Only editors that take the advisory lock can be coordinated with fully.
 
 Start it with:
 

@@ -25,6 +25,22 @@ All notable changes to WayExpand are documented here.
 - CI runs every desktop integration lane when `Cargo.toml`, `Cargo.lock` or
   `rust-toolchain.toml` changes, and the concurrency lanes when a window tracker or the X11
   backend changes.
+- Saving the snippet library can no longer delete an editor's save. When
+  an editor saved during a WayExpand save, WayExpand swapped the editor's
+  version back, and if yet another save raced that swap it swapped again
+  and deleted the version left over; a newer editor save could be lost that
+  way. WayExpand now swaps back at most once, deletes only its own file, and
+  keeps any other displaced version as `expansions.toml.conflict-*` beside
+  the configuration, naming it in the error and saying whether this save
+  was applied. A daemon reload whose legacy-ID migration races an editor
+  retries on the newer file a few times before reporting the conflict. On
+  filesystems without rename-exchange, an editor that rewrote the file in
+  place after WayExpand checked it was still overwritten; the live file is
+  now set aside and the new one hard-linked in, so neither kind of edit is
+  lost, and such filesystems without hard links refuse the save instead.
+  The error says when a kept file's permissions could not be restricted or
+  the directory could not be synced, and never moves a kept file that is
+  not a regular file owned by you.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,

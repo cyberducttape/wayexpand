@@ -1596,7 +1596,21 @@ impl Config {
         if !source_has_legacy_expansion_ids(&loaded.source) {
             return Ok(loaded);
         }
-        match Self::persist_legacy_id_migration(path) {
+        // An editor that saves while the migration commits makes it fail
+        // with a plain revision conflict (the editor's save wins and nothing
+        // was kept aside). Retry on the newer file a few times; if editors
+        // keep racing it, return the conflict: falling back to the read-only
+        // in-memory IDs would record usage under IDs the eventual migration
+        // does not write. A conflict that kept a displaced version aside is
+        // returned at once, so its file is reported, never buried.
+        let mut result = Self::persist_legacy_id_migration(path);
+        for _ in 0..3 {
+            if !matches!(result, Err(ConfigError::RevisionConflict)) {
+                break;
+            }
+            result = Self::persist_legacy_id_migration(path);
+        }
+        match result {
             Err(error) if error.is_unwritable_target() => {
                 let canonical_path =
                     fs::canonicalize(path).map_err(|source| ConfigError::Read {
