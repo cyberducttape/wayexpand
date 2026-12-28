@@ -1412,6 +1412,11 @@ fn a_partial_configuration_watcher_is_retried_until_complete() {
     let (links, real) = (base.join("links"), base.join("real"));
     fs::create_dir_all(&links).unwrap();
     fs::create_dir_all(&real).unwrap();
+    // Private whatever the umask: under umask 0002 these would be 0775,
+    // which configuration loading rightly refuses.
+    for dir in [&base, &links, &real] {
+        fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let target = real.join("config.toml");
     write_config(&target, &config_text("old"));
     let path = links.join("config.toml");

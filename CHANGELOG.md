@@ -4,6 +4,19 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- GNOME rollback no longer removes the WayExpand input source when setup
+  cannot tell whether it added it (a failed write that may still have
+  landed). It switches away from WayExpand, leaves the inactive source
+  installed, and says how to remove it by hand, so it never removes a
+  source someone else added.
+- Retrying a snippet-recovery copy while earlier copies are still stopping
+  is refused, with "try again in a moment", once four earlier sessions of
+  that text have not ended. Every session stays tracked for exposure, so a
+  stalled clipboard can no longer make the retained list grow without
+  bound.
+- CI runs every desktop integration lane when `Cargo.toml` or `Cargo.lock`
+  changes, and the concurrency lanes when a window tracker or the X11
+  backend changes.
 - Saving the snippet library no longer overwrites an editor's save that
   lands at the same moment. WayExpand rechecked the file before replacing
   it, but an editor that saved between that check and the replacement

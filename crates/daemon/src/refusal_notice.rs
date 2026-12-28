@@ -688,6 +688,12 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
         crate::recovery::CopyStart::Gone => {
             return ControlCopy::Unavailable(crate::recovery::LookupError::NotFound)
         }
+        crate::recovery::CopyStart::Backpressure => {
+            return ControlCopy::Failed(
+                id,
+                "earlier copies of this text are still stopping; try again in a moment",
+            )
+        }
     };
     let copy = CopyOperation { id, part, op };
     let receiver = start_copy(content, ticket);
@@ -793,7 +799,8 @@ fn notification_action_listener() {
                 crate::recovery::CopyStart::Started(op) => op,
                 // One copy at a time: the pending one reports its outcome.
                 crate::recovery::CopyStart::AlreadyPending(_)
-                | crate::recovery::CopyStart::Gone => continue,
+                | crate::recovery::CopyStart::Gone
+                | crate::recovery::CopyStart::Backpressure => continue,
             };
             let copy = CopyOperation {
                 id: recovery_id,

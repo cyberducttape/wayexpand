@@ -35,6 +35,12 @@ use zeroize::Zeroizing;
 
 pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 
+/// How many earlier copy sessions of one item may still be stopping before
+/// a retry is refused (WE-1211-53). Their tickets are never dropped, since
+/// exposure tracking needs them; a stalled clipboard instead applies
+/// backpressure to new retries until some of them end.
+pub(crate) const MAX_RETIRED_PER_ITEM: usize = 4;
+
 /// How many unconfirmed withdrawals the store keeps watching.
 const MAX_UNCONFIRMED: usize = 32;
 
@@ -627,6 +633,9 @@ pub(crate) enum CopyStart {
     AlreadyPending(u64),
     /// The item no longer holds that text.
     Gone,
+    /// Too many earlier copies of this item are still stopping (see
+    /// [`MAX_RETIRED_PER_ITEM`]); nothing was started or cancelled.
+    Backpressure,
 }
 
 /// Start a copy of `part` of item `id`, unless one is already pending.
@@ -642,12 +651,17 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
         return CopyStart::Gone;
     }
     item.settle();
+    // settle() above dropped retired sessions that have ended.
+    let stopping = item.retired.len();
     match item.copy_state_mut(part) {
         CopyState::Pending { op, .. } => return CopyStart::AlreadyPending(*op),
         // Retrying while an earlier session may still be running: stop
         // that one first (cancelling never blocks), and keep its ticket
         // until it is known to have stopped, so it is never lost track of.
         CopyState::Unconfirmed { ticket, .. } => {
+            if stopping >= MAX_RETIRED_PER_ITEM {
+                return CopyStart::Backpressure;
+            }
             let ticket = ticket.clone();
             crate::clipboard::cancel_copy(&ticket);
             item.retired.push(ticket);
@@ -1494,6 +1508,66 @@ mod tests {
         assert_eq!(withdrawal_health().unconfirmed, 2);
         queued.finish_for_test();
         in_flight.finish_for_test();
+        clear_for_test();
+    }
+
+    // WE-1211-53: retrying while earlier sessions are stalled keeps every
+    // ticket, but stops adding new sessions once MAX_RETIRED_PER_ITEM are
+    // still stopping, and resumes as soon as one of them ends.
+    #[test]
+    fn retries_back_off_while_too_many_earlier_copies_are_stopping() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let id = record("interrupted", text("secret"), text(";t"), Instant::now()).unwrap();
+        let mut sessions = Vec::new();
+        let unconfirm = |ticket: &CopyTicket| {
+            let mut store = store();
+            let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
+            let CopyState::Pending { op, .. } = item.snippet_copy else {
+                panic!("expected a pending copy");
+            };
+            item.snippet_copy = CopyState::Unconfirmed {
+                op,
+                reason: "no confirmation",
+                ticket: ticket.clone(),
+            };
+        };
+        for _ in 0..=MAX_RETIRED_PER_ITEM {
+            let ticket = ticket();
+            assert!(matches!(
+                begin_copy(id, Part::Snippet, ticket.clone()),
+                CopyStart::Started(_)
+            ));
+            unconfirm(&ticket);
+            sessions.push(ticket);
+        }
+        let retired = |id| {
+            store()
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.retired.len())
+                .unwrap()
+        };
+        assert_eq!(retired(id), MAX_RETIRED_PER_ITEM);
+        assert_eq!(
+            begin_copy(id, Part::Snippet, ticket()),
+            CopyStart::Backpressure
+        );
+        assert_eq!(
+            retired(id),
+            MAX_RETIRED_PER_ITEM,
+            "no ticket dropped or added"
+        );
+
+        sessions[0].finish_for_test();
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, ticket()),
+            CopyStart::Started(_)
+        ));
+        for session in &sessions {
+            session.finish_for_test();
+        }
         clear_for_test();
     }
 }
