@@ -9874,3 +9874,26 @@ fn an_apostrophe_after_evicted_text_is_not_a_word_boundary() {
         assert_eq!(fired.len(), 1, "deferred={deferred}");
     }
 }
+
+/// An explicit insert involves no typed key, so nothing else invalidates
+/// the previous expansion's undo record. When the inserted output cannot be
+/// undone itself (here a `{{cursor}}` snippet), that older record must go,
+/// or the undo chord would erase text around the moved caret.
+#[test]
+fn an_output_that_cannot_be_undone_clears_the_older_undo_record() {
+    let config = Config::parse(
+        "[settings]\nundo_chord = \"Ctrl+Z\"\n[[expansion]]\ntrigger = \":sig\"\nreplacement = \"regards\"\n[[expansion]]\ntrigger = \":cur\"\nreplacement = \"a{{cursor}}b\"\n",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    let first = engine.process(InputEvent::Text(":sig".into()))[0].clone();
+    engine.commit_applied_expansion(&first);
+    assert!(engine.prepare_undo(&chord).is_some());
+
+    let inserted = engine.prepare_insert(":cur").unwrap();
+    assert!(inserted.cursor_offset.is_some());
+    engine.commit_applied_expansion(&inserted);
+
+    assert!(engine.prepare_undo(&chord).is_none());
+}
