@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand why` and the GUI's next step now share one diagnosis of the
+  latest IBus field, so they no longer disagree. Before, for a terminal
+  whose terminal support state was unknown, or a field of unknown type,
+  whose latest input matched no trigger, `wayexpand why` pointed at the
+  trigger while the GUI pointed at the field.
 - Saving the snippet library no longer overwrites an editor's save that
   lands at the same moment. WayExpand rechecked the file before replacing
   it, but an editor that saved between that check and the replacement

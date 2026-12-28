@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wayexpand_backend_ibus::{
     chain::{self, IbusChainReport, IbusCheckState, IbusDesktop},
     telemetry::{self, IbusFieldActivity, IbusLatestMatch},
-    IbusFieldVerdict, TerminalFieldState,
+    FieldDiagnosis, IbusFieldVerdict, TerminalFieldState,
 };
 use wayexpand_core::{
     DaemonStatus, ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict,
@@ -629,31 +629,25 @@ fn diagnose_input_method_route(
 /// Guidance from the most recently typed IBus field alone, once the route
 /// itself is known to be ready.
 fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidance> {
-    let terminal = TerminalFieldState::of(field);
-    // A terminal with terminal preedit off refuses replacement whatever the
-    // trigger, so checking the snippet first would send the user the wrong
-    // way. Matches the GUI, which puts TerminalPreeditOff before
-    // TriggerNotMatched.
-    if terminal == Some(TerminalFieldState::PreeditOff) {
-        return Some(terminal_guidance(TerminalFieldState::PreeditOff));
-    }
-    // A fresh no-match verdict is stronger than the general fact that
-    // the field supports surrounding text. Keep this aligned with the
-    // GUI's TriggerNotMatched state: a matcher preview can help inspect
-    // the rule, but it does not test delivery into the application.
-    if field.latest_match == telemetry::IbusLatestMatch::NoMatch {
-        return Some(InputMethodGuidance {
-            state: "trigger_not_matched",
-            answer: "WayExpand received input in a recent IBus field, but no configured trigger matched its latest input.",
-            action: "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
-        });
-    }
-    let verdict = IbusFieldVerdict::of(field);
-    if let Some(terminal) = terminal {
-        // A terminal: whether experimental terminal support is on decides
-        // what its lack of replacement means.
-        return Some(terminal_guidance(terminal));
-    }
+    // The classification (and its order) is shared with the GUI's next step.
+    let verdict = match FieldDiagnosis::of(field) {
+        FieldDiagnosis::TerminalPreeditOff => {
+            return Some(terminal_guidance(TerminalFieldState::PreeditOff));
+        }
+        // A matcher preview can help inspect the rule, but it does not test
+        // delivery into the application.
+        FieldDiagnosis::TriggerNotMatched => {
+            return Some(InputMethodGuidance {
+                state: "trigger_not_matched",
+                answer: "WayExpand received input in a recent IBus field, but no configured trigger matched its latest input.",
+                action: "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
+            });
+        }
+        // Whether experimental terminal support is on decides what a
+        // terminal's lack of replacement means.
+        FieldDiagnosis::Terminal { state, .. } => return Some(terminal_guidance(state)),
+        FieldDiagnosis::Verdict(verdict) => verdict,
+    };
     let specific = match verdict {
         IbusFieldVerdict::NoSurroundingText => Some((
             "field_no_surrounding_text",

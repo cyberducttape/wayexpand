@@ -143,7 +143,9 @@ pub mod chain;
 pub mod gnome_input_sources;
 pub mod restart;
 pub mod telemetry;
-pub use telemetry::{IbusFieldVerdict, IbusRefusal, IbusTelemetry, TerminalFieldState};
+pub use telemetry::{
+    FieldDiagnosis, IbusFieldVerdict, IbusRefusal, IbusTelemetry, TerminalFieldState,
+};
 mod text;
 use text::{keysym_to_char, replacement_actions, SurroundingText};
 use zeroize::Zeroize;
