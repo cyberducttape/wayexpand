@@ -4,18 +4,41 @@ use super::*;
 pub fn key_chord(keyboard_state: &State, key: u32) -> Option<KeyChord> {
     let keycode = key.checked_add(8)?;
     let keysym = keyboard_state.key_get_one_sym(keycode)?;
-    let key_name = keysym_get_name(&keysym)?;
-    let key = match key_name.to_ascii_uppercase().as_str() {
+    let key = chord_key_name(&keysym)?;
+    let modifiers = active_modifiers(keyboard_state);
+    // Shift turns 1 into exclam on a US layout; report the unshifted symbol
+    // too, so a hotkey written Ctrl+Shift+1 matches.
+    let unshifted_key = modifiers
+        .shift
+        .then(|| {
+            let layout = keyboard_state.key_get_layout(keycode)?;
+            let base = keyboard_state
+                .get_keymap()
+                .key_get_syms_by_level(keycode, layout, 0)
+                .ok()?;
+            match base.as_slice() {
+                [only] => chord_key_name(only),
+                _ => None,
+            }
+        })
+        .flatten()
+        .filter(|unshifted| *unshifted != key);
+    Some(KeyChord {
+        modifiers,
+        key,
+        unshifted_key,
+    })
+}
+
+fn chord_key_name(keysym: &xkeysym::Keysym) -> Option<String> {
+    let key_name = keysym_get_name(keysym)?;
+    Some(match key_name.to_ascii_uppercase().as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_string(),
         "BACKSPACE" => "BACKSPACE".to_string(),
         "ESCAPE" => "ESC".to_string(),
         "SPACE" => "SPACE".to_string(),
         "TAB" => "TAB".to_string(),
         name => name.to_string(),
-    };
-    Some(KeyChord {
-        modifiers: active_modifiers(keyboard_state),
-        key,
     })
 }
 

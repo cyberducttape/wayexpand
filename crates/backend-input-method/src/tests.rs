@@ -3458,3 +3458,27 @@ fn early_emergency_bypass_bounds_burst_and_boundary_discard_is_counted() {
     tap(&mut state, &output, 48);
     assert_eq!(output.commits.borrow().concat(), "b");
 }
+
+/// Shift changes a digit's symbol (1 becomes exclam on a US layout); a
+/// hotkey written either way must match the captured chord.
+#[test]
+fn shifted_digit_chord_matches_either_spelling() {
+    let mut state = default_state();
+    let shift = evdev_key_for_keysym(&state, "Shift_L").unwrap();
+    let one = evdev_key_for_keysym(&state, "1").unwrap();
+    let a = evdev_key_for_keysym(&state, "a").unwrap();
+    state.update_key(shift + 8, KeyDirection::Down);
+    let captured = key_chord(&state, one).expect("captured chord");
+    assert_eq!(captured.key, "EXCLAM");
+    assert_eq!(captured.unshifted_key.as_deref(), Some("1"));
+    assert!(KeyChord::parse("Shift+1").unwrap().matches(&captured));
+    assert!(KeyChord::parse("Shift+exclam").unwrap().matches(&captured));
+    assert!(!KeyChord::parse("1").unwrap().matches(&captured));
+    // A letter is reported once: a and A both name the key A.
+    let letter = key_chord(&state, a).expect("captured chord");
+    assert_eq!(letter.key, "A");
+    assert_eq!(letter.unshifted_key, None);
+    // Without Shift nothing extra is reported.
+    state.update_key(shift + 8, KeyDirection::Up);
+    assert_eq!(key_chord(&state, one).unwrap().unshifted_key, None);
+}

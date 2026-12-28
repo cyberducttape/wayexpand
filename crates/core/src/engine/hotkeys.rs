@@ -46,7 +46,11 @@ impl ExpansionEngine {
         if !self.is_capture_enabled() {
             return Vec::new();
         }
-        let Some(index) = self.validated.hotkeys.get(chord) else {
+        let Some(index) = self.validated.hotkeys.get(chord).or_else(|| {
+            chord
+                .unshifted()
+                .and_then(|unshifted| self.validated.hotkeys.get(&unshifted))
+        }) else {
             return Vec::new();
         };
         let Some(binding): Option<&HotkeyConfig> = self.config.hotkey.get(*index) else {

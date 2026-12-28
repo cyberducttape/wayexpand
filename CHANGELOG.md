@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A hotkey or `undo_chord` that adds Shift to a digit or punctuation key,
+  such as `Ctrl+Shift+1`, now fires. With Shift held the key arrives as
+  its shifted symbol (`exclam` on a US layout), so such a chord passed
+  validation but never matched; the shifted spelling keeps working.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste

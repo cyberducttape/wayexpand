@@ -1074,6 +1074,7 @@ fn key_event_calls_note_key_event() {
         InputEvent::Key(KeyChord {
             modifiers: Default::default(),
             key: "Left".into(),
+            unshifted_key: None,
         }),
         None,
         &policy,
@@ -1351,6 +1352,7 @@ fn evdev_key(name: &str, shift: bool, ctrl: bool) -> InputEvent {
             ..Default::default()
         },
         key: name.into(),
+        unshifted_key: None,
     })
 }
 

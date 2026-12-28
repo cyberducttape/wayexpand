@@ -15,10 +15,30 @@ pub struct Modifiers {
     pub super_key: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct KeyChord {
     pub modifiers: Modifiers,
     pub key: String,
+    /// For a captured key whose symbol Shift changed, the key's unshifted
+    /// symbol: Shift+1 on a US layout arrives as `EXCLAM` with `1` here, so
+    /// a hotkey written `Ctrl+Shift+1` or `Ctrl+Shift+exclam` both fire.
+    /// Equality and hashing ignore it; [`KeyChord::matches`] reads it.
+    pub unshifted_key: Option<String>,
+}
+
+impl PartialEq for KeyChord {
+    fn eq(&self, other: &Self) -> bool {
+        self.modifiers == other.modifiers && self.key == other.key
+    }
+}
+
+impl Eq for KeyChord {}
+
+impl std::hash::Hash for KeyChord {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.modifiers.hash(state);
+        self.key.hash(state);
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -69,11 +89,30 @@ impl KeyChord {
         let Some(key) = key else {
             return Err(KeyChordError::OnlyModifiers);
         };
-        Ok(Self { modifiers, key })
+        Ok(Self {
+            modifiers,
+            key,
+            unshifted_key: None,
+        })
     }
 
-    pub fn matches(&self, other: &Self) -> bool {
-        self == other
+    /// Whether this configured chord matches the `captured` key event, by
+    /// its symbol or by its unshifted symbol.
+    pub fn matches(&self, captured: &Self) -> bool {
+        self == captured
+            || captured
+                .unshifted()
+                .is_some_and(|unshifted| *self == unshifted)
+    }
+
+    /// The captured chord named by its unshifted symbol, when Shift changed
+    /// the symbol.
+    pub fn unshifted(&self) -> Option<Self> {
+        self.unshifted_key.as_ref().map(|key| Self {
+            modifiers: self.modifiers,
+            key: key.clone(),
+            unshifted_key: None,
+        })
     }
 }
 
