@@ -143,6 +143,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
             })?;
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
+            ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
             if let Some(active_profile) = active.as_deref() {
                 let previous = root.join(format!("{active_profile}.toml"));
                 if previous != target {
@@ -236,10 +237,18 @@ fn update_app_profile_assignment(
         let config = Config::load_read_only(&profile_path)
             .map_err(|error| config_load_error(&profile_path, error))?;
         wayexpand_core::FleetConfig::validate_library(
-            config.config,
+            config.config.clone(),
             config_path.parent().unwrap_or_else(|| Path::new(".")),
         )
-        .map_err(|error| config_error(format!("profile library is invalid: {error}")))?;
+        .map_err(|error| {
+            config_error(format!(
+                "profile library is invalid: {}",
+                error.safe_summary()
+            ))
+        })?;
+        let current = Config::load_read_only(config_path)
+            .map_err(|error| config_load_error(config_path, error))?;
+        ensure_profile_loads_with_layers(config_path, &current, &config)?;
         assignments
             .applications
             .insert(normalized_app, name.to_owned());
@@ -328,6 +337,38 @@ fn activate_profile_text(
             )),
         }
     })
+}
+
+/// Refuse a profile the daemon could not serve. The daemon merges the same
+/// snippet layers (installed packs, organization snippets, `snippets.d`)
+/// on top of a profile as on top of the default library, and a trigger
+/// defined in two of them stops it loading; `validate_library` checks only
+/// `snippets.d`. A failure the current library already has in exactly the
+/// same way (an unrelated broken layer) does not block the profile.
+fn ensure_profile_loads_with_layers(
+    config_path: &Path,
+    current: &wayexpand_core::LoadedConfig,
+    profile: &wayexpand_core::LoadedConfig,
+) -> Result<()> {
+    if !wayexpand_core::serves_standard_layers(config_path) {
+        return Ok(());
+    }
+    let policy = crate::doctor::policy::load_policy()?;
+    let library = |loaded: &wayexpand_core::LoadedConfig| {
+        wayexpand_core::EffectiveLibrary::with_primary(
+            config_path,
+            &policy,
+            loaded.config.clone(),
+            loaded.source(),
+        )
+    };
+    match wayexpand_core::candidate_regresses(&library(current), library(profile)) {
+        None => Ok(()),
+        Some(error) => Err(config_error(format!(
+            "the profile would not load with the other snippet layers: {}",
+            error.safe_summary()
+        ))),
+    }
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {

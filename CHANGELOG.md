@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand profile switch` and `profile assign-app` refuse a profile
+  whose triggers clash with an installed pack or organization snippet. The
+  daemon merges those layers on top of a profile too, so such a profile
+  left it unable to load the library (or, for an assigned application,
+  paused matching whenever that application had focus). `assign-app` no
+  longer prints the clashing trigger in its error.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste
