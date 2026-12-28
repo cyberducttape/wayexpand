@@ -24,6 +24,7 @@ mod config_identity;
 mod daemon_client;
 mod daemon_status;
 mod desktop_name;
+mod effective_library;
 mod engine;
 mod espanso_hub;
 mod executables;
@@ -91,6 +92,9 @@ pub use daemon_client::{
     InsertDelivery, InsertFailure,
 };
 pub use daemon_status::{DaemonRouteState, DaemonStatus};
+pub use effective_library::{
+    candidate_regresses, serves_standard_layers, Candidate, EffectiveLibrary, EffectiveLibraryError,
+};
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
@@ -115,7 +119,7 @@ pub use executables::{
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
-pub use fleet::{FleetConfig, FleetError, Layer, MergeStats, Provenance};
+pub use fleet::{CandidateLayers, FleetConfig, FleetError, Layer, MergeStats, Provenance};
 pub use grapheme::remove_last_grapheme;
 pub use insertion_plan::{
     paced_output_duration_ms, paced_replacement_event_count, plan_insertion, plan_replacement,
