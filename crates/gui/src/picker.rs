@@ -860,6 +860,15 @@ impl SearchEntry {
         }
     }
 
+    /// Hide the entry when `available` is false: a snippet in a group the
+    /// user switched off is treated like a disabled one.
+    fn hidden_unless(mut self, available: bool) -> Self {
+        if !available {
+            self.availability = Availability::Hidden;
+        }
+        self
+    }
+
     fn eligible(&self) -> bool {
         self.availability == Availability::Available
     }
@@ -1195,6 +1204,7 @@ impl PickerApp {
                     clipboard_fallback_allowed,
                     clipboard_class,
                 )
+                .hidden_unless(config.group_enabled(&expansion.group))
             })
             .collect();
         Self {
@@ -1331,6 +1341,7 @@ impl PickerApp {
                             )
                         }),
                 )
+                .hidden_unless(self.config.group_enabled(&expansion.group))
             })
             .collect();
         self.cached_query = None;
@@ -1554,7 +1565,9 @@ impl PickerApp {
             .expansion
             .iter()
             .find(|expansion| expansion.trigger == trigger)?;
-        (!picker_expansion_is_eligible(expansion, false)).then(|| {
+        (!picker_expansion_is_eligible(expansion, false)
+            || !self.config.group_enabled(&expansion.group))
+        .then(|| {
             self.strings
                 .picker_message(&PickerMessage::CopyNotAllowedForSnippet)
         })
@@ -4367,6 +4380,52 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                     "{trigger}: rendered text does not bypass the rules"
                 );
             }
+        }
+
+        /// A snippet in a switched-off group is hidden from the picker and
+        /// cannot be copied, like a disabled one.
+        #[test]
+        fn snippets_in_a_switched_off_group_are_hidden_and_not_copyable() {
+            let directory = tempfile::tempdir().unwrap();
+            // The loader refuses a group-writable parent; don't depend on
+            // the umask the tests run under.
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let path = directory.path().join("expansions.toml");
+            std::fs::write(
+                &path,
+                "[settings]\nallow_clipboard = true\ndisabled_groups = ['work']\n\n\
+                 [[expansion]]\ntrigger = ';plain'\nreplacement = 'plain text'\n\n\
+                 [[expansion]]\ntrigger = ';work'\nreplacement = 'work text'\ngroup = 'work'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(target(1)),
+            );
+            assert_eq!(
+                app.search_index[0].availability,
+                super::super::Availability::Available
+            );
+            assert_eq!(
+                app.search_index[1].availability,
+                super::super::Availability::Hidden
+            );
+            assert_eq!(app.fallback_copy_blocked(";plain"), None);
+            assert!(app.fallback_copy_blocked(";work").is_some());
+            assert!(app.fallback_copy_text(";work", "").is_err());
         }
     }
 

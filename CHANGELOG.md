@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Snippets in a switched-off group (`settings.disabled_groups`) are no
+  longer offered by the quick-insert picker, inserted by `wayexpand insert`,
+  or copied by the picker's clipboard fallback. They already stopped
+  expanding when typed and could not be included by other snippets.
 - Security: the IBus engine no longer writes the whole configuration file
   to its log when the file does not parse. It returned the error from
   `main`, which prints its debug form, and a TOML parse error carries the

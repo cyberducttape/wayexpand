@@ -1345,10 +1345,6 @@ impl Config {
         Ok(files)
     }
 
-    /// Static snippet replacements by trigger and alias, for
-    /// `{{snippet:TRIGGER}}`. Command-backed and disabled snippets are not
-    /// includable. Each snippet's replacement is stored once and shared by
-    /// its trigger and every alias.
     /// Whether snippets in `group` may expand: the empty group always may,
     /// a named one unless `settings.disabled_groups` lists it.
     pub fn group_enabled(&self, group: &str) -> bool {
@@ -1381,6 +1377,10 @@ impl Config {
         groups
     }
 
+    /// Static snippet replacements by trigger and alias, for
+    /// `{{snippet:TRIGGER}}`. Command-backed and disabled snippets, and
+    /// snippets in a switched-off group, are not includable. Each snippet's
+    /// replacement is stored once and shared by its trigger and every alias.
     pub fn includable_snippets(&self) -> std::sync::Arc<crate::SnippetLibrary> {
         let mut snippets = HashMap::new();
         for expansion in self.expansion.iter().filter(|expansion| {
