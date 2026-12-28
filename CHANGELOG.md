@@ -4,8 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
-- A hotkey or `undo_chord` that adds Shift to a digit or punctuation key,
-  such as `Ctrl+Shift+1` or `Shift+Tab`, now fires. With Shift held the
+- A hotkey that adds Shift to a digit or punctuation key, such as
+  `Ctrl+Shift+1` or `Shift+Tab`, now fires, and an `undo_chord` written
+  that way is now recognized. With Shift held the
   key arrives as its shifted symbol (`exclam` on a US layout,
   `ISO_Left_Tab`), so such a chord passed validation but never matched;
   the shifted spelling keeps working.
