@@ -1134,33 +1134,19 @@ pub(crate) fn sync_with_policy(
 /// snippets and installed packs, which sync neither tracks nor validates. A
 /// trigger defined in two of them stops the daemon loading the library.
 fn layered_library_loads(config_path: &Path, staged: Option<&Path>) -> Result<()> {
-    if config_path != wayexpand_core::default_config_path() {
-        return Ok(());
-    }
     let policy = crate::doctor::policy::load_policy()?;
     let primary = library_primary_name(config_path)?;
-    let base_path = staged.map_or_else(|| config_path.to_path_buf(), |dir| dir.join(primary));
-    // Read-only: a check must not migrate or rewrite the library.
-    let loaded = Config::load_read_only(&base_path)
-        .map_err(|error| anyhow::anyhow!("library is invalid: {}", error.safe_summary()))?;
-    let source = loaded.source().to_owned();
-    let user = staged.map(|dir| dir.join("snippets.d"));
-    wayexpand_core::FleetConfig::load_standard_candidate(
-        loaded.config,
-        &source,
-        &policy,
-        &wayexpand_core::CandidateLayers {
-            user: user.as_deref(),
-            pack: None,
-        },
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "library fail to load with its other layers (installed packs or organization snippets): {}",
-            error.safe_summary()
-        )
-    })?;
-    Ok(())
+    let staged_primary = staged.map(|dir| dir.join(primary));
+    let staged_snippets = staged.map(|dir| dir.join("snippets.d"));
+    let candidate = match (&staged_primary, &staged_snippets) {
+        (Some(primary), Some(snippets)) => {
+            wayexpand_core::Candidate::staged_library(primary, snippets)
+        }
+        _ => wayexpand_core::Candidate::default(),
+    };
+    wayexpand_core::EffectiveLibrary::load_candidate(config_path, &policy, &candidate)
+        .map(drop)
+        .map_err(|error| anyhow::anyhow!(error.safe_summary()))
 }
 
 /// A detached Git worktree of the library under `.git/`, where a pull is
@@ -1301,7 +1287,7 @@ fn sync_with_layer_check(
                 }
             })
         {
-            bail!("remote changes would make the {error:#}; kept the local library");
+            bail!("remote changes were refused ({error:#}); kept the local library");
         }
         if allow_executable && has_executable_content(&staged_config)? {
             // Approval is tied to the exact fetched object, never merely to a
