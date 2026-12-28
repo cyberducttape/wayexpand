@@ -158,8 +158,7 @@ fn render_context(args: Vec<String>) -> Result<()> {
         validate_kubernetes_context(context)?;
     }
 
-    let config =
-        Config::load(&config_path).map_err(|error| config_load_error(&config_path, error))?;
+    let config = crate::errors::load_effective_config(&config_path)?;
     let expansion = config
         .expansion
         .iter()

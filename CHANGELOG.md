@@ -24,6 +24,15 @@ All notable changes to WayExpand are documented here.
   the install if it doesn't, restoring a replaced version. A pack whose
   trigger or hotkey clashed with another layer used to install successfully
   and then stop the daemon from starting.
+- `wayexpand test`, `preview`, `context render` and the `debug` desktop
+  test use the library the daemon serves: the default configuration with
+  `snippets.d`, organization snippets and installed packs, plus
+  administrator policy. They used to read the primary file alone, so a
+  snippet from a layer was reported as missing, or a shorter trigger from
+  the primary file was shown as the match instead.
+- The GUI's test playground includes the other snippet layers when editing
+  the default library, so a pack trigger typed there shows the pack's
+  expansion instead of a shorter trigger of yours.
 - `wayexpand doctor` (text and `--json`) reports the `fcitx5_direct_commit`
   value the daemon actually uses, resolved across snippet layers. A value set
   in `snippets.d` or the organization layer was reported as off.
