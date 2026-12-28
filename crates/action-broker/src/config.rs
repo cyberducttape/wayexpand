@@ -490,6 +490,24 @@ fn is_dangerous_environment_name(name: &str) -> bool {
                 | "GIT_EXEC_PATH"
                 | "GIT_CONFIG_PARAMETERS"
                 | "GIT_CONFIG_COUNT"
+                // A config file can set core.sshCommand or core.fsmonitor.
+                | "GIT_CONFIG"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                // Programs Git runs.
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_PROXY_COMMAND"
+                | "GIT_EXTERNAL_DIFF"
+                // Loader tunables and modules OpenSSL loads.
+                | "GLIBC_TUNABLES"
+                | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
+                // Interpreter hooks that import or run a named module.
+                | "PERL5DB"
+                | "PYTHONBREAKPOINT"
         )
 }
 
@@ -1082,6 +1100,12 @@ mod tests {
             "NODE_OPTIONS",
             "JAVA_TOOL_OPTIONS",
             "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_SSH_COMMAND",
+            "SSH_ASKPASS",
+            "GLIBC_TUNABLES",
+            "OPENSSL_CONF",
+            "PYTHONBREAKPOINT",
         ] {
             assert!(is_dangerous_environment_name(name), "{name}");
         }
