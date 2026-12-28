@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: the IBus engine no longer writes the whole configuration file
+  to its log when the file does not parse. It returned the error from
+  `main`, which prints its debug form, and a TOML parse error carries the
+  entire document, so every snippet replacement reached the journal. It
+  now prints the error's location only and exits with status 1 (it
+  exited 0 before).
 - Espanso import no longer fails a whole file over one `random` or
   `choice` variable that WayExpand's templates cannot hold. A `random`
   with a single choice now imports as that text. A `random` with more
