@@ -115,7 +115,7 @@ pub use executables::{
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
-pub use fleet::{FleetConfig, FleetError, Layer, MergeStats, Provenance};
+pub use fleet::{CandidateLayers, FleetConfig, FleetError, Layer, MergeStats, Provenance};
 pub use grapheme::remove_last_grapheme;
 pub use insertion_plan::{
     paced_output_duration_ms, paced_replacement_event_count, plan_insertion, plan_replacement,

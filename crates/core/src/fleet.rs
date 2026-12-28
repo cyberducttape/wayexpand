@@ -109,6 +109,39 @@ impl FleetError {
 /// Bound discovery before any fleet source is parsed. This includes signed
 /// pack metadata and review fixtures because they participate in trust
 /// decisions and are read during pack verification.
+/// Layers a candidate library takes from somewhere other than the installed
+/// locations; see [`FleetConfig::load_standard_candidate`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CandidateLayers<'a> {
+    /// The user `snippets.d` directory of the candidate (for a library sync,
+    /// the staged tree's), replacing the installed one.
+    pub user: Option<&'a Path>,
+    /// A pack id and its staged directory, replacing (or adding) that pack.
+    pub pack: Option<(&'a str, &'a Path)>,
+}
+
+impl CandidateLayers<'_> {
+    fn apply(&self, sources: &mut Vec<(PathBuf, String)>) {
+        if let Some(user) = self.user {
+            let name = Layer::User.name();
+            match sources.iter_mut().find(|(_, layer)| layer == name) {
+                Some(entry) => entry.0 = user.to_path_buf(),
+                None => {
+                    // The user layer sits after organization, before packs.
+                    let at = sources
+                        .iter()
+                        .position(|(_, layer)| layer.starts_with("pack:"))
+                        .unwrap_or(sources.len());
+                    sources.insert(at, (user.to_path_buf(), name.to_owned()));
+                }
+            }
+        }
+        if let Some((name, directory)) = self.pack {
+            substitute_pack_source(sources, &format!("pack:{name}"), directory);
+        }
+    }
+}
+
 /// Point the layer `label` (`pack:<name>`) at `candidate`, or add it in
 /// discovery (name) order among the named packs when it is not installed.
 fn substitute_pack_source(sources: &mut Vec<(PathBuf, String)>, label: &str, candidate: &Path) {
@@ -150,6 +183,37 @@ mod candidate_tests {
         assert_eq!(
             sources[3],
             (PathBuf::from("/staged"), "pack:alpha".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_candidate_user_layer_replaces_or_is_inserted_before_packs() {
+        let mut replaced = sources();
+        CandidateLayers {
+            user: Some(Path::new("/staged/snippets.d")),
+            pack: None,
+        }
+        .apply(&mut replaced);
+        assert_eq!(
+            replaced[1],
+            (PathBuf::from("/staged/snippets.d"), "user".to_owned())
+        );
+        let mut inserted: Vec<_> = sources().into_iter().filter(|(_, l)| l != "user").collect();
+        CandidateLayers {
+            user: Some(Path::new("/staged/snippets.d")),
+            pack: None,
+        }
+        .apply(&mut inserted);
+        let layers: Vec<&str> = inserted.iter().map(|(_, layer)| layer.as_str()).collect();
+        assert_eq!(
+            layers,
+            [
+                "organization",
+                "user",
+                "pack:root",
+                "pack:alpha",
+                "pack:gamma"
+            ]
         );
     }
 
@@ -808,28 +872,27 @@ impl FleetConfig {
     }
 
     /// Load the standard layered library exactly as
-    /// [`Self::load_standard_with_base_source_and_policy`] does, but with the
-    /// installed pack `name` replaced by the directory `candidate` (or, when
-    /// no such pack is installed, with `candidate` added as pack `name`).
+    /// [`Self::load_standard_with_base_source_and_policy`] does (same layers,
+    /// merge rules, policy and setting provenance), with some layers taken
+    /// from a candidate instead of what is installed.
     ///
-    /// This is how an installer validates the effective library a pack
-    /// would produce *before* activating it, so an invalid pack is never
-    /// visible to the daemon or the IBus engine.
-    pub fn load_standard_with_pack_candidate(
+    /// This is how a mutation validates the effective library it would
+    /// produce *before* publishing it, so an invalid result is never visible
+    /// to the daemon or the IBus engine: a pack install stages the pack, a
+    /// library sync stages the incoming tree.
+    pub fn load_standard_candidate(
         base: Config,
         base_source: &str,
         policy: &OrganizationPolicy,
-        name: &str,
-        candidate: &Path,
+        candidate: &CandidateLayers<'_>,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_source(base_source);
-        let label = format!("pack:{name}");
         Self::load_standard_with_edited_sources(
             base,
             fields,
             policy,
             Some(base_source.len() as u64),
-            |sources| substitute_pack_source(sources, &label, candidate),
+            |sources| candidate.apply(sources),
         )
     }
 

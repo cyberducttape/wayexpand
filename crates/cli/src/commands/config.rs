@@ -1239,12 +1239,14 @@ fn library_check(candidate: Option<(&str, &Path)>) -> Result<()> {
     let loaded = Config::load_read_only(&path).map_err(|error| config_load_error(&path, error))?;
     let base_source = loaded.source().to_owned();
     let fleet = match candidate {
-        Some((id, staged)) => FleetConfig::load_standard_with_pack_candidate(
+        Some((id, staged)) => FleetConfig::load_standard_candidate(
             loaded.config,
             &base_source,
             &policy,
-            id,
-            staged,
+            &wayexpand_core::CandidateLayers {
+                user: None,
+                pack: Some((id, staged)),
+            },
         ),
         None => FleetConfig::load_standard_with_base_source_and_policy(
             loaded.config,
