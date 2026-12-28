@@ -653,17 +653,21 @@ fn validate_library_executable_policy(config_path: &Path, allow_executable: bool
         return Ok(());
     }
     let primary = Config::load_read_only(config_path)
-        .map_err(|error| anyhow::anyhow!("could not inspect synced library: {error}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("could not inspect synced library: {}", error.safe_summary())
+        })?
         .config;
     reject_executable_content(config_path, &primary)?;
     let directory = config_path
         .parent()
         .context("configuration path has no directory")?;
-    for file in Config::layer_files(directory)
-        .map_err(|error| anyhow::anyhow!("could not inspect synced layers: {error}"))?
-    {
+    for file in Config::layer_files(directory).map_err(|error| {
+        anyhow::anyhow!("could not inspect synced layers: {}", error.safe_summary())
+    })? {
         let layer = Config::load_read_only(&file)
-            .map_err(|error| anyhow::anyhow!("could not inspect synced layer: {error}"))?
+            .map_err(|error| {
+                anyhow::anyhow!("could not inspect synced layer: {}", error.safe_summary())
+            })?
             .config;
         reject_executable_content(&file, &layer)?;
     }
@@ -1214,7 +1218,9 @@ pub(crate) fn sync_with_policy(
 
 fn has_executable_content(config_path: &Path) -> Result<bool> {
     let primary = Config::load_read_only(config_path)
-        .map_err(|error| anyhow::anyhow!("could not inspect synced library: {error}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("could not inspect synced library: {}", error.safe_summary())
+        })?
         .config;
     if primary
         .expansion
@@ -1227,11 +1233,13 @@ fn has_executable_content(config_path: &Path) -> Result<bool> {
     let directory = config_path
         .parent()
         .context("configuration path has no directory")?;
-    for file in Config::layer_files(directory)
-        .map_err(|error| anyhow::anyhow!("could not inspect synced layers: {error}"))?
-    {
+    for file in Config::layer_files(directory).map_err(|error| {
+        anyhow::anyhow!("could not inspect synced layers: {}", error.safe_summary())
+    })? {
         let layer = Config::load_read_only(&file)
-            .map_err(|error| anyhow::anyhow!("could not inspect synced layer: {error}"))?
+            .map_err(|error| {
+                anyhow::anyhow!("could not inspect synced layer: {}", error.safe_summary())
+            })?
             .config;
         if layer
             .expansion
