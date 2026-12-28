@@ -24,6 +24,9 @@ All notable changes to WayExpand are documented here.
   the install if it doesn't, restoring a replaced version. A pack whose
   trigger or hotkey clashed with another layer used to install successfully
   and then stop the daemon from starting.
+- `wayexpand doctor` (text and `--json`) reports the `fcitx5_direct_commit`
+  value the daemon actually uses, resolved across snippet layers. A value set
+  in `snippets.d` or the organization layer was reported as off.
 - `wayexpand ibus status` (and the doctor's IBus chain) reports the
   `compatibility_mode` the engine actually uses, resolved across snippet
   layers and organization policy. A mode set in `snippets.d` or the
