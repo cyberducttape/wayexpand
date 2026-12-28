@@ -29,15 +29,35 @@ pub(crate) struct ImportAddReport {
 pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAddReport> {
     let current =
         Config::load_versioned(path).map_err(|error| crate::config_load_error(path, error))?;
-    let (merged, stats, added_expansions) = merge_imported(&current.config, imported);
-    merged.validate().map_err(|error| {
+    let layer_expansions = other_layer_expansions(path, &current);
+    add_to_library_with_layers(path, imported, current, layer_expansions)
+}
+
+/// [`add_to_library`] with the snippets of the library's other layers given.
+fn add_to_library_with_layers(
+    path: &Path,
+    imported: &Config,
+    current: wayexpand_core::LoadedConfig,
+    layer_expansions: Vec<ExpansionConfig>,
+) -> Result<ImportAddReport> {
+    // The daemon loads the default library together with every layer
+    // (`snippets.d`, organization snippets, installed packs), and a trigger
+    // defined twice across them stops it loading. Treat other layers'
+    // snippets as existing ones, so a clashing import is skipped like any
+    // other conflict instead of breaking the next daemon start.
+    let mut combined = current.config.clone();
+    combined.expansion.extend(layer_expansions);
+    let (checked, stats, added_expansions) = merge_imported(&combined, imported);
+    checked.validate().map_err(|error| {
         crate::config_error(format!(
             "merged import failed configuration validation: {}",
             error.safe_summary()
         ))
     })?;
 
-    let smoke = smoke_test_imported(&merged, &added_expansions)?;
+    let smoke = smoke_test_imported(&checked, &added_expansions)?;
+    let mut merged = current.config.clone();
+    merged.expansion.extend(added_expansions.iter().cloned());
     let mut report = ImportAddReport {
         added: stats.added,
         identical_duplicates: stats.identical_duplicates,
@@ -79,6 +99,51 @@ pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAdd
         );
     }
     Ok(report)
+}
+
+/// Snippets the daemon loads from layers other than the base file, from
+/// the shared [`wayexpand_core::EffectiveLibrary`] loader (the daemon's rule
+/// for when layers apply). They let a clashing import be skipped as a
+/// conflict. This is only a pre-filter: the save itself is refused if the
+/// served library would fail to load with the result (see
+/// `Config::apply_mutation_if_revision_matches`), so an empty list here when
+/// the layers do not load now never lets a breaking import through.
+fn other_layer_expansions(
+    path: &Path,
+    current: &wayexpand_core::LoadedConfig,
+) -> Vec<ExpansionConfig> {
+    let Ok(policy) = crate::doctor::policy::load_policy() else {
+        return Vec::new();
+    };
+    let Ok(library) = wayexpand_core::EffectiveLibrary::with_primary_revision(
+        path,
+        &policy,
+        current.config.clone(),
+        &current.revision,
+    ) else {
+        return Vec::new();
+    };
+    let Some(fleet) = library.fleet else {
+        return Vec::new();
+    };
+    // A layer entry sharing a base entry's ID replaces it in place; that is
+    // the base snippet's slot, not an extra one.
+    let base_ids: std::collections::HashSet<&str> = current
+        .config
+        .expansion
+        .iter()
+        .map(|expansion| expansion.id.as_str())
+        .collect();
+    fleet
+        .config
+        .expansion
+        .iter()
+        .filter(|expansion| {
+            fleet.expansions_source.contains_key(&expansion.trigger)
+                && !base_ids.contains(expansion.id.as_str())
+        })
+        .cloned()
+        .collect()
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -349,5 +414,40 @@ mod tests {
             .iter()
             .any(|expansion| expansion.trigger == ";new"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The daemon loads the default library with every other layer, and a
+    /// trigger defined twice across them stops it loading. A snippet whose
+    /// trigger another layer already uses is skipped as a conflict.
+    #[test]
+    fn imported_triggers_another_layer_uses_are_skipped() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-import-layers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("expansions.toml");
+        let current = config("[[expansion]]\ntrigger=';old'\nreplacement='old text'\n");
+        Config::save_atomic_text(&path, &toml::to_string_pretty(&current).unwrap()).unwrap();
+        let layer = config("[[expansion]]\ntrigger=';team'\nreplacement='from a pack'\n");
+        let imported = config(
+            "[[expansion]]\ntrigger=';team'\nreplacement='imported'\n\n[[expansion]]\ntrigger=';new'\nreplacement='new text'\n",
+        );
+
+        let loaded = Config::load_versioned(&path).unwrap();
+        let report =
+            add_to_library_with_layers(&path, &imported, loaded, layer.expansion.clone()).unwrap();
+        let saved = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!((report.added, report.conflicts_kept), (1, 1));
+        let triggers: Vec<_> = saved.expansion.iter().map(|e| e.trigger.as_str()).collect();
+        assert_eq!(triggers, [";old", ";new"]);
     }
 }
