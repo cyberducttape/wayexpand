@@ -80,12 +80,17 @@ impl KeyChord {
 /// The name a captured key event carries for `name`. The backends report
 /// XKB keysym names upper-cased, except that Return and KP_Enter arrive as
 /// ENTER and Escape as ESC; a configured chord naming them by keysym must
-/// still match.
+/// still match. XKB names the page keys by their older synonyms Prior and
+/// Next, so Page_Up and the common PageUp and PgUp spellings map there.
 fn canonical_key_name(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_owned(),
         "ESCAPE" => "ESC".to_owned(),
+        "PAGE_UP" | "PAGEUP" | "PGUP" => "PRIOR".to_owned(),
+        "PAGE_DOWN" | "PAGEDOWN" | "PGDN" | "PGDOWN" => "NEXT".to_owned(),
+        "KP_PAGE_UP" => "KP_PRIOR".to_owned(),
+        "KP_PAGE_DOWN" => "KP_NEXT".to_owned(),
         _ => upper,
     }
 }
@@ -129,6 +134,17 @@ mod tests {
         let escape = KeyChord::parse("Super+Esc").unwrap();
         assert_eq!(KeyChord::parse("super+Escape").unwrap(), escape);
         assert_eq!(escape.key, "ESC");
+        // XKB reports the page keys as Prior and Next.
+        for spelling in ["Ctrl+Page_Up", "Ctrl+PageUp", "Ctrl+PgUp", "ctrl+prior"] {
+            assert_eq!(
+                KeyChord::parse(spelling).unwrap().key,
+                "PRIOR",
+                "{spelling}"
+            );
+        }
+        for spelling in ["Ctrl+Page_Down", "Ctrl+PageDown", "Ctrl+PgDn", "ctrl+next"] {
+            assert_eq!(KeyChord::parse(spelling).unwrap().key, "NEXT", "{spelling}");
+        }
     }
 
     #[test]

@@ -4,10 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
-- A hotkey naming its key `Return`, `KP_Enter` or `Escape` now fires, and
-  an `undo_chord` written that way is now recognized. Captured keys report
-  those as `Enter` and `Esc`, so such a chord passed validation but never
-  matched.
+- A hotkey naming its key `Return`, `KP_Enter`, `Escape`, `Page_Up` or
+  `Page_Down` (or `PageUp`, `PgUp`, `PageDown`, `PgDn`) now fires, and an
+  `undo_chord` written that way is now recognized. Captured keys report
+  those as `Enter`, `Esc`, `Prior` and `Next`, so such a chord passed
+  validation but never matched.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste

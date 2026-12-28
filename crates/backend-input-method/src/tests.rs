@@ -3472,6 +3472,11 @@ fn configured_keysym_names_match_captured_chords() {
         ("Escape", "Esc"),
         ("Tab", "Tab"),
         ("F5", "F5"),
+        ("Prior", "Page_Up"),
+        ("Prior", "PageUp"),
+        ("Prior", "PgUp"),
+        ("Next", "Page_Down"),
+        ("Next", "PgDn"),
     ] {
         let key = evdev_key_for_keysym(&state, keysym).expect("key in default keymap");
         let captured = key_chord(&state, key).expect("captured chord");
