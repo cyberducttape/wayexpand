@@ -3474,6 +3474,13 @@ fn shifted_digit_chord_matches_either_spelling() {
     assert!(KeyChord::parse("Shift+1").unwrap().matches(&captured));
     assert!(KeyChord::parse("Shift+exclam").unwrap().matches(&captured));
     assert!(!KeyChord::parse("1").unwrap().matches(&captured));
+    // Shift+Tab arrives as ISO_Left_Tab.
+    let tab = evdev_key_for_keysym(&default_state(), "Tab").unwrap();
+    let shift_tab = key_chord(&state, tab).expect("captured chord");
+    assert!(
+        KeyChord::parse("Shift+Tab").unwrap().matches(&shift_tab),
+        "{shift_tab:?}"
+    );
     // A letter is reported once: a and A both name the key A.
     let letter = key_chord(&state, a).expect("captured chord");
     assert_eq!(letter.key, "A");
