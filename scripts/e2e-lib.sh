@@ -49,8 +49,15 @@ e2e_validate_results() {
         # Without the plan there is nothing to check the results against.
         v_problem='the session recorded no planned scenarios'
     else
-        v_mismatch=$(awk '
+        # A line whose outcome is not pass, fail or unverified, or that has
+        # no name, is malformed: the runners would count it as unverified.
+        # If awk itself fails, its empty output must not read as a match.
+        if v_mismatch=$(awk '
             FNR == NR { if (!($0 in want)) order[++n] = $0; want[$0]++; next }
+            $1 !~ /^(pass|fail|unverified)$/ || $2 == "" {
+                printf "malformed result line %d ", FNR
+                next
+            }
             { got[$2]++ }
             END {
                 for (i = 1; i <= n; i++) {
@@ -58,8 +65,11 @@ e2e_validate_results() {
                     if (got[name] != want[name])
                         printf "%s (%d result(s), expected %d) ", name, got[name], want[name]
                 }
-            }' "$v_results.expected" "$v_results")
-        [ -z "$v_mismatch" ] || v_problem="scenario results do not match the scenarios run: $v_mismatch"
+            }' "$v_results.expected" "$v_results"); then
+            [ -z "$v_mismatch" ] || v_problem="scenario results do not match the scenarios run: $v_mismatch"
+        else
+            v_problem='the scenario results could not be checked (awk failed)'
+        fi
     fi
     [ -n "$v_problem" ] || return 0
     printf 'error: incomplete run: %s\n' "$v_problem" >&2
@@ -71,6 +81,53 @@ e2e_validate_results() {
         printf 'last lines of %s:\n' "$v_log" >&2
         tail -20 "$v_log" >&2
     fi
+    return 2
+}
+
+# e2e_require_scenarios RESULTS SUITE [MANIFEST]
+# The plan in RESULTS.expected is written by the same session that runs it,
+# so a scenario dropped from both the plan and the run would go unnoticed.
+# A full default run of SUITE (runner and capture route, such as
+# sway-input-method) must also have planned every scenario that the
+# independently maintained MANIFEST (scripts/e2e-required-scenarios.txt)
+# lists for it. An empty SUITE (named scenarios or a layout run) checks
+# nothing; a SUITE with no entries is an error, so a new suite cannot skip
+# the check by accident. Returns 0, or prints why and returns 2.
+e2e_require_scenarios() {
+    r_results=$1
+    r_suite=$2
+    r_manifest=${3:-$(dirname -- "$0")/e2e-required-scenarios.txt}
+    [ -n "$r_suite" ] || return 0
+    if [ ! -r "$r_manifest" ]; then
+        printf 'error: required-scenario manifest %s is missing\n' "$r_manifest" >&2
+        return 2
+    fi
+    # If awk fails (for example on an unreadable plan), its empty output
+    # must not read as "nothing missing".
+    r_missing=$(awk -v suite="$r_suite" '
+        FNR == NR {
+            if ($0 ~ /^[[:space:]]*(#|$)/) next
+            if ($1 == suite) { listed++; required[++n] = $2 }
+            next
+        }
+        { planned[$0] = 1 }
+        END {
+            if (!listed) { print "NO-ENTRIES"; exit }
+            for (i = 1; i <= n; i++)
+                if (!(required[i] in planned)) printf "%s ", required[i]
+        }' "$r_manifest" "$r_results.expected") || {
+        printf 'error: required scenarios for suite %s could not be checked (awk failed)\n' "$r_suite" >&2
+        return 2
+    }
+    case "$r_missing" in
+        '') return 0 ;;
+        NO-ENTRIES)
+            printf 'error: %s lists no required scenarios for suite %s\n' "$r_manifest" "$r_suite" >&2
+            ;;
+        *)
+            printf 'error: required scenarios were not run for suite %s: %s\n' "$r_suite" "$r_missing" >&2
+            ;;
+    esac
     return 2
 }
 
@@ -621,7 +678,11 @@ start_daemon() {
     if [ "$e2e_input_source" = stdin ]; then
         rm -f "$case_dir/stdin"
         mkfifo -m 600 "$case_dir/stdin"
-        "$app_bin/wayexpand-daemon" --source=stdin --backend="${e2e_output_backend:?}" \
+        # The daemon's own info lines (refusals, route and paste stages) are
+        # what explain a failed case afterwards; a runner's quieter RUST_LOG
+        # still applies to everything else.
+        RUST_LOG="${RUST_LOG:-info},wayexpand_daemon=info" \
+            "$app_bin/wayexpand-daemon" --source=stdin --backend="${e2e_output_backend:?}" \
             <"$case_dir/stdin" >>"$case_dir/daemon.log" 2>&1 &
         daemon_pid=$!
         exec 3>"$case_dir/stdin"
@@ -629,7 +690,7 @@ start_daemon() {
     else
         # The input method's debug lines mark each keyboard grab; see
         # input_method_grabs.
-        RUST_LOG="${RUST_LOG:-info},wayexpand_backend_input_method=debug" \
+        RUST_LOG="${RUST_LOG:-info},wayexpand_daemon=info,wayexpand_backend_input_method=debug" \
             "$app_bin/wayexpand-daemon" --source=input-method \
             >>"$case_dir/daemon.log" 2>&1 &
         daemon_pid=$!
@@ -1712,6 +1773,7 @@ EOF
             printf 'short browser expansion did not reach the expected field'
         fi
         printf ' (%s)' "$(browser_page_diagnosis)"
+        daemon_status >"$case_dir/status-after-short-browser-trigger.txt" 2>&1 || true
         return 1
     }
     wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
@@ -1739,6 +1801,7 @@ EOF
         else
             printf 'multiline browser expansion did not reach the expected field'
         fi
+        daemon_status >"$case_dir/status-after-multiline-browser-trigger.txt" 2>&1 || true
         return 1
     }
     wait_until 30 session_clipboard_is 'clipboard-sentinel' || {

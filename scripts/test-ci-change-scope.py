@@ -13,6 +13,30 @@ SPEC.loader.exec_module(classifier)
 
 
 class ChangeScopeTests(unittest.TestCase):
+    def test_root_dependency_changes_run_every_desktop_lane(self):
+        # WE-1211-52, WX-1227-07: a workspace dependency or toolchain bump
+        # can affect any desktop.
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"):
+            result = classifier.classify([path])
+            for lane in ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11", "concurrency"):
+                self.assertTrue(result[lane], f"{path} -> {lane}")
+
+    def test_window_trackers_and_x11_run_the_concurrency_lanes(self):
+        # WE-1211-51: they run on their own threads and feed the daemon.
+        for crate in (
+            "backend-kwin-window",
+            "backend-ipc-window",
+            "backend-cosmic-window",
+            "backend-toplevel-window",
+            "backend-x11",
+            "backend-gnome-window",
+            "backend-selection",
+            "cli",
+            "gui",
+        ):
+            path = f"crates/{crate}/src/lib.rs"
+            self.assertTrue(classifier.classify([path])["concurrency"], path)
+
     def test_docs_only_keeps_expensive_integrations_out_of_pr(self):
         result = classifier.classify(["docs/GETTING_STARTED.md"])
         self.assertEqual(result, {
@@ -77,7 +101,11 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertFalse(result["gnome_extension"])
 
     def test_shared_scenario_changes_run_every_headless_compositor(self):
-        for path in ("scripts/e2e-lib.sh", "crates/e2e/src/bin/sink.rs"):
+        for path in (
+            "scripts/e2e-lib.sh",
+            "scripts/e2e-required-scenarios.txt",
+            "crates/e2e/src/bin/sink.rs",
+        ):
             result = classifier.classify([path])
             self.assertTrue(result["kwin"], path)
             self.assertTrue(result["sway"], path)

@@ -11,6 +11,20 @@ All notable changes to WayExpand are documented here.
   silently cut it off: the IBus engine, the GNOME, KWin and session
   integrations, and the libei portal connection would stop answering
   without exiting.
+- GNOME rollback no longer removes the WayExpand input source when setup
+  cannot tell whether it added it (a failed write that may still have
+  landed). It switches away from WayExpand, leaves the inactive source
+  installed, and says how to remove it by hand, so it never removes a
+  source someone else added.
+- Retrying a snippet-recovery copy while earlier copies are still stopping
+  is refused, with "try again in a moment", once four earlier sessions of
+  that text have not ended, or once 24 copy sessions in all have not ended
+  (stalled sessions of evicted items count too). Every session stays
+  tracked for exposure, so a stalled clipboard can no longer make the
+  retained list grow without bound or drop one from tracking.
+- CI runs every desktop integration lane when `Cargo.toml`, `Cargo.lock` or
+  `rust-toolchain.toml` changes, and the concurrency lanes when a window tracker or the X11
+  backend changes.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,
