@@ -100,30 +100,6 @@ fn test_in_another_application_is_useful(problem: Problem) -> bool {
     )
 }
 
-/// The next step for a terminal field, kept in line with `wayexpand why`:
-/// suggest terminal support only when it is known to be off, and with it on
-/// let a fresh no-match point at the trigger.
-fn terminal_next_step(
-    state: wayexpand_backend_ibus::TerminalFieldState,
-    latest_match: Option<wayexpand_backend_ibus::telemetry::IbusLatestMatch>,
-) -> Option<(Problem, Action)> {
-    use wayexpand_backend_ibus::telemetry::IbusLatestMatch;
-    use wayexpand_backend_ibus::TerminalFieldState as T;
-    match state {
-        T::PreeditOff => Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting)),
-        T::ReplacementRefused => Some((Problem::FieldTextMismatch, Action::TestInApplication)),
-        T::PreeditReady if latest_match == Some(IbusLatestMatch::NoMatch) => {
-            Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
-        }
-        T::PreeditReady => Some((
-            Problem::ApplicationDeliveryUnverified,
-            Action::TestInApplication,
-        )),
-        // Not known to be off: the field's ordinary verdict applies.
-        T::PreeditUnknown => None,
-    }
-}
-
 fn application_scope_recovery(raw_capture_fallback_enabled: bool) -> Action {
     if raw_capture_fallback_enabled {
         Action::EditRawCaptureApps
@@ -387,14 +363,35 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 || s.ibus_latest_match.is_some())
         {
             Some((Problem::NoEnabledExpansions, Action::ReviewSnippet))
-        } else if let Some(step) = s
-            .ibus_field_verdict
-            .and(s.ibus_terminal_state)
-            .and_then(|state| terminal_next_step(state, s.ibus_latest_match))
-        {
-            Some(step)
         } else if let Some(verdict) = s.ibus_field_verdict {
-            use wayexpand_backend_ibus::IbusFieldVerdict as V;
+            // The classification (and its order) is shared with
+            // `wayexpand why`; only the wording and action are the GUI's.
+            use wayexpand_backend_ibus::{
+                FieldDiagnosis as D, IbusFieldVerdict as V, TerminalFieldState as T,
+            };
+            let verdict = match D::from_parts(verdict, s.ibus_terminal_state, s.ibus_latest_match) {
+                D::TerminalPreeditOff => {
+                    return Some((Problem::TerminalPreeditOff, Action::OpenTerminalSetting));
+                }
+                D::TriggerNotMatched => {
+                    return Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview));
+                }
+                D::Terminal {
+                    state: T::ReplacementRefused,
+                    ..
+                } => return Some((Problem::FieldTextMismatch, Action::TestInApplication)),
+                D::Terminal {
+                    state: T::PreeditReady,
+                    ..
+                } => {
+                    return Some((
+                        Problem::ApplicationDeliveryUnverified,
+                        Action::TestInApplication,
+                    ));
+                }
+                // Not known to be off: the field's ordinary verdict applies.
+                D::Terminal { verdict, .. } | D::Verdict(verdict) => verdict,
+            };
             match verdict {
                 V::Sensitive => Some((Problem::SensitiveField, Action::TestInApplication)),
                 V::NoSurroundingText => Some((Problem::FieldCannotReplace, Action::QuickPicker)),
@@ -410,12 +407,6 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 // The app-scoped evdev route owns this app; IBus readiness
                 // does not apply and the daemon's own outcomes are used.
                 V::EvdevRoute => None,
-                V::ReplacementContextObserved
-                    if s.ibus_latest_match
-                        == Some(wayexpand_backend_ibus::telemetry::IbusLatestMatch::NoMatch) =>
-                {
-                    Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
-                }
                 V::ReplacementContextObserved if s.application_delivery_verified => {
                     Some((Problem::TriggerMatchUnknown, Action::OpenMatcherPreview))
                 }
@@ -1952,6 +1943,21 @@ mod tests {
         assert_eq!(
             next_step(&terminal(T::PreeditUnknown)),
             Some((Problem::FieldCannotReplace, Action::QuickPicker))
+        );
+        // WX-1226G-04: the order is shared with `wayexpand why`, which
+        // put a fresh no-match first where the GUI used the field verdict.
+        assert_eq!(
+            next_step(&no_match(T::PreeditUnknown)),
+            Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
+        );
+        let unknown_type_no_match = Situation {
+            ibus_field_verdict: Some(V::NoContentType),
+            ibus_latest_match: Some(wayexpand_backend_ibus::telemetry::IbusLatestMatch::NoMatch),
+            ..selected
+        };
+        assert_eq!(
+            next_step(&unknown_type_no_match),
+            Some((Problem::TriggerNotMatched, Action::OpenMatcherPreview))
         );
         // Every language names the setting the Settings page shows.
         for lang in [
