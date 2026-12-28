@@ -25,6 +25,19 @@ All notable changes to WayExpand are documented here.
 - CI runs every desktop integration lane when `Cargo.toml`, `Cargo.lock` or
   `rust-toolchain.toml` changes, and the concurrency lanes when a window tracker or the X11
   backend changes.
+- The evdev route follows Caps Lock and Num Lock changes it did not see as
+  key presses: a toggle lost when the kernel dropped events, or a lock the
+  compositor set itself. It read the keyboard LEDs only once, so such a
+  change made it match the wrong case until the next layout change. It now
+  takes the lock from the latest LED the compositor wrote, as an absolute
+  state, before the next key press. The comparison waits half a second after
+  a lock key that state tracked itself, because that key's LED update may
+  still be coming, and it catches up afterwards. Keyboards with their own
+  layout state (Sway) wait for their own lock keys only, each lock waits
+  on its own, an LED write from before a newer lock key is discarded, and
+  key repeats are reconciled like presses. A Caps Lock or
+  Num Lock LED that the keymap uses for something else, such as the layout
+  group with `grp_led:caps`, is ignored.
 - Saving the snippet library can no longer delete an editor's save. When
   an editor saved during a WayExpand save, WayExpand swapped the editor's
   version back, and if yet another save raced that swap it swapped again
