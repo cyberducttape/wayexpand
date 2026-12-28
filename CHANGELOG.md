@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Saving the default library from the GUI, the TUI or a CLI command is
+  refused when the edit would stop it loading together with its other layers
+  (for example a trigger an installed pack already uses). Such a save used to
+  succeed, and the daemon then failed to start.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

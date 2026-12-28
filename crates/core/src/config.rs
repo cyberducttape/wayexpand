@@ -1855,6 +1855,7 @@ impl Config {
         mutation: ConfigMutation,
     ) -> Result<(ConfigRevision, String, Config), ConfigError> {
         let (rendered, config) = edit::render_mutation(&expected.0, mutation)?;
+        check_layers_still_load(path.as_ref(), &expected.0, &rendered, &config)?;
         let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
         Ok((revision, rendered, config))
     }
@@ -2091,6 +2092,56 @@ use storage::{
     validate_parent_directories, validate_root_managed_parent_chain, ConfigWriteLock,
 };
 pub use validation::relative_output_path;
+
+/// The daemon loads the default library together with every layer
+/// (`snippets.d`, organization snippets, installed packs), and a trigger or
+/// hotkey defined in two of them stops it loading. An edit to the default
+/// library that would cause that is refused. The check only applies when the
+/// layered library loads before the edit, so an unrelated existing problem
+/// doesn't block saving.
+fn check_layers_still_load(
+    path: &Path,
+    old_source: &str,
+    new_source: &str,
+    new_config: &Config,
+) -> Result<(), ConfigError> {
+    if !is_default_config_path(path) {
+        return Ok(());
+    }
+    let Ok(policy) = crate::load_organization_policy() else {
+        return Ok(());
+    };
+    layers_still_load_with(old_source, new_source, new_config, |config, source| {
+        crate::FleetConfig::load_standard_with_base_source_and_policy(config, source, &policy)
+            .map(|_| ())
+    })
+}
+
+fn layers_still_load_with(
+    old_source: &str,
+    new_source: &str,
+    new_config: &Config,
+    loads: impl Fn(Config, &str) -> Result<(), crate::FleetError>,
+) -> Result<(), ConfigError> {
+    let Ok(old_config) = Config::parse(old_source) else {
+        return Ok(());
+    };
+    if loads(old_config, old_source).is_err() {
+        return Ok(());
+    }
+    loads(new_config.clone(), new_source).map_err(|error| ConfigError::LayerConflict {
+        reason: error.safe_summary(),
+    })
+}
+
+fn is_default_config_path(path: &Path) -> bool {
+    let default = crate::default_config_path();
+    path == default
+        || matches!(
+            (fs::canonicalize(path), fs::canonicalize(&default)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
 
 #[cfg(test)]
 mod tests;

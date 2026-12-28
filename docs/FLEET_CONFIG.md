@@ -177,6 +177,14 @@ remain enforced regardless of the preference displayed by the GUI.
 - If organization defines `;sig` trigger and user also defines `;sig`, deployment fails with duplicate-trigger error.
 - Base config's existing snippets precede fleet snippets, then the merged configuration is validated. Duplicate triggers or hotkeys across the base and fleet layers cause deployment to fail; there is no override behavior.
 
+Edits to the default library from the GUI, the TUI and CLI commands are
+checked against the other layers: a save that would make the combined library
+fail to load (such as a trigger an installed pack already defines) is refused.
+`wayexpand pack install` and `wayexpand import --add` apply the same check.
+`wayexpand sync` validates the primary file with `snippets.d` only; run
+`wayexpand validate --fleet` after syncing if you also use packs or
+organization snippets.
+
 **For Infrastructure:** Ensure distinct trigger/hotkey names across organizational, user, and pack layers. Validate `/etc/wayexpand/policy.toml` separately before deployment.
 
 ## See Also

@@ -2316,3 +2316,39 @@ fn triggers_longer_than_the_buffer_are_refused() {
     )
     .is_err());
 }
+
+/// An edit to the default library is refused when the library loaded with
+/// its other layers before the edit but would not afterwards, and allowed
+/// when the layered library was already failing for another reason.
+#[test]
+fn edits_that_break_loading_with_other_layers_are_refused() {
+    let old = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"mine\"\n";
+    let new = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"mine\"\n\n[[expansion]]\ntrigger = \";team\"\nreplacement = \"clash\"\n";
+    let new_config = Config::parse(new).unwrap();
+    // Stands in for a pack that already defines `;team`.
+    let pack_has_team = |config: Config, _: &str| {
+        if config.expansion.iter().any(|e| e.trigger == ";team") {
+            Err(crate::FleetError::Config(ConfigError::DuplicateTrigger {
+                trigger: ";team".into(),
+                first: 1,
+                second: 2,
+            }))
+        } else {
+            Ok(())
+        }
+    };
+    let error = layers_still_load_with(old, new, &new_config, pack_has_team).unwrap_err();
+    assert!(matches!(error, ConfigError::LayerConflict { .. }));
+    assert!(!error.safe_summary().contains(";team"));
+
+    let unrelated = Config::parse(&old.replace(
+        ";mine\"\nreplacement = \"mine",
+        ";mine\"\nreplacement = \"edited",
+    ))
+    .unwrap();
+    assert!(layers_still_load_with(old, old, &unrelated, pack_has_team).is_ok());
+
+    let already_broken =
+        |_: Config, _: &str| Err(crate::FleetError::Config(ConfigError::InvalidBufferLimit));
+    assert!(layers_still_load_with(old, new, &new_config, already_broken).is_ok());
+}
