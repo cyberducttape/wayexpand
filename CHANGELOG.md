@@ -8,9 +8,13 @@ All notable changes to WayExpand are documented here.
   key presses: a toggle lost when the kernel dropped events, or a lock the
   compositor set itself. It read the keyboard LEDs only once, so such a
   change made it match the wrong case until the next layout change. It now
-  takes the lock from the LED the compositor writes, as an absolute state,
-  except within half a second of a lock key it tracked itself, whose LED
-  update it already has, so a quick double press is never applied twice.
+  takes the lock from the latest LED the compositor wrote, as an absolute
+  state, before the next key press. The comparison waits half a second after
+  a lock key that state tracked itself, because that key's LED update may
+  still be coming, and it catches up afterwards. Keyboards with their own
+  layout state (Sway) wait for their own lock keys only. A Caps Lock or
+  Num Lock LED that the keymap uses for something else, such as the layout
+  group with `grp_led:caps`, is ignored.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,

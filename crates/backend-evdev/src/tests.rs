@@ -1978,118 +1978,161 @@ fn each_keyboards_first_state_takes_its_own_lock_leds() {
     assert!(!tap(&mut source, 1, KEY_KP1).contains(&InputEvent::TextChar('1')));
 }
 
-/// An event of `type_` stamped `at` (a time since the epoch).
-fn stamped_event(
-    type_: evdev::EventType,
-    code: u16,
-    value: i32,
-    at: Duration,
-) -> evdev::InputEvent {
-    evdev::InputEvent::from(libc::input_event {
-        time: libc::timeval {
-            tv_sec: at.as_secs() as libc::time_t,
-            tv_usec: libc::suseconds_t::from(at.subsec_micros() as i32),
-        },
-        type_: type_.0,
-        code,
-        value,
-    })
+thread_local! {
+    static FAKE_NOW_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn fake_now() -> Option<u64> {
+    Some(FAKE_NOW_NS.with(std::cell::Cell::get))
+}
+
+/// Advance this test thread's monotonic clock to `at`.
+fn clock(at: Duration) {
+    FAKE_NOW_NS.with(|now| now.set(at.as_nanos() as u64));
+}
+
+fn raw(type_: evdev::EventType, code: u16, value: i32) -> evdev::InputEvent {
+    evdev::InputEvent::new(type_.0, code, value)
 }
 
 const LED_CAPSL: u16 = 1;
 const LED_NUML: u16 = 0;
 
-fn led(code: u16, lit: bool, at: Duration) -> evdev::InputEvent {
-    stamped_event(evdev::EventType::LED, code, i32::from(lit), at)
+fn led_on(source: &mut EvdevSource, device: usize, code: u16, lit: bool) {
+    source.translate_for_device(device, raw(evdev::EventType::LED, code, i32::from(lit)));
 }
 
-fn stamped_tap(source: &mut EvdevSource, code: u16, at: Duration) {
-    source.translate(stamped_event(evdev::EventType::KEY, code, 1, at));
-    source.translate(stamped_event(
-        evdev::EventType::KEY,
-        code,
-        0,
-        at + Duration::from_millis(5),
-    ));
+fn press_release(source: &mut EvdevSource, device: usize, code: u16) {
+    source.translate_for_device(device, raw(evdev::EventType::KEY, code, 1));
+    source.translate_for_device(device, raw(evdev::EventType::KEY, code, 0));
 }
 
-fn typed(source: &mut EvdevSource, code: u16, at: Duration) -> Vec<InputEvent> {
+/// The text a press of `code` on `device` produces at time `at`.
+fn typed_at(source: &mut EvdevSource, device: usize, code: u16, at: Duration) -> Vec<InputEvent> {
+    clock(at);
     source.take_pending_events();
-    stamped_tap(source, code, at);
+    press_release(source, device, code);
     source.take_pending_events()
 }
 
-fn layout_source(layout: &str) -> EvdevSource {
-    source_with_provider(Box::new(MutableLayoutProvider(Arc::new(Mutex::new(Some(
-        KeyboardLayoutSnapshot {
+fn clocked_source(layout: &str, options: Option<&str>) -> EvdevSource {
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::new(Mutex::new(
+        Some(KeyboardLayoutSnapshot {
             generation: 1,
             group: 0,
             rules: None,
             model: Some("pc105".into()),
             layout: Some(layout.into()),
             variant: None,
-            options: None,
+            options: options.map(Into::into),
             keymap: None,
             x11_caps_lock_mismatches: Vec::new(),
-        },
-    ))))))
+        }),
+    )))));
+    source.boottime_now = fake_now;
+    clock(Duration::from_secs(100));
+    source
 }
+
+const S: fn(u64) -> Duration = Duration::from_secs;
+const MS: fn(u64) -> Duration = Duration::from_millis;
 
 /// WX-1227-05: a Caps Lock toggle lost in a SYN_DROPPED gap (or set by the
 /// compositor) leaves the tracked state wrong; the compositor's LED write
-/// corrects it, as an absolute state, and ends the trigger typed so far.
+/// corrects it at the next press, as an absolute state, ending the trigger.
 #[test]
 fn a_lock_change_missed_by_key_events_is_taken_from_the_led() {
-    let mut source = layout_source("us");
-    let t0 = Duration::from_secs(100);
-    assert!(typed(&mut source, 30, t0).contains(&InputEvent::TextChar('a')));
-    source.take_pending_events();
-    source.translate(led(LED_CAPSL, true, t0 + Duration::from_secs(1)));
-    assert_eq!(source.take_pending_events(), vec![InputEvent::Reset]);
-    let events = typed(&mut source, 30, t0 + Duration::from_secs(2));
+    let mut source = clocked_source("us", None);
+    assert!(typed_at(&mut source, 0, 30, S(100)).contains(&InputEvent::TextChar('a')));
+    led_on(&mut source, 0, LED_CAPSL, true);
+    assert!(
+        source.take_pending_events().is_empty(),
+        "recorded, not applied yet"
+    );
+    let events = typed_at(&mut source, 0, 30, S(101));
+    assert_eq!(events.first(), Some(&InputEvent::Reset), "{events:?}");
     assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
-    // The same LED state again changes nothing and resets nothing.
-    source.translate(led(LED_CAPSL, true, t0 + Duration::from_secs(3)));
-    assert!(source.take_pending_events().is_empty());
-    // Turned off elsewhere later: followed too.
-    source.translate(led(LED_CAPSL, false, t0 + Duration::from_secs(4)));
-    let events = typed(&mut source, 30, t0 + Duration::from_secs(5));
+    // Consistent again: nothing more is reset.
+    let events = typed_at(&mut source, 0, 30, S(102));
+    assert!(!events.contains(&InputEvent::Reset), "{events:?}");
+    led_on(&mut source, 0, LED_CAPSL, false);
+    let events = typed_at(&mut source, 0, 30, S(103));
     assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
 }
 
-/// The LED update for a lock key this source saw must not be applied
-/// again: after Caps Lock pressed twice quickly (net off), the late LED
-/// write for the first press is ignored.
+/// The LED writes for lock keys this source saw are not applied again: a
+/// quick double press (net off) whose echoes are still settling leaves the
+/// tracked state alone.
 #[test]
 fn the_led_echo_of_a_tracked_lock_key_is_not_applied_twice() {
-    let mut source = layout_source("us");
-    let t0 = Duration::from_secs(100);
-    stamped_tap(&mut source, 58, t0);
-    stamped_tap(&mut source, 58, t0 + Duration::from_millis(40));
-    source.translate(led(LED_CAPSL, true, t0 + Duration::from_millis(60)));
-    source.translate(led(LED_CAPSL, false, t0 + Duration::from_millis(90)));
-    source.translate(led(LED_CAPSL, true, t0 + Duration::from_millis(200)));
-    let events = typed(&mut source, 30, t0 + Duration::from_millis(300));
+    let mut source = clocked_source("us", None);
+    clock(S(100));
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    clock(S(100) + MS(40));
+    press_release(&mut source, 0, 58);
+    // Only the first echo has arrived when the next letter is typed.
+    let events = typed_at(&mut source, 0, 30, S(100) + MS(60));
     assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
-    // An LED event without a timestamp cannot be placed, so it is ignored.
-    source.translate(evdev::InputEvent::new(
-        evdev::EventType::LED.0,
-        LED_CAPSL,
-        1,
-    ));
-    let events = typed(&mut source, 30, t0 + Duration::from_secs(2));
+    led_on(&mut source, 0, LED_CAPSL, false);
+    let events = typed_at(&mut source, 0, 30, S(102));
     assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+}
+
+/// A change that arrives while the comparison is held back is applied once
+/// the hold-back ends, not dropped.
+#[test]
+fn an_led_change_during_the_hold_back_is_applied_afterwards() {
+    let mut source = clocked_source("us", None);
+    clock(S(100));
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    // Turned off elsewhere 100 ms later.
+    led_on(&mut source, 0, LED_CAPSL, false);
+    let events = typed_at(&mut source, 0, 30, S(100) + MS(200));
+    assert!(
+        events.contains(&InputEvent::TextChar('A')),
+        "held back: {events:?}"
+    );
+    let events = typed_at(&mut source, 0, 30, S(100) + MS(700));
+    assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+}
+
+/// Two keyboards read in index order: the second keyboard's LED echo is
+/// read before the first keyboard's Caps Lock press. The press must still
+/// count once.
+#[test]
+fn reading_order_across_keyboards_does_not_invert_a_lock() {
+    let mut source = clocked_source("us", None);
+    clock(S(100));
+    led_on(&mut source, 1, LED_CAPSL, true);
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    let events = typed_at(&mut source, 0, 30, S(101));
+    assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
+}
+
+/// With grp_led:caps the Caps Lock LED shows the layout group; it must not
+/// be taken as Caps Lock.
+#[test]
+fn a_caps_led_that_shows_the_layout_group_is_not_taken_as_caps_lock() {
+    let mut source = clocked_source("us,de", Some("grp_led:caps"));
+    assert!(typed_at(&mut source, 0, 30, S(100)).contains(&InputEvent::TextChar('a')));
+    led_on(&mut source, 0, LED_CAPSL, true);
+    let events = typed_at(&mut source, 0, 30, S(101));
+    assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+    assert!(!events.contains(&InputEvent::Reset), "{events:?}");
 }
 
 #[test]
 fn num_lock_from_the_led_drives_the_keypad() {
-    let mut source = layout_source("us");
-    let t0 = Duration::from_secs(100);
-    source.translate(led(LED_NUML, false, t0));
-    let events = typed(&mut source, 79, t0 + Duration::from_secs(1));
+    let mut source = clocked_source("us", None);
+    typed_at(&mut source, 0, 30, S(100));
+    led_on(&mut source, 0, LED_NUML, false);
+    let events = typed_at(&mut source, 0, 79, S(101));
     assert!(!events.contains(&InputEvent::TextChar('1')), "{events:?}");
-    source.translate(led(LED_NUML, true, t0 + Duration::from_secs(2)));
-    let events = typed(&mut source, 79, t0 + Duration::from_secs(3));
+    led_on(&mut source, 0, LED_NUML, true);
+    let events = typed_at(&mut source, 0, 79, S(102));
     assert!(events.contains(&InputEvent::TextChar('1')), "{events:?}");
 }
 
@@ -2097,35 +2140,72 @@ fn num_lock_from_the_led_drives_the_keypad() {
 /// AltGr still apply on top of it.
 #[test]
 fn a_reconciled_caps_lock_applies_to_umlauts_shift_and_altgr() {
-    let mut source = layout_source("de");
-    let t0 = Duration::from_secs(100);
-    assert!(typed(&mut source, 40, t0).contains(&InputEvent::TextChar('ä')));
-    source.translate(led(LED_CAPSL, true, t0 + Duration::from_secs(1)));
-    let events = typed(&mut source, 40, t0 + Duration::from_secs(2));
+    let mut source = clocked_source("de", None);
+    assert!(typed_at(&mut source, 0, 40, S(100)).contains(&InputEvent::TextChar('ä')));
+    led_on(&mut source, 0, LED_CAPSL, true);
+    let events = typed_at(&mut source, 0, 40, S(101));
     assert!(events.contains(&InputEvent::TextChar('Ä')), "{events:?}");
-    // AltGr+Q is '@' whatever Caps Lock says.
+    clock(S(102));
     source.take_pending_events();
-    let at = t0 + Duration::from_secs(3);
-    source.translate(stamped_event(evdev::EventType::KEY, 100, 1, at));
-    stamped_tap(&mut source, 16, at + Duration::from_millis(10));
-    source.translate(stamped_event(
-        evdev::EventType::KEY,
-        100,
-        0,
-        at + Duration::from_millis(30),
-    ));
+    source.translate(raw(evdev::EventType::KEY, 100, 1));
+    press_release(&mut source, 0, 16);
+    source.translate(raw(evdev::EventType::KEY, 100, 0));
     let events = source.take_pending_events();
     assert!(events.contains(&InputEvent::TextChar('@')), "{events:?}");
-    // Shift cancels Caps Lock for letters.
-    let at = t0 + Duration::from_secs(4);
-    source.translate(stamped_event(evdev::EventType::KEY, 42, 1, at));
-    stamped_tap(&mut source, 30, at + Duration::from_millis(10));
-    source.translate(stamped_event(
-        evdev::EventType::KEY,
-        42,
-        0,
-        at + Duration::from_millis(30),
-    ));
+    source.translate(raw(evdev::EventType::KEY, 42, 1));
+    press_release(&mut source, 0, 30);
+    source.translate(raw(evdev::EventType::KEY, 42, 0));
     let events = source.take_pending_events();
     assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+}
+
+/// Without a monotonic clock nothing can be held back safely, so no LED is
+/// applied.
+#[test]
+fn without_a_clock_no_led_is_applied() {
+    let mut source = clocked_source("us", None);
+    typed_at(&mut source, 0, 30, S(100));
+    source.boottime_now = || None;
+    led_on(&mut source, 0, LED_CAPSL, true);
+    source.take_pending_events();
+    press_release(&mut source, 0, 30);
+    let events = source.take_pending_events();
+    assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+}
+
+/// Device-specific states (Sway): Caps Lock pressed on one keyboard changes
+/// only that keyboard's state. The LED the compositor writes to the other
+/// keyboard is that keyboard's only news of the change, so the first
+/// keyboard's hold-back must not suppress it.
+#[test]
+fn another_keyboards_lock_key_does_not_hold_back_this_keyboards_led() {
+    let mut source = source_with_provider(Box::new(DeviceSpecificLayoutProvider));
+    source.boottime_now = fake_now;
+    let (us_reader, _us_writer) = UnixStream::pair().unwrap();
+    let (de_reader, _de_writer) = UnixStream::pair().unwrap();
+    source.devices = vec![
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/us-keyboard"),
+            reader: us_reader,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/de-keyboard"),
+            reader: de_reader,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+    ];
+    source.pressed = vec![HashSet::new(), HashSet::new()];
+    source.device_layout_states = (0..2).map(|_| DeviceLayoutState::default()).collect();
+    assert!(typed_at(&mut source, 0, 30, S(100)).contains(&InputEvent::TextChar('a')));
+    assert!(typed_at(&mut source, 1, 30, S(100)).contains(&InputEvent::TextChar('a')));
+
+    clock(S(101));
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    led_on(&mut source, 1, LED_CAPSL, true);
+    let events = typed_at(&mut source, 1, 30, S(101) + MS(50));
+    assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
+    let events = typed_at(&mut source, 0, 30, S(101) + MS(60));
+    assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
 }
