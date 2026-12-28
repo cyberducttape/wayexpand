@@ -3377,6 +3377,23 @@ replacement = "signature"
         false
     }
 
+    /// Wait until the watcher has raised no event for 300 ms (at most 5 s),
+    /// so a negative check is not tripped by the trailing events (modify,
+    /// close-write) of an earlier write.
+    fn settles(watch: &ConfigWatch) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            if watch.dirty.swap(false, Ordering::AcqRel) {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(300) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// A symlinked configuration (a dotfile manager's, say) was watched
     /// only in the link's directory, so an edit to the real file produced
     /// no event and waited for the 30 s check while the watcher read as
@@ -3428,7 +3445,9 @@ replacement = "signature"
             becomes_dirty(&watch),
             "an edit in the new target produced no event"
         );
-        // The old target is no longer watched.
+        // The old target is no longer watched. The edit above can still be
+        // delivering events; wait for quiet first.
+        assert!(settles(&watch), "the watcher never went quiet");
         std::fs::write(first.join("expansions.toml"), "stale").unwrap();
         assert!(!becomes_dirty(&watch), "the old target is still watched");
         let _ = std::fs::remove_dir_all(root);
