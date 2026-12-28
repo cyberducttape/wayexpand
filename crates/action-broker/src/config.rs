@@ -192,7 +192,7 @@ pub struct ActionSandbox {
     pub deny_network: bool,
     /// Deny device access for this action. Device paths are excluded by the
     /// Landlock allowlist; device ioctls and Unix-socket descriptor reception
-    /// are blocked by seccomp. This cannot be combined with inherited output.
+    /// (recvmsg, recvmmsg and io_uring) are blocked by seccomp. This cannot be combined with inherited output.
     #[serde(default)]
     pub deny_devices: bool,
 }
