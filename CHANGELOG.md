@@ -14,8 +14,8 @@ All notable changes to WayExpand are documented here.
   that text have not ended. Every session stays tracked for exposure, so a
   stalled clipboard can no longer make the retained list grow without
   bound.
-- CI runs every desktop integration lane when `Cargo.toml` or `Cargo.lock`
-  changes, and the concurrency lanes when a window tracker or the X11
+- CI runs every desktop integration lane when `Cargo.toml`, `Cargo.lock` or
+  `rust-toolchain.toml` changes, and the concurrency lanes when a window tracker or the X11
   backend changes.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal

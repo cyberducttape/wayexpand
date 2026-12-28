@@ -14,8 +14,9 @@ SPEC.loader.exec_module(classifier)
 
 class ChangeScopeTests(unittest.TestCase):
     def test_root_dependency_changes_run_every_desktop_lane(self):
-        # WE-1211-52: a workspace dependency bump can affect any desktop.
-        for path in ("Cargo.toml", "Cargo.lock"):
+        # WE-1211-52, WX-1227-07: a workspace dependency or toolchain bump
+        # can affect any desktop.
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"):
             result = classifier.classify([path])
             for lane in ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11", "concurrency"):
                 self.assertTrue(result[lane], f"{path} -> {lane}")
