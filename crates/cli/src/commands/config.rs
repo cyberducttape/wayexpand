@@ -125,7 +125,7 @@ pub(crate) fn test_hotkey_command(mut args: Args) -> Result<()> {
         .unwrap_or_else(default_config_path);
     let chord = wayexpand_core::KeyChord::parse(&chord_text)
         .map_err(|error| config_error(format!("invalid hotkey chord: {error}")))?;
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = crate::errors::load_effective_config(&path)?;
     let engine = ExpansionEngine::new(config).map_err(|error| {
         config_error(format!("configuration invalid: {}", error.safe_summary()))
     })?;
