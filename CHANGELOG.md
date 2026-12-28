@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Stopping the daemon while the remote-desktop portal's consent dialog is
+  open at startup now cancels the portal request at once. Before, the
+  daemon waited up to 30 s for the portal, so systemd's stop timeout
+  killed it and marked the unit failed.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
