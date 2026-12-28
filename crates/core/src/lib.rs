@@ -24,6 +24,7 @@ mod config_identity;
 mod daemon_client;
 mod daemon_status;
 mod desktop_name;
+mod effective_library;
 mod engine;
 mod espanso_hub;
 mod executables;
@@ -91,6 +92,9 @@ pub use daemon_client::{
     InsertDelivery, InsertFailure,
 };
 pub use daemon_status::{DaemonRouteState, DaemonStatus};
+pub use effective_library::{
+    candidate_regresses, serves_standard_layers, Candidate, EffectiveLibrary, EffectiveLibraryError,
+};
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
