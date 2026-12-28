@@ -266,7 +266,17 @@ fn build_action_filter(
         // prevents receiving device descriptors over AF_UNIX. The action's
         // stdio is non-device (pipes or /dev/null); log_output is rejected by
         // config validation for this profile.
-        for syscall in [libc::SYS_ioctl, libc::SYS_recvmsg, libc::SYS_recvmmsg] {
+        //
+        // io_uring is denied too: IORING_OP_RECVMSG receives descriptors
+        // (SCM_RIGHTS) without calling recvmsg(2), so an action with only
+        // this profile could otherwise take a device descriptor from a local
+        // socket and read or write it.
+        for syscall in [
+            libc::SYS_ioctl,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_io_uring_setup,
+        ] {
             filter.push(jump(syscall as u32, 0, 1));
             filter.push(deny());
         }
@@ -303,6 +313,91 @@ mod tests {
         assert_eq!(filter[0].k, 4);
         assert_eq!(filter[1].jt, 1);
         assert_eq!(filter[2].k, 0x8000_0000);
+    }
+
+    /// The filter's verdict for a native system call `nr` with first
+    /// argument `arg0`, by interpreting the instructions it is built from.
+    fn verdict(filter: &[libc::sock_filter], nr: u32, arg0: u32) -> u32 {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => 0xc000_003e,
+            "aarch64" => 0xc000_00b7,
+            _ => 0xc000_00f3,
+        };
+        let (mut accumulator, mut pc) = (0u32, 0usize);
+        loop {
+            let instruction = filter[pc];
+            let code = u32::from(instruction.code);
+            match code {
+                c if c == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS => {
+                    accumulator = match instruction.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => arg0,
+                        offset => panic!("unexpected load offset {offset}"),
+                    };
+                    pc += 1;
+                }
+                c if c == libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K => {
+                    let taken = accumulator == instruction.k;
+                    pc += 1 + usize::from(if taken {
+                        instruction.jt
+                    } else {
+                        instruction.jf
+                    });
+                }
+                c if c == libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K => {
+                    let taken = accumulator & instruction.k != 0;
+                    pc += 1 + usize::from(if taken {
+                        instruction.jt
+                    } else {
+                        instruction.jf
+                    });
+                }
+                c if c == libc::BPF_RET | libc::BPF_K => return instruction.k,
+                other => panic!("unexpected instruction {other:#x}"),
+            }
+        }
+    }
+
+    const ALLOW: u32 = 0x7fff_0000;
+    const EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
+
+    /// IORING_OP_RECVMSG receives descriptors without recvmsg(2), so the
+    /// device profile must deny io_uring as it denies recvmsg; it was denied
+    /// only by the network profile.
+    #[test]
+    fn the_device_profile_denies_every_way_to_receive_a_descriptor() {
+        let devices = build_action_filter(false, true).unwrap();
+        for syscall in [
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_io_uring_setup,
+            libc::SYS_ioctl,
+        ] {
+            assert_eq!(
+                verdict(&devices, syscall as u32, 0),
+                EPERM,
+                "syscall {syscall}"
+            );
+        }
+        assert_eq!(verdict(&devices, libc::SYS_read as u32, 0), ALLOW);
+        assert_eq!(
+            verdict(&devices, libc::SYS_socket as u32, libc::AF_INET as u32),
+            ALLOW,
+            "the device profile alone leaves networking to the network profile"
+        );
+
+        let network = build_action_filter(true, false).unwrap();
+        assert_eq!(verdict(&network, libc::SYS_io_uring_setup as u32, 0), EPERM);
+        assert_eq!(
+            verdict(&network, libc::SYS_socket as u32, libc::AF_INET as u32),
+            EPERM
+        );
+        assert_eq!(
+            verdict(&network, libc::SYS_socket as u32, libc::AF_UNIX as u32),
+            ALLOW
+        );
+        assert_eq!(verdict(&network, libc::SYS_recvmsg as u32, 0), ALLOW);
     }
 
     #[test]
