@@ -562,6 +562,13 @@ assert_engine_is_build_under_test() {
         for child in $(pgrep -P "${daemon_pid:-0}" 2>/dev/null || true); do
             printf '%s %s\n' "$child" "$(readlink -f "/proc/$child/exe" 2>/dev/null || true)"
         done
+        # Whether the engine exited or runs under another daemon than the
+        # one the bus address file names.
+        printf 'ibus daemons and engines (pid ppid start args):\n'
+        ps -u "$(id -u)" -o pid=,ppid=,lstart=,args= 2>/dev/null |
+            grep -E 'ibus-daemon|wayexpand-ibus' | grep -v grep || true
+        printf 'bus address files:\n'
+        grep -H 'IBUS_DAEMON_PID=' "$XDG_CONFIG_HOME/ibus/bus/"* 2>/dev/null || true
     } >"$identity_file"
     log "fail $identity_label the session IBus daemon is not running the expected WayExpand engine and private components"
     cat "$identity_file"

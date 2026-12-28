@@ -2,10 +2,14 @@
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-test_config=$(mktemp "$project_dir/.wayexpand-ui-test.XXXXXX")
-output=$(mktemp "$project_dir/.wayexpand-ui-output.XXXXXX")
-lock_file="$project_dir/.$(basename "$test_config").wayexpand.lock"
-trap 'rm -f "$test_config" "$output" "$lock_file"' EXIT INT TERM
+# A private directory, not the checkout: configuration loading refuses a
+# file whose parent is writable by others, so a checkout below a
+# group-writable directory would make the UI exit before drawing anything.
+work=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-ui-test.XXXXXX")
+chmod 0700 "$work"
+test_config="$work/expansions.toml"
+output="$work/output"
+trap 'rm -rf "$work"' EXIT INT TERM
 
 cp "$project_dir/expansions.toml" "$test_config"
 chmod 0600 "$test_config"
