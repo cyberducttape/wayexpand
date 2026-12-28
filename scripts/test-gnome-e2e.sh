@@ -1143,9 +1143,19 @@ process_start_ticks() {
 # GNOME Shell replaces ibus-daemon when XWayland starts, which Mutter defers
 # until the first X client (resolve_xwayland_connection's probe, after a
 # Shell restart). A client started in between finds no IBus address and
-# never reaches WayExpand. Wait for a daemon no older than XWayland with
-# WayExpand selected again; if GNOME keeps the old daemon, the bounded wait
-# ends with it still serving WayExpand.
+# never reaches WayExpand. Shell's init-xserver handler starts the
+# replacement as "ibus-daemon --panel disable -r --xim"; the daemon Shell
+# starts with itself has no --xim. Wait for the --xim daemon, not merely one
+# no older than XWayland: process start times have clock-tick granularity,
+# and the startup daemon can start in the same tick or later than XWayland,
+# so a GTK case could use it and the identity check then find its
+# replacement, which no client has used, with no engine (WX-1227-06). If
+# GNOME never replaces the daemon, the bounded wait ends with the old one
+# still serving WayExpand.
+daemon_runs_with_xim() {
+    tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | grep -Fx -- --xim >/dev/null
+}
+
 wait_for_ibus_after_xwayland() {
     xwayland_start=$(process_start_ticks "$xwayland_pid") || return 1
     settle_tries=100
@@ -1155,12 +1165,14 @@ wait_for_ibus_after_xwayland() {
         if [ -n "$daemon_pid" ] \
             && daemon_start=$(process_start_ticks "$daemon_pid") \
             && [ "$daemon_start" -ge "$xwayland_start" ] \
+            && daemon_runs_with_xim "$daemon_pid" \
             && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
             return 0
         fi
         settle_tries=$((settle_tries - 1))
         sleep 0.1
     done
+    log "note ibus-after-xwayland no --xim ibus-daemon replaced the startup daemon within 10 s"
     ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null
 }
 
