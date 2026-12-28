@@ -1202,6 +1202,22 @@ pub(crate) fn install_local_pack(
     trusted_signers: Option<&Path>,
 ) -> Result<PathBuf> {
     let root = installed_pack_root()?;
+    // A pack whose trigger or hotkey collides with another layer makes the
+    // whole layered library fail to load, and the daemon loads it at start.
+    // The library the pack would produce is checked before it is activated.
+    // An error the library already has without the pack is not the pack's
+    // fault and does not block it; only a new or different error does.
+    let id = inspection.manifest.id.clone();
+    let existing = library_check(None).err().map(|error| format!("{error:#}"));
+    let unchanged_or_ok = |result: Result<()>| match (result, &existing) {
+        (Ok(()), _) => Ok(()),
+        (Err(error), Some(existing)) if format!("{error:#}") == *existing => Ok(()),
+        (Err(error), _) => Err(error),
+    };
+    let checks = PackLibraryChecks {
+        candidate: &|staged: &Path| unchanged_or_ok(library_check(Some((&id, staged)))),
+        activated: &|| unchanged_or_ok(library_check(None)),
+    };
     install_local_pack_at(
         source,
         inspection,
@@ -1209,9 +1225,67 @@ pub(crate) fn install_local_pack(
         allow_downgrade,
         trusted_signers,
         &root,
+        &checks,
+        &PackFsOps::REAL,
     )
 }
 
+/// Load the default configuration with every layer, as the daemon does,
+/// without writing anything (no legacy-ID migration), optionally with the
+/// installed pack `id` replaced by a staged candidate directory.
+fn library_check(candidate: Option<(&str, &Path)>) -> Result<()> {
+    let path = default_config_path();
+    let policy = load_policy()?;
+    let loaded = Config::load_read_only(&path).map_err(|error| config_load_error(&path, error))?;
+    let base_source = loaded.source().to_owned();
+    let fleet = match candidate {
+        Some((id, staged)) => FleetConfig::load_standard_candidate(
+            loaded.config,
+            &base_source,
+            &policy,
+            &wayexpand_core::CandidateLayers {
+                user: None,
+                pack: Some((id, staged)),
+            },
+        ),
+        None => FleetConfig::load_standard_with_base_source_and_policy(
+            loaded.config,
+            &base_source,
+            &policy,
+        ),
+    };
+    let mut config = fleet
+        .map_err(|error| config_error(error.safe_summary()))?
+        .config;
+    config
+        .apply_administrator_policy(&policy)
+        .map_err(|error| config_error(error.safe_summary()))?;
+    Ok(())
+}
+
+/// The effective-library checks an install runs: on the staged candidate
+/// before activation, and on the live library after it (which catches a
+/// layer changed concurrently).
+struct PackLibraryChecks<'a> {
+    candidate: &'a dyn Fn(&Path) -> Result<()>,
+    activated: &'a dyn Fn() -> Result<()>,
+}
+
+/// The filesystem operations an install uses to activate and roll back,
+/// replaceable in tests to inject failures.
+struct PackFsOps {
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+    sync: fn(&Path) -> Result<()>,
+}
+
+impl PackFsOps {
+    const REAL: Self = Self {
+        rename: |from, to| std::fs::rename(from, to),
+        sync: sync_directory,
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_local_pack_at(
     source: &Path,
     inspection: &wayexpand_core::PackInspection,
@@ -1219,6 +1293,8 @@ fn install_local_pack_at(
     allow_downgrade: bool,
     trusted_signers: Option<&Path>,
     root: &Path,
+    checks: &PackLibraryChecks<'_>,
+    fs_ops: &PackFsOps,
 ) -> Result<PathBuf> {
     let id = &inspection.manifest.id;
     ensure_pack_id(id)?;
@@ -1291,6 +1367,13 @@ fn install_local_pack_at(
         })?;
     }
 
+    // Validate the library this pack would produce before it is visible.
+    (checks.candidate)(&stage).map_err(|error| {
+        config_error(format!(
+            "pack {id} was not installed: the combined library would not load with it ({error:#})"
+        ))
+    })?;
+
     let target = root.join(id);
     let existing_metadata = std::fs::symlink_metadata(&target);
     let mut backup = None;
@@ -1326,8 +1409,10 @@ fn install_local_pack_at(
             }
             let backup_path =
                 backup_root.join(format!("{id}-{}-{suffix}", current.manifest.version));
-            std::fs::rename(&target, &backup_path).map_err(|error| {
-                config_error(format!("could not preserve previous pack: {error}"))
+            (fs_ops.rename)(&target, &backup_path).map_err(|error| {
+                config_error(format!(
+                    "pack {id} was not installed: could not set the previous version aside: {error}"
+                ))
             })?;
             backup = Some(backup_path);
         }
@@ -1339,17 +1424,94 @@ fn install_local_pack_at(
             )));
         }
     }
-    if let Err(error) = std::fs::rename(&stage, &target) {
-        if let Some(backup) = &backup {
-            let _ = std::fs::rename(backup, &target);
-        }
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(config_error(format!(
-            "could not activate installed pack: {error}"
-        )));
+    if let Err(error) = (fs_ops.rename)(&stage, &target) {
+        let restored = match &backup {
+            Some(backup) => restore_previous_pack(fs_ops, root, backup, &target),
+            None => Ok(()),
+        };
+        return Err(match restored {
+            Ok(()) => config_error(format!(
+                "pack {id} was not installed: could not activate it ({error}); the previous state is unchanged"
+            )),
+            Err(recovery) => config_error(format!(
+                "pack {id} was not installed: could not activate it ({error}), and {recovery}"
+            )),
+        });
     }
-    sync_directory(root)?;
+    (fs_ops.sync)(root).map_err(|error| {
+        config_error(format!(
+            "pack {id} was activated, but its directory could not be synced ({error:#}); verify it with `wayexpand pack list` before relying on it"
+        ))
+    })?;
+    // The candidate validated; this catches a layer that changed meanwhile.
+    if let Err(error) = (checks.activated)() {
+        let rejected = backup_root.join(format!("{id}-rejected-{suffix}"));
+        if let Err(remove_error) = (fs_ops.rename)(&target, &rejected) {
+            return Err(config_error(format!(
+                "pack {id} breaks the combined library ({error:#}), and it could not be deactivated ({remove_error}); remove {} by hand{}",
+                target.display(),
+                backup
+                    .as_ref()
+                    .map(|backup| format!(" and move {} back to it", backup.display()))
+                    .unwrap_or_default()
+            )));
+        }
+        let restored = match &backup {
+            Some(backup) => restore_previous_pack(fs_ops, root, backup, &target),
+            None => (fs_ops.sync)(root).map_err(|sync| {
+                format!(
+                    "the removal could not be synced ({sync:#}); check that {} is gone",
+                    target.display()
+                )
+            }),
+        };
+        // The rejected copy is deleted only once the previous version is
+        // back; until then it may be the only copy someone needs.
+        return Err(match restored {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&rejected);
+                config_error(format!(
+                    "pack {id} was not installed: the combined library would not load with it ({error:#}); the previous state was restored"
+                ))
+            }
+            Err(recovery) => config_error(format!(
+                "pack {id} breaks the combined library ({error:#}); it was deactivated (kept at {}), but {recovery}",
+                rejected.display()
+            )),
+        });
+    }
     Ok(target)
+}
+
+/// Put the previous version of a pack back at `target` after a failed
+/// install, and make that durable. The message on failure says where the
+/// previous version is and how to restore it by hand.
+fn restore_previous_pack(
+    fs_ops: &PackFsOps,
+    root: &Path,
+    backup: &Path,
+    target: &Path,
+) -> std::result::Result<(), String> {
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(format!(
+            "something else now occupies {}; the previous version is kept at {}: compare and restore it by hand",
+            target.display(),
+            backup.display()
+        ));
+    }
+    (fs_ops.rename)(backup, target).map_err(|error| {
+        format!(
+            "the previous version could not be restored ({error}); it is kept at {}: move it back to {} by hand",
+            backup.display(),
+            target.display()
+        )
+    })?;
+    (fs_ops.sync)(root).map_err(|error| {
+        format!(
+            "the previous version was restored, but the directory could not be synced ({error:#}); check {} before relying on it",
+            target.display()
+        )
+    })
 }
 
 struct PackInstallLock(PathBuf);
@@ -3251,8 +3413,17 @@ mod pack_install_tests {
         std::fs::write(source.join("tests/cases.toml"), "fixture cases").unwrap();
         let inspection = inspect_pack(&source).unwrap();
 
-        let installed =
-            install_local_pack_at(&source, &inspection, false, false, None, &root).unwrap();
+        let installed = install_local_pack_at(
+            &source,
+            &inspection,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL,
+        )
+        .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(installed.join("examples/nested/generated.txt")).unwrap(),
@@ -3305,7 +3476,17 @@ mod pack_install_tests {
             "[[expansion]]\ntrigger=\";;local-pack-test\"\nreplacement=\"changed after review\"\n",
         )
         .unwrap();
-        assert!(install_local_pack_at(&source, &reviewed, false, false, None, &root).is_err());
+        assert!(install_local_pack_at(
+            &source,
+            &reviewed,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL
+        )
+        .is_err());
         assert!(!root.join("sample.local").exists());
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -3317,14 +3498,42 @@ mod pack_install_tests {
         let source_v2 = base.join("source-v2");
         let root = base.join("packs");
         let first = make_pack(&source_v1, "1.0.0");
-        let first_path =
-            install_local_pack_at(&source_v1, &first, false, false, None, &root).unwrap();
+        let first_path = install_local_pack_at(
+            &source_v1,
+            &first,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL,
+        )
+        .unwrap();
         assert_eq!(inspect_pack(&first_path).unwrap().manifest.version, "1.0.0");
-        assert!(install_local_pack_at(&source_v1, &first, false, false, None, &root).is_err());
+        assert!(install_local_pack_at(
+            &source_v1,
+            &first,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL
+        )
+        .is_err());
 
         let second = make_pack(&source_v2, "1.1.0");
-        let second_path =
-            install_local_pack_at(&source_v2, &second, true, false, None, &root).unwrap();
+        let second_path = install_local_pack_at(
+            &source_v2,
+            &second,
+            true,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL,
+        )
+        .unwrap();
         assert_eq!(
             inspect_pack(&second_path).unwrap().manifest.version,
             "1.1.0"
@@ -3337,11 +3546,306 @@ mod pack_install_tests {
                 .to_string_lossy()
                 .starts_with("sample.local-1.0.0-")
         }));
-        assert!(install_local_pack_at(&source_v1, &first, true, false, None, &root).is_err());
+        assert!(install_local_pack_at(
+            &source_v1,
+            &first,
+            true,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL
+        )
+        .is_err());
         let backup = latest_pack_backup(&root.join("sample.local")).unwrap();
         assert_eq!(inspect_pack(backup).unwrap().manifest.version, "1.0.0");
-        let restored = install_local_pack_at(&source_v1, &first, true, true, None, &root).unwrap();
+        let restored = install_local_pack_at(
+            &source_v1,
+            &first,
+            true,
+            true,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL,
+        )
+        .unwrap();
         assert_eq!(inspect_pack(restored).unwrap().manifest.version, "1.0.0");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    const PASS: PackLibraryChecks<'static> = PackLibraryChecks {
+        candidate: &|_| Ok(()),
+        activated: &|| Ok(()),
+    };
+
+    /// Which rename the injected filesystem fails, and side effects.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Inject {
+        Nothing,
+        Backup,
+        Activation,
+        Deactivation,
+        Restore,
+        Sync,
+        /// Something appears at the pack path right after deactivation.
+        OccupyAfterDeactivation,
+    }
+
+    thread_local! {
+        static INJECT: std::cell::Cell<Inject> = const { std::cell::Cell::new(Inject::Nothing) };
+    }
+
+    fn injected_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+        let (from_s, to_s) = (from.to_string_lossy(), to.to_string_lossy());
+        let fail = match INJECT.with(std::cell::Cell::get) {
+            Inject::Backup => {
+                to_s.contains("wayexpand-pack-backups") && !to_s.contains("-rejected-")
+            }
+            Inject::Activation => from_s.contains(".wayexpand-pack-staging"),
+            Inject::Deactivation => to_s.contains("-rejected-"),
+            Inject::Restore => from_s.contains("wayexpand-pack-backups"),
+            _ => false,
+        };
+        if fail {
+            return Err(std::io::Error::other("injected rename failure"));
+        }
+        std::fs::rename(from, to)?;
+        if INJECT.with(std::cell::Cell::get) == Inject::OccupyAfterDeactivation
+            && to_s.contains("-rejected-")
+        {
+            std::fs::create_dir(from)?;
+        }
+        Ok(())
+    }
+
+    fn injected_sync(path: &Path) -> Result<()> {
+        if INJECT.with(std::cell::Cell::get) == Inject::Sync {
+            return Err(config_error("injected sync failure"));
+        }
+        sync_directory(path)
+    }
+
+    const INJECTED: PackFsOps = PackFsOps {
+        rename: injected_rename,
+        sync: injected_sync,
+    };
+
+    fn installed_version(root: &Path) -> Option<String> {
+        inspect_pack(root.join("sample.local"))
+            .ok()
+            .map(|inspection| inspection.manifest.version)
+    }
+
+    fn backups(base: &Path) -> Vec<String> {
+        std::fs::read_dir(base.join("wayexpand-pack-backups"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// v1 installed, v2 staged: the fixture every rollback test starts from.
+    fn installed_v1(name: &str) -> (PathBuf, PathBuf, PathBuf, wayexpand_core::PackInspection) {
+        INJECT.with(|inject| inject.set(Inject::Nothing));
+        let base = temp_dir(name);
+        let root = base.join("packs");
+        let first = make_pack(&base.join("source-v1"), "1.0.0");
+        install_local_pack_at(
+            &base.join("source-v1"),
+            &first,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL,
+        )
+        .unwrap();
+        let source_v2 = base.join("source-v2");
+        let second = make_pack(&source_v2, "1.1.0");
+        (base, root, source_v2, second)
+    }
+
+    /// WX-1228-03: the library a pack would produce is validated before the
+    /// pack is activated, against the staged copy, so a pack that breaks it
+    /// is never visible: nothing is renamed and v1 stays live.
+    #[test]
+    fn a_pack_that_breaks_the_library_is_never_activated() {
+        let (base, root, source_v2, second) = installed_v1("pack-candidate-rejected");
+        let checked = std::cell::RefCell::new(None);
+        let checks = PackLibraryChecks {
+            candidate: &|staged| {
+                *checked.borrow_mut() = Some(staged.to_path_buf());
+                Err(config_error("duplicate trigger"))
+            },
+            activated: &|| panic!("the pack must not be activated"),
+        };
+        let error = install_local_pack_at(
+            &source_v2,
+            &second,
+            true,
+            false,
+            None,
+            &root,
+            &checks,
+            &PackFsOps::REAL,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("was not installed"),
+            "{error:#}"
+        );
+        let checked = checked.borrow().clone().unwrap();
+        assert!(
+            checked
+                .to_string_lossy()
+                .contains(".wayexpand-pack-staging"),
+            "{checked:?}"
+        );
+        assert_eq!(installed_version(&root).as_deref(), Some("1.0.0"));
+        assert!(backups(&base).is_empty(), "{:?}", backups(&base));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A layer that changed while the pack was activated fails the check
+    /// after activation; v1 is restored, and only then is the rejected copy
+    /// deleted.
+    #[test]
+    fn a_failed_check_after_activation_restores_the_previous_version() {
+        let (base, root, source_v2, second) = installed_v1("pack-activated-rejected");
+        let checks = PackLibraryChecks {
+            candidate: &|_| Ok(()),
+            activated: &|| Err(config_error("duplicate trigger")),
+        };
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &checks, &INJECTED,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("previous state was restored"),
+            "{error:#}"
+        );
+        assert_eq!(installed_version(&root).as_deref(), Some("1.0.0"));
+        assert!(backups(&base).is_empty(), "{:?}", backups(&base));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_failure_to_set_the_previous_version_aside_changes_nothing() {
+        let (base, root, source_v2, second) = installed_v1("pack-backup-fails");
+        INJECT.with(|inject| inject.set(Inject::Backup));
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &PASS, &INJECTED,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not set the previous version aside"),
+            "{error:#}"
+        );
+        assert_eq!(installed_version(&root).as_deref(), Some("1.0.0"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_activation_puts_the_previous_version_back() {
+        let (base, root, source_v2, second) = installed_v1("pack-activation-fails");
+        INJECT.with(|inject| inject.set(Inject::Activation));
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &PASS, &INJECTED,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("previous state is unchanged"),
+            "{error:#}"
+        );
+        assert_eq!(installed_version(&root).as_deref(), Some("1.0.0"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Restoring the previous version fails: the error says where it is,
+    /// and neither it nor the rejected copy is deleted.
+    #[test]
+    fn a_failed_restore_keeps_both_versions_and_says_where() {
+        let (base, root, source_v2, second) = installed_v1("pack-restore-fails");
+        INJECT.with(|inject| inject.set(Inject::Restore));
+        let checks = PackLibraryChecks {
+            candidate: &|_| Ok(()),
+            activated: &|| Err(config_error("duplicate trigger")),
+        };
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &checks, &INJECTED,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("could not be restored"), "{message}");
+        assert!(message.contains("by hand"), "{message}");
+        let kept = backups(&base);
+        assert!(kept.iter().any(|name| name.contains("-1.0.0-")), "{kept:?}");
+        assert!(
+            kept.iter().any(|name| name.contains("-rejected-")),
+            "{kept:?}"
+        );
+        assert_eq!(installed_version(&root), None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_deactivated_is_reported_with_recovery_steps() {
+        let (base, root, source_v2, second) = installed_v1("pack-deactivation-fails");
+        INJECT.with(|inject| inject.set(Inject::Deactivation));
+        let checks = PackLibraryChecks {
+            candidate: &|_| Ok(()),
+            activated: &|| Err(config_error("duplicate trigger")),
+        };
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &checks, &INJECTED,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("could not be deactivated"), "{message}");
+        assert!(message.contains("move"), "{message}");
+        assert!(backups(&base).iter().any(|name| name.contains("-1.0.0-")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_unsynced_activation_is_reported_as_uncertain() {
+        let (base, root, source_v2, second) = installed_v1("pack-sync-fails");
+        INJECT.with(|inject| inject.set(Inject::Sync));
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &PASS, &INJECTED,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not be synced"),
+            "{error:#}"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Something appears at the pack path during the rollback: nothing
+    /// replaces it, and the previous version is kept for a manual restore.
+    #[test]
+    fn a_concurrent_change_during_rollback_is_not_overwritten() {
+        let (base, root, source_v2, second) = installed_v1("pack-rollback-race");
+        INJECT.with(|inject| inject.set(Inject::OccupyAfterDeactivation));
+        let checks = PackLibraryChecks {
+            candidate: &|_| Ok(()),
+            activated: &|| Err(config_error("duplicate trigger")),
+        };
+        let error = install_local_pack_at(
+            &source_v2, &second, true, false, None, &root, &checks, &INJECTED,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("something else now occupies"),
+            "{error:#}"
+        );
+        assert!(root.join("sample.local").is_dir());
+        assert!(backups(&base).iter().any(|name| name.contains("-1.0.0-")));
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -3401,7 +3905,17 @@ mod pack_install_tests {
         let inspection = make_pack(&source, "1.0.0");
         std::fs::create_dir_all(&outside).unwrap();
         symlink(&outside, &root).unwrap();
-        assert!(install_local_pack_at(&source, &inspection, false, false, None, &root).is_err());
+        assert!(install_local_pack_at(
+            &source,
+            &inspection,
+            false,
+            false,
+            None,
+            &root,
+            &PASS,
+            &PackFsOps::REAL
+        )
+        .is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand sync` combines and validates pulled changes in a private
+  staging worktree and moves the live library only to an already validated
+  commit, with `git reset --keep`, which refuses rather than overwrite an
+  edit saved during the sync. A rejected pull no longer hard-resets the
+  library, and the check against installed packs and organization snippets
+  runs on the staged result (read-only), and still runs when the library
+  already had an unrelated error: only a new or different error is refused.
+- `wayexpand pack install` checks the library a pack would produce, with the
+  staged copy in place of the installed one, before activating it, so a pack
+  that breaks the library is never visible to the daemon or IBus engine. If
+  a layer changes meanwhile and the check after activation fails, the
+  previous version is restored before the rejected copy is deleted, and a
+  failed restore, deactivation or directory sync is reported with where each
+  copy is and how to recover, instead of being ignored. The check no longer
+  writes the configuration (it used a migrating load).
+- `wayexpand pack install` (and pack update, rollback and lock sync) now
+  checks that the combined library still loads with the new pack, and undoes
+  the install if it doesn't, restoring a replaced version. A pack whose
+  trigger or hotkey clashed with another layer used to install successfully
+  and then stop the daemon from starting.
 - `wayexpand sync` on the default library also checks that pulled changes
   still load together with installed packs and organization snippets, and
   keeps the local library if they don't. A synced trigger that a pack also
