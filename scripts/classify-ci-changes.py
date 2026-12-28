@@ -103,7 +103,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
     )
 
     # Scenarios and harness helpers shared by every compositor suite.
-    shared_e2e = {"scripts/e2e-lib.sh"}
+    shared_e2e = {"scripts/e2e-lib.sh", "scripts/e2e-required-scenarios.txt"}
     kwin = any(
         under(path, *shared_desktop, "crates/backend-evdev", "crates/backend-libei", "crates/backend-kwin-window")
         or under(path, "tests/certification")
@@ -148,7 +148,8 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
     )
     x11 = any(
         under(path, *shared_desktop, "crates/backend-x11", "crates/e2e")
-        or path in {"scripts/e2e-lib.sh", "scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
+        or path in shared_e2e
+        or path in {"scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
         or path in root_dependencies
         for path in changed
     )

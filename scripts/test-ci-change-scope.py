@@ -101,7 +101,11 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertFalse(result["gnome_extension"])
 
     def test_shared_scenario_changes_run_every_headless_compositor(self):
-        for path in ("scripts/e2e-lib.sh", "crates/e2e/src/bin/sink.rs"):
+        for path in (
+            "scripts/e2e-lib.sh",
+            "scripts/e2e-required-scenarios.txt",
+            "crates/e2e/src/bin/sink.rs",
+        ):
             result = classifier.classify([path])
             self.assertTrue(result["kwin"], path)
             self.assertTrue(result["sway"], path)
