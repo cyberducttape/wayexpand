@@ -168,14 +168,16 @@ jobs:
           toolchain: 1.96.0
       - name: Run cargo audit
         # Match deny.toml's reviewed exceptions for unmaintained zbus 5
-        # dependencies while keeping yanked entries and other advisories
-        # visible to the audit policy.
+        # dependencies, and for RUSTSEC-2026-0724, which zbus 5.19.1 fixes
+        # although advisory-db does not list it as patched yet, while keeping
+        # yanked entries and other advisories visible to the audit policy.
         run: |
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit --deny yanked \
             --ignore RUSTSEC-2026-0370 \
             --ignore RUSTSEC-2026-0371 \
-            --ignore RUSTSEC-2026-0372
+            --ignore RUSTSEC-2026-0372 \
+            --ignore RUSTSEC-2026-0724
       - name: Run cargo deny
         run: cargo install cargo-deny --version 0.20.2 --locked && cargo deny check
 
