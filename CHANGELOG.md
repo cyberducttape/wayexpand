@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A panic in the daemon's event loop no longer skips backend teardown.
+  Like a fatal error, it now restores X11 spare keycodes and closes the
+  portal session (within the shutdown budget) before the panic ends the
+  process.
 - Clicking a refusal notice's copy action while earlier copies are still
   stopping now shows "Snippet copy rejected: earlier copies are still
   stopping; try again in a moment", as `wayexpand recovery` already

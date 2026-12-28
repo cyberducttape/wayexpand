@@ -1229,6 +1229,30 @@ mod tests {
         assert!(harness.daemon.injector.is_none());
     }
 
+    /// A panicking reactor tears the output backend down too, and the
+    /// panic still propagates.
+    #[test]
+    fn a_panicking_reactor_still_tears_the_output_backend_down() {
+        let mut harness = Harness::new(false);
+        let torn_down = probe_output(&mut harness.daemon, None);
+        let daemon = &mut harness.daemon;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            daemon.run_then_shut_down(Duration::from_secs(5), |_| -> anyhow::Result<()> {
+                panic!("injected reactor panic")
+            })
+        }));
+        let panic = outcome.expect_err("the panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"injected reactor panic")
+        );
+        assert!(
+            torn_down.load(Ordering::Acquire),
+            "the backend finished its teardown before the panic resumed"
+        );
+        assert!(harness.daemon.injector.is_none());
+    }
+
     /// A backend whose teardown never finishes cannot hold the daemon past
     /// its single shutdown budget (WX-1226A-02/04).
     #[test]
