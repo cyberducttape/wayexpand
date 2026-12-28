@@ -1143,9 +1143,19 @@ process_start_ticks() {
 # GNOME Shell replaces ibus-daemon when XWayland starts, which Mutter defers
 # until the first X client (resolve_xwayland_connection's probe, after a
 # Shell restart). A client started in between finds no IBus address and
-# never reaches WayExpand. Wait for a daemon no older than XWayland with
-# WayExpand selected again; if GNOME keeps the old daemon, the bounded wait
-# ends with it still serving WayExpand.
+# never reaches WayExpand. Shell's init-xserver handler starts the
+# replacement as "ibus-daemon --panel disable -r --xim"; the daemon Shell
+# starts with itself has no --xim. Wait for the --xim daemon, not merely one
+# no older than XWayland: process start times have clock-tick granularity,
+# and the startup daemon can start in the same tick or later than XWayland,
+# so a GTK case could use it and the identity check then find its
+# replacement, which no client has used, with no engine (WX-1227-06). If
+# GNOME never replaces the daemon, the bounded wait ends with the old one
+# still serving WayExpand.
+daemon_runs_with_xim() {
+    tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | grep -Fx -- --xim >/dev/null
+}
+
 wait_for_ibus_after_xwayland() {
     xwayland_start=$(process_start_ticks "$xwayland_pid") || return 1
     settle_tries=100
@@ -1155,13 +1165,39 @@ wait_for_ibus_after_xwayland() {
         if [ -n "$daemon_pid" ] \
             && daemon_start=$(process_start_ticks "$daemon_pid") \
             && [ "$daemon_start" -ge "$xwayland_start" ] \
+            && daemon_runs_with_xim "$daemon_pid" \
             && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
             return 0
         fi
         settle_tries=$((settle_tries - 1))
         sleep 0.1
     done
-    ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null
+    # Say which state the 10 s ended in; accept only the one where GNOME
+    # never replaced the startup daemon (for example when IBus runs as a
+    # systemd user service) and that daemon still serves WayExpand. An
+    # obsolete daemon cannot pass silently: it is logged, and the identity
+    # check after the GTK case independently requires the engine under the
+    # daemon the address file names.
+    daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+        "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
+    daemon_count=$(pgrep -c -x ibus-daemon 2>/dev/null || true)
+    if [ -z "$daemon_pid" ] || ! kill -0 "$daemon_pid" 2>/dev/null; then
+        log "note ibus-after-xwayland no live ibus-daemon is named in the bus address file"
+        return 1
+    fi
+    if daemon_runs_with_xim "$daemon_pid"; then
+        log "note ibus-after-xwayland the --xim daemon $daemon_pid runs, but WayExpand is not its engine"
+        return 1
+    fi
+    if [ "${daemon_count:-0}" -gt 1 ]; then
+        log "note ibus-after-xwayland $daemon_count ibus-daemons run and the address file names the startup daemon $daemon_pid: startup is incomplete"
+        return 1
+    fi
+    if ! ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
+        log "note ibus-after-xwayland the startup daemon $daemon_pid does not serve WayExpand"
+        return 1
+    fi
+    log "note ibus-after-xwayland GNOME did not replace the startup daemon $daemon_pid with an --xim daemon; it still serves WayExpand"
 }
 
 if ! resolve_xwayland_connection "$E2E_WORK/gnome-shell.log"; then
