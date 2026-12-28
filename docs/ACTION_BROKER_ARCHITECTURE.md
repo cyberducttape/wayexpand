@@ -355,7 +355,10 @@ networking for every action but does not block such local IPC proxying.
 `deny_devices` blocks access to paths outside the
 Landlock allowlist (including `/dev`), `ioctl`, receipt of file descriptors via
 `recvmsg`/`recvmmsg` and io_uring (whose `IORING_OP_RECVMSG` would otherwise
-receive them), and creation of device nodes. Blocking `recvmsg` also stops
+receive them), taking a descriptor from another process (`pidfd_getfd`,
+`ptrace`, `process_vm_readv`/`process_vm_writev`, also denied by
+`deny_network`, since a copied socket would bypass it), and creation of
+device nodes. Blocking `recvmsg` also stops
 client libraries that read through it, such as D-Bus and Wayland clients. It rejects `log_output`
 because inherited broker output could be a terminal descriptor. This is a
 restricted device-access profile, not a complete device namespace: descriptors

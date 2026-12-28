@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Broker actions with `deny_devices` or `deny_network` can no longer take a
+  descriptor from another process (`pidfd_getfd`, `ptrace`,
+  `process_vm_readv`/`process_vm_writev`). Where Yama's `ptrace_scope` is 0,
+  an action could otherwise copy a device descriptor or a connected socket
+  from a same-user process.
 - A broker action with `deny_devices` can no longer receive a file
   descriptor through io_uring. The profile blocked `recvmsg` and
   `recvmmsg`, but io_uring's `IORING_OP_RECVMSG` receives descriptors

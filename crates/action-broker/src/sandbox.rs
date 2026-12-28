@@ -239,6 +239,24 @@ fn build_action_filter(
         filter.push(statement(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
     }
 
+    if deny_network || deny_devices {
+        // Taking a descriptor from another process bypasses both profiles:
+        // pidfd_getfd copies any open file (a connected TCP socket, a
+        // device), and ptrace or process_vm_* let an action act through a
+        // same-user process that holds one. Whether the kernel allows these
+        // depends on Yama's ptrace_scope (0 on some distributions), so the
+        // sandbox denies them itself.
+        for syscall in [
+            libc::SYS_pidfd_getfd,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+        ] {
+            filter.push(jump(syscall as u32, 0, 1));
+            filter.push(deny());
+        }
+    }
+
     if deny_network {
         // AF_UNIX remains available for local IPC. All other socket families,
         // including IPv4/IPv6, packet, and netlink, fail with EPERM.
@@ -389,6 +407,23 @@ mod tests {
 
         let network = build_action_filter(true, false).unwrap();
         assert_eq!(verdict(&network, libc::SYS_io_uring_setup as u32, 0), EPERM);
+        // Neither profile may take a descriptor from another process.
+        for filter in [&devices, &network] {
+            for syscall in [
+                libc::SYS_pidfd_getfd,
+                libc::SYS_ptrace,
+                libc::SYS_process_vm_readv,
+                libc::SYS_process_vm_writev,
+            ] {
+                assert_eq!(
+                    verdict(filter, syscall as u32, 0),
+                    EPERM,
+                    "syscall {syscall}"
+                );
+            }
+        }
+        let unrestricted = build_action_filter(false, false).unwrap();
+        assert_eq!(verdict(&unrestricted, libc::SYS_ptrace as u32, 0), ALLOW);
         assert_eq!(
             verdict(&network, libc::SYS_socket as u32, libc::AF_INET as u32),
             EPERM
