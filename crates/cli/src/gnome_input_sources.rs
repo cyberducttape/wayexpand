@@ -321,6 +321,19 @@ impl Snapshot {
                 self.manual_recovery()
             );
         }
+        // WE-1211-50: a write whose outcome is unknown leaves ownership of
+        // the WayExpand source unknown too. It is inactive now; leave it
+        // installed rather than risk removing a source someone else added,
+        // and ask for removal by hand.
+        if self.changes.source_added == Change::Uncertain
+            && variant::wayexpand_index(&self.sources).is_none()
+            && variant::wayexpand_index(&actual_sources).is_some()
+        {
+            bail!(
+                "setup could not confirm whether it added WayExpand to GNOME's input sources, so the inactive WayExpand source was left in place; {}",
+                self.manual_recovery()
+            );
+        }
         Ok(())
     }
 }
@@ -393,9 +406,13 @@ fn xkb_description(rules: &str, id: &str) -> Option<String> {
 
 /// Build a rollback target without overriding a different source the user
 /// selected while setup was running.
-/// What rollback restores: only what `changes` says setup did or may have
-/// done. The WayExpand source is removed only if setup wrote it (or a
-/// write with an unknown outcome may have) and it was absent before; the
+/// What rollback restores: only what `changes` says setup did, or for
+/// activation may have done. The WayExpand source is removed only if setup
+/// is known to have written it and it was absent before. GSettings has no
+/// conditional write, so removing a source WayExpand may not own could undo
+/// someone else's change: after a write with an unknown outcome the
+/// (inactive) source is left installed and rollback asks for removal by
+/// hand (see [`Snapshot::restore_with`]). The
 /// previous active source is restored only if setup asked to activate
 /// WayExpand. A source someone else registered or activated is left alone.
 fn restore_plan(
@@ -406,7 +423,9 @@ fn restore_plan(
     current_active: &InputSource,
 ) -> Result<(Vec<InputSource>, InputSource)> {
     let mut restored_sources = current_sources.to_vec();
-    if changes.source_added.attempted() && variant::wayexpand_index(original_sources).is_none() {
+    if changes.source_added == Change::Applied
+        && variant::wayexpand_index(original_sources).is_none()
+    {
         if let Some(index) = variant::wayexpand_index(&restored_sources) {
             restored_sources.remove(index);
         }
@@ -603,7 +622,9 @@ mod tests {
             &source("ibus", "wayexpand"),
         )
         .unwrap();
-        assert_eq!(restored, original_sources);
+        // WE-1211-50: an activation that may have happened is undone; a
+        // source whose write outcome is unknown is not removed.
+        assert_eq!(restored, current_sources);
         assert_eq!(active, original_active);
 
         let activated_only = SetupChanges {
@@ -933,5 +954,36 @@ mod tests {
         result.unwrap();
         assert_eq!(active, source("ibus", "wayexpand"));
         assert_eq!(writes, 0);
+    }
+
+    // WE-1211-50: after a source write with an unknown outcome, rollback
+    // switches away from WayExpand but leaves the inactive source
+    // installed, writes nothing, and says how to remove it by hand.
+    #[test]
+    fn rollback_leaves_a_source_of_uncertain_ownership_and_explains() {
+        let snap = snapshot(
+            &[source("xkb", "us")],
+            source("xkb", "us"),
+            SetupChanges {
+                source_added: Change::Uncertain,
+                activation: Change::Applied,
+            },
+        );
+        let (result, value, active, writes) = run_restore(
+            &snap,
+            "[('xkb', 'us'), ('ibus', 'wayexpand')]",
+            source("ibus", "wayexpand"),
+            |_| {},
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("left in place"), "{error}");
+        assert!(error.contains("Input Sources"), "{error}");
+        assert_eq!(writes, 0);
+        assert!(has(
+            &variant::parse_sources(&value).unwrap(),
+            "ibus",
+            "wayexpand"
+        ));
+        assert_eq!(active, source("xkb", "us"));
     }
 }

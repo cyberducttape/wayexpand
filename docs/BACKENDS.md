@@ -662,8 +662,12 @@ compare-and-set: GSettings offers none. Setup writes only if the list is
 unchanged just before the write and retries a detected change, but a change
 landing between that check and the write can still be overwritten. If setup
 fails, rollback undoes only the changes its journal records: it removes the
-WayExpand source only if setup wrote it (or a failed write may have), and
-restores the previous source only if setup requested activation.
+WayExpand source only if setup is known to have written it, and restores the
+previous source only if setup requested activation. When a write failed but
+may still have landed, rollback switches away from WayExpand and leaves the
+inactive source installed, because removing a source WayExpand may not own
+could undo someone else's change; it then says how to remove it under
+Settings > Keyboard > Input Sources.
 
 ## uinput output (opt-in)
 

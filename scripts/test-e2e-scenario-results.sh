@@ -108,8 +108,78 @@ printf '%s\n' 'pass first ok' >"$partial/results.txt"
     rm "$partial/results.txt.expected"
     if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
     grep -F 'recorded no planned scenarios' "$partial/err" >/dev/null
+    # A malformed outcome (counted as unverified by the runners) or a line
+    # with no scenario name is rejected, not matched.
+    printf '%s\n' first second >"$partial/results.txt.expected"
+    printf '%s\n' 'pass first ok' 'PASS second ok' >"$partial/results.txt"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'malformed result line 2' "$partial/err" >/dev/null
+    printf '%s\n' 'pass first ok' 'pass second ok' 'pass' >"$partial/results.txt"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'malformed result line 3' "$partial/err" >/dev/null
+    # If awk fails, its empty output must not read as a clean match.
+    printf '%s\n' 'pass first ok' 'pass second ok' >"$partial/results.txt"
+    e2e_validate_results "$partial/results.txt" 0 /dev/null
+    mkdir -p "$partial/broken-awk"
+    printf '#!/bin/sh\nexit 3\n' >"$partial/broken-awk/awk"
+    chmod +x "$partial/broken-awk/awk"
+    if PATH="$partial/broken-awk:$PATH" e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'could not be checked (awk failed)' "$partial/err" >/dev/null
 )
 printf '%s\n' 'e2e runners reject sessions that end before every scenario reports'
+
+# A full default run must plan every scenario the independent manifest
+# requires for its suite. Removing a scenario from both the plan and the
+# results (which e2e_validate_results accepts as consistent) is caught.
+required="$root/required"
+mkdir -p "$required"
+printf '%s\n' '# suite scenario' 'demo-stdin first' 'demo-stdin second' 'other-stdin third' >"$required/manifest.txt"
+(
+    E2E_LIB_RESULTS_ONLY=1
+    . "$project_dir/scripts/e2e-lib.sh"
+    printf '%s\n' first second >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt"
+    # Not a full default run: nothing is required.
+    printf '%s\n' first >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" '' "$required/manifest.txt"
+    # `second` dropped from the plan and the run alike.
+    : >"$required/results.txt.complete"
+    printf '%s\n' 'pass first ok' >"$required/results.txt"
+    e2e_validate_results "$required/results.txt" 0 /dev/null
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'required scenarios were not run for suite demo-stdin: second' "$required/err" >/dev/null
+    # A suite the manifest does not know cannot skip the check.
+    if e2e_require_scenarios "$required/results.txt" new-suite "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'lists no required scenarios for suite new-suite' "$required/err" >/dev/null
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/absent.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'is missing' "$required/err" >/dev/null
+    # A missing plan, or awk failing, must not read as "nothing missing".
+    printf '%s\n' first second >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt"
+    if PATH="$partial/broken-awk:$PATH" e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'could not be checked (awk failed)' "$required/err" >/dev/null
+    rm "$required/results.txt.expected"
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+)
+# Each runner checks its suite on a full default source-build run, and the
+# suites it can name are listed in the real manifest.
+for runner in kwin sway labwc wayfire niri cosmic x11; do
+    # shellcheck disable=SC2016 # the runner's literal text
+    grep -F 'e2e_require_scenarios "$results"' "$project_dir/scripts/test-$runner-e2e.sh" >/dev/null || {
+        printf 'error: test-%s-e2e.sh does not check required scenarios\n' "$runner" >&2
+        exit 1
+    }
+done
+for suite in kwin-stdin sway-stdin sway-input-method labwc-stdin labwc-input-method \
+    wayfire-stdin wayfire-input-method niri-stdin niri-input-method cosmic-stdin \
+    cosmic-input-method x11; do
+    awk -v suite="$suite" '$1 == suite { found = 1 } END { exit !found }' \
+        "$project_dir/scripts/e2e-required-scenarios.txt" || {
+        printf 'error: no required scenarios listed for suite %s\n' "$suite" >&2
+        exit 1
+    }
+done
+printf '%s\n' 'full e2e runs are checked against the required-scenario manifest'
 
 # Every scenario a session or suite names must have a function: a missing
 # one only shows up as "unknown scenario" in a compositor run, which a
@@ -193,6 +263,19 @@ for path in sorted(scripts.glob("*.sh")):
                 break
             for name in arg.split():
                 need(path, name)
+# Scenarios the required-scenario manifest lists for each suite. A session
+# script may define its own, so any script's definition counts.
+manifest = scripts / "e2e-required-scenarios.txt"
+if manifest.exists():
+    every_script = "\n".join(path.read_text() for path in sorted(scripts.glob("*.sh")))
+    for line in manifest.read_text().splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        named += 1
+        function = "scenario_" + fields[1].replace("-", "_")
+        if not re.search(r"^" + re.escape(function) + r"\(\) \{", every_script, re.M):
+            missing.append(f"{manifest.name}: {fields[1]}")
 # Scenarios CI names on a runner's command line.
 for path in sorted((scripts.parent / ".github" / "workflows").glob("*.yml")):
     for names in re.findall(r"scripts/test-[a-z0-9-]+-e2e\.sh((?: [a-z0-9-]+)+)", path.read_text()):

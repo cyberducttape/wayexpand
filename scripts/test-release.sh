@@ -87,7 +87,9 @@ archive_listing="$test_root/release-archive.txt"
 tar -tzf "$archive" >"$archive_listing"
 extracted_archive="$test_root/extracted-release"
 mkdir -m 0700 "$extracted_archive"
-tar -xzf "$archive" -C "$extracted_archive"
+# -p keeps the archived modes, so the permission checks below test the
+# archive, not the caller's umask.
+tar -xpzf "$archive" -C "$extracted_archive"
 for path in \
     "wayexpand-test-linux-$release_arch/bin/wayexpand" \
     "wayexpand-test-linux-$release_arch/bin/wayexpand-daemon" \
