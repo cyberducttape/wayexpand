@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The evdev route follows Caps Lock and Num Lock changes it did not see as
+  key presses: a toggle lost when the kernel dropped events, or a lock the
+  compositor set itself. It read the keyboard LEDs only once, so such a
+  change made it match the wrong case until the next layout change. It now
+  takes the lock from the LED the compositor writes, as an absolute state,
+  except within half a second of a lock key it tracked itself, whose LED
+  update it already has, so a quick double press is never applied twice.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the
   latest IBus field, so they no longer disagree. Before, for a terminal
   whose terminal support state was unknown, or a field of unknown type,

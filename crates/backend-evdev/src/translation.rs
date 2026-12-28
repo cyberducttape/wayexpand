@@ -16,8 +16,13 @@ impl EvdevSource {
     }
 
     pub(super) fn translate_for_device(&mut self, device_index: usize, event: evdev::InputEvent) {
-        let evdev::EventSummary::Key(_, key_code, value) = event.destructure() else {
-            return;
+        let (key_code, value) = match event.destructure() {
+            evdev::EventSummary::Key(_, key_code, value) => (key_code, value),
+            evdev::EventSummary::Led(_, led, value) => {
+                self.reconcile_lock_led(device_index, led, value != 0, &event);
+                return;
+            }
+            _ => return,
         };
         self.raw_key_events_total = self.raw_key_events_total.saturating_add(1);
         let stale = self.key_is_stale(device_index, &event);
@@ -86,6 +91,7 @@ impl EvdevSource {
             }
             return;
         }
+        let locked_before = self.locked_mods(device_index);
         if stale {
             // Keep modifiers and dead keys in step with the keyboard, but
             // match nothing from the key, and end the trigger it interrupts.
@@ -97,6 +103,7 @@ impl EvdevSource {
             } else {
                 key_action_and_update(&mut self.state, keycode, key_state)
             };
+            self.note_lock_change(device_index, locked_before, &event);
             if key_state == KeyState::Pressed {
                 self.queue_event(InputEvent::Reset);
             }
@@ -123,7 +130,121 @@ impl EvdevSource {
         } else {
             key_action_and_update(&mut self.state, keycode, key_state)
         };
+        self.note_lock_change(device_index, locked_before, &event);
         self.queue_action(action);
+    }
+
+    /// The locked modifiers of the state that translates `device_index`'s
+    /// keys.
+    fn locked_mods(&self, device_index: usize) -> Option<u32> {
+        use xkbcommon_rs::xkb_state::StateComponent;
+        let state = if self.layout_provider.has_device_specific_snapshots() {
+            self.device_layout_states
+                .get(device_index)
+                .and_then(|layout| layout.state.as_ref())?
+        } else {
+            &self.state
+        };
+        Some(state.serialize_mods(StateComponent::MODS_LOCKED))
+    }
+
+    /// Remember when a key last changed a lock, so the LED update the
+    /// compositor makes for it is not mistaken for an external change.
+    fn note_lock_change(
+        &mut self,
+        device_index: usize,
+        before: Option<u32>,
+        event: &evdev::InputEvent,
+    ) {
+        if before != self.locked_mods(device_index) {
+            self.seeded_locks.last_lock_change_ns = Some(event_stamp_ns(event).unwrap_or(0));
+        }
+    }
+
+    /// Take a Caps Lock or Num Lock change from the keyboard's LED.
+    ///
+    /// The compositor owns the lock state and writes it to every keyboard's
+    /// LEDs, and the kernel passes those writes to this reader as `EV_LED`
+    /// events. Key events alone can miss a lock change: a toggle lost in a
+    /// `SYN_DROPPED` gap (the evdev crate resynchronizes held keys, not
+    /// toggles), a lock set by the compositor itself or from a device this
+    /// source does not read. Once seeded, the tracked state would otherwise
+    /// stay wrong until a layout change, typing the wrong case.
+    ///
+    /// The LED update for a lock key this source saw arrives just after
+    /// that key, and the tracked state already has it; applying it again
+    /// would be a double toggle in the wrong order if the user pressed the
+    /// key twice quickly. So an LED change within [`LOCK_LED_SETTLE`] of a
+    /// tracked lock change, or without a usable timestamp, is ignored. One
+    /// that is applied sets the lock to the LED's absolute state (never a
+    /// toggle), and ends any trigger typed under the wrong state.
+    fn reconcile_lock_led(
+        &mut self,
+        device_index: usize,
+        led: evdev::LedCode,
+        lit: bool,
+        event: &evdev::InputEvent,
+    ) {
+        use xkbcommon_rs::xkb_state::StateComponent;
+        let name = match led {
+            evdev::LedCode::LED_CAPSL => "Lock",
+            evdev::LedCode::LED_NUML => "Mod2",
+            _ => return,
+        };
+        let Some(stamp) = event_stamp_ns(event) else {
+            return;
+        };
+        let settle = LOCK_LED_SETTLE.as_nanos() as u64;
+        if self
+            .seeded_locks
+            .last_lock_change_ns
+            .is_some_and(|last| stamp < last.saturating_add(settle))
+        {
+            return;
+        }
+        let state = if self.layout_provider.has_device_specific_snapshots() {
+            match self
+                .device_layout_states
+                .get_mut(device_index)
+                .and_then(|layout| layout.state.as_mut())
+            {
+                Some(state) => state,
+                None => return,
+            }
+        } else {
+            match led {
+                evdev::LedCode::LED_CAPSL => self.seeded_locks.caps = true,
+                _ => self.seeded_locks.num = true,
+            }
+            &mut self.state
+        };
+        let Some(bit) = state
+            .get_keymap()
+            .mod_get_index(name)
+            .and_then(|index| 1u32.checked_shl(index as u32))
+        else {
+            return;
+        };
+        let locked = state.serialize_mods(StateComponent::MODS_LOCKED);
+        let wanted = if lit { locked | bit } else { locked & !bit };
+        if wanted == locked {
+            return;
+        }
+        let depressed = state.serialize_mods(StateComponent::MODS_DEPRESSED);
+        let latched = state.serialize_mods(StateComponent::MODS_LATCHED);
+        let base_group = state.serialize_layout(StateComponent::LAYOUT_DEPRESSED);
+        let latched_group = state.serialize_layout(StateComponent::LAYOUT_LATCHED);
+        let locked_group = state.serialize_layout(StateComponent::LAYOUT_LOCKED);
+        state.update_mask(
+            depressed,
+            latched,
+            wanted,
+            base_group,
+            latched_group,
+            locked_group,
+        );
+        tracing::info!(lock = name, lit, "lock state taken from keyboard LED");
+        self.queue_event(InputEvent::Reset);
     }
 
     /// Whether `event` was pressed more than [`STALE_KEY_AFTER`] ago.
@@ -376,6 +497,26 @@ impl EvdevSource {
 pub(crate) struct SeededLocks {
     caps: bool,
     num: bool,
+    /// The kernel timestamp (ns) of the last key event that changed a
+    /// tracked lock; see [`EvdevSource::reconcile_lock_led`].
+    last_lock_change_ns: Option<u64>,
+}
+
+/// How long after a tracked lock change an LED change is taken to be the
+/// compositor's update for it rather than an external change. Compositors
+/// update LEDs within milliseconds; a longer gap only delays correcting a
+/// lock changed elsewhere right after a local lock key.
+pub(super) const LOCK_LED_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// An event's kernel timestamp in nanoseconds, if it has one.
+fn event_stamp_ns(event: &evdev::InputEvent) -> Option<u64> {
+    let stamp = event
+        .timestamp()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(stamp.as_nanos())
+        .ok()
+        .filter(|stamp| *stamp > 0)
 }
 
 /// Each lock across the keyboards that report it. The compositor keeps
