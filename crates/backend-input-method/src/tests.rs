@@ -3470,7 +3470,7 @@ fn shifted_digit_chord_matches_either_spelling() {
     state.update_key(shift + 8, KeyDirection::Down);
     let captured = key_chord(&state, one).expect("captured chord");
     assert_eq!(captured.key, "EXCLAM");
-    assert_eq!(captured.unshifted_key.as_deref(), Some("1"));
+    assert_eq!(captured.alternate_key.as_deref(), Some("1"));
     assert!(KeyChord::parse("Shift+1").unwrap().matches(&captured));
     assert!(KeyChord::parse("Shift+exclam").unwrap().matches(&captured));
     assert!(!KeyChord::parse("1").unwrap().matches(&captured));
@@ -3484,8 +3484,32 @@ fn shifted_digit_chord_matches_either_spelling() {
     // A letter is reported once: a and A both name the key A.
     let letter = key_chord(&state, a).expect("captured chord");
     assert_eq!(letter.key, "A");
-    assert_eq!(letter.unshifted_key, None);
+    assert_eq!(letter.alternate_key, None);
     // Without Shift nothing extra is reported.
     state.update_key(shift + 8, KeyDirection::Up);
-    assert_eq!(key_chord(&state, one).unwrap().unshifted_key, None);
+    assert_eq!(key_chord(&state, one).unwrap().alternate_key, None);
+}
+
+/// With a non-Latin layout active, a key reports its symbol in a Latin layout
+/// of the keymap too, so Ctrl+C written in Latin letters still fires.
+#[test]
+fn non_latin_layout_chord_matches_its_latin_name() {
+    let Some(mut state) = keymap_state("us,ru", "") else {
+        return;
+    };
+    let c = evdev_key_for_keysym(&state, "c").unwrap();
+    let ctrl = evdev_key_for_keysym(&state, "Control_L").unwrap();
+    // Lock the second (Russian) group, then hold Ctrl.
+    state.update_mask(0, 0, 0, 0, 0, 1);
+    state.update_key(ctrl + 8, KeyDirection::Down);
+    let captured = key_chord(&state, c).expect("captured chord");
+    assert_eq!(captured.key, "CYRILLIC_ES");
+    assert_eq!(captured.alternate_key.as_deref(), Some("C"));
+    assert!(KeyChord::parse("Ctrl+C").unwrap().matches(&captured));
+    // On the Latin group nothing extra is reported.
+    state.update_mask(0, 0, 0, 0, 0, 0);
+    state.update_key(ctrl + 8, KeyDirection::Down);
+    let latin = key_chord(&state, c).expect("captured chord");
+    assert_eq!(latin.key, "C");
+    assert_eq!(latin.alternate_key, None);
 }

@@ -19,11 +19,13 @@ pub struct Modifiers {
 pub struct KeyChord {
     pub modifiers: Modifiers,
     pub key: String,
-    /// For a captured key whose symbol Shift changed, the key's unshifted
-    /// symbol: Shift+1 on a US layout arrives as `EXCLAM` with `1` here, so
-    /// a hotkey written `Ctrl+Shift+1` or `Ctrl+Shift+exclam` both fire.
-    /// Equality and hashing ignore it; [`KeyChord::matches`] reads it.
-    pub unshifted_key: Option<String>,
+    /// Another name for a captured key, which a configured chord may use:
+    /// its unshifted symbol when Shift changed it (Shift+1 on a US layout
+    /// arrives as `EXCLAM` with `1` here), or its symbol in a Latin layout
+    /// of the keymap when the active layout's is not Latin (C on a Russian
+    /// layout arrives as `CYRILLIC_ES` with `C` here). Equality and hashing
+    /// ignore it; [`KeyChord::matches`] reads it.
+    pub alternate_key: Option<String>,
 }
 
 impl PartialEq for KeyChord {
@@ -92,26 +94,25 @@ impl KeyChord {
         Ok(Self {
             modifiers,
             key,
-            unshifted_key: None,
+            alternate_key: None,
         })
     }
 
     /// Whether this configured chord matches the `captured` key event, by
-    /// its symbol or by its unshifted symbol.
+    /// its symbol or by its alternate name.
     pub fn matches(&self, captured: &Self) -> bool {
         self == captured
             || captured
-                .unshifted()
-                .is_some_and(|unshifted| *self == unshifted)
+                .alternate()
+                .is_some_and(|alternate| *self == alternate)
     }
 
-    /// The captured chord named by its unshifted symbol, when Shift changed
-    /// the symbol.
-    pub fn unshifted(&self) -> Option<Self> {
-        self.unshifted_key.as_ref().map(|key| Self {
+    /// The captured chord named by its alternate name, if it has one.
+    pub fn alternate(&self) -> Option<Self> {
+        self.alternate_key.as_ref().map(|key| Self {
             modifiers: self.modifiers,
             key: key.clone(),
-            unshifted_key: None,
+            alternate_key: None,
         })
     }
 }

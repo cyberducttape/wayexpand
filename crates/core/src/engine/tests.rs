@@ -847,7 +847,7 @@ fn active_composition_suspends_matching_until_commit() {
 }
 
 #[test]
-fn a_shifted_hotkey_fires_by_its_unshifted_key_name() {
+fn a_shifted_hotkey_fires_by_its_alternate_key_name() {
     let config = Config::parse(
         r#"
         [[hotkey]]
@@ -862,9 +862,9 @@ fn a_shifted_hotkey_fires_by_its_unshifted_key_name() {
     let engine = ExpansionEngine::new(config).unwrap();
     // What a US layout reports for Ctrl+Shift+1.
     let mut captured = KeyChord::parse("Ctrl+Shift+exclam").unwrap();
-    captured.unshifted_key = Some("1".into());
+    captured.alternate_key = Some("1".into());
     assert_eq!(engine.process_key(&captured).len(), 1);
-    captured.unshifted_key = None;
+    captured.alternate_key = None;
     assert!(engine.process_key(&captured).is_empty());
 }
 

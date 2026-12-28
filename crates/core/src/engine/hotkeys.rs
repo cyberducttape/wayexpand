@@ -48,8 +48,8 @@ impl ExpansionEngine {
         }
         let Some(index) = self.validated.hotkeys.get(chord).or_else(|| {
             chord
-                .unshifted()
-                .and_then(|unshifted| self.validated.hotkeys.get(&unshifted))
+                .alternate()
+                .and_then(|alternate| self.validated.hotkeys.get(&alternate))
         }) else {
             return Vec::new();
         };

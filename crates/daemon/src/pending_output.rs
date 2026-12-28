@@ -1809,7 +1809,7 @@ mod tests {
             InputEvent::Key(wayexpand_core::KeyChord {
                 modifiers: wayexpand_core::Modifiers::default(),
                 key: "A".into(),
-                unshifted_key: None,
+                alternate_key: None,
             })
         };
 
@@ -1942,7 +1942,7 @@ mod tests {
             .send(InputEvent::Key(wayexpand_core::KeyChord {
                 modifiers: wayexpand_core::Modifiers::default(),
                 key: "x".into(),
-                unshifted_key: None,
+                alternate_key: None,
             }))
             .unwrap();
         harness
