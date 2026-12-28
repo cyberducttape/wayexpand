@@ -1126,8 +1126,7 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     let capture_ready = print_backend_diagnostics(true);
     print_capabilities_diagnostics();
     crate::doctor::backends::print_fcitx5_diagnostics(
-        Config::load_read_only(&config_path)
-            .is_ok_and(|loaded| loaded.config.settings.fcitx5_direct_commit),
+        crate::doctor::effective_fcitx5_direct_commit(&config_path),
         crate::doctor::status::read_daemon_status()
             .ok()
             .and_then(|status| {
