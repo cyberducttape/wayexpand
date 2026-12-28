@@ -1113,7 +1113,7 @@ fn verify_outgoing_paths(directory: &Path, base: Option<&str>, primary: &str) ->
 /// Commit local changes, rebase onto the remote, re-validate, and push.
 #[cfg(test)]
 pub(crate) fn sync(config_path: &Path) -> Result<SyncReport> {
-    sync_with_policy(config_path, false, None)
+    sync_with_layer_check(config_path, false, None, &|_| Ok(()))
 }
 
 /// Synchronize a library with an explicit executable-content approval policy.
@@ -1121,6 +1121,45 @@ pub(crate) fn sync_with_policy(
     config_path: &Path,
     allow_executable: bool,
     approved_revision: Option<&str>,
+) -> Result<SyncReport> {
+    sync_with_layer_check(
+        config_path,
+        allow_executable,
+        approved_revision,
+        &layered_library_loads,
+    )
+}
+
+/// The daemon loads the default library together with the organization
+/// snippets and installed packs, which sync neither tracks nor validates. A
+/// trigger defined in two of them stops the daemon loading the library.
+fn layered_library_loads(config_path: &Path) -> Result<()> {
+    if config_path != wayexpand_core::default_config_path() {
+        return Ok(());
+    }
+    let policy = crate::doctor::policy::load_policy()?;
+    let loaded = Config::load_versioned(config_path)
+        .map_err(|error| anyhow::anyhow!("library is invalid: {}", error.safe_summary()))?;
+    let source = loaded.source().to_owned();
+    wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config,
+        &source,
+        &policy,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "library fail to load with its other layers (installed packs or organization snippets): {}",
+            error.safe_summary()
+        )
+    })?;
+    Ok(())
+}
+
+fn sync_with_layer_check(
+    config_path: &Path,
+    allow_executable: bool,
+    approved_revision: Option<&str>,
+    layers_load: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<SyncReport> {
     let directory = config_path
         .parent()
@@ -1147,6 +1186,9 @@ pub(crate) fn sync_with_policy(
         return Ok(report);
     };
     let before = git_ok(&directory, &["rev-parse", "HEAD"])?;
+    // Only hold the remote to this when the layered library loads now, so an
+    // unrelated existing problem doesn't block syncing.
+    let check_layers = layers_load(config_path).is_ok();
     let branch = git_ok(&directory, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let listing = git(
         &directory,
@@ -1174,6 +1216,13 @@ pub(crate) fn sync_with_policy(
         restrict_library_permissions(&directory, primary);
         if let Err(error) = validate_library(config_path)
             .and_then(|()| validate_library_executable_policy(config_path, allow_executable))
+            .and_then(|()| {
+                if check_layers {
+                    layers_load(config_path)
+                } else {
+                    Ok(())
+                }
+            })
         {
             // Never leave the daemon a broken library: restore the local one.
             git_ok(&directory, &["reset", "--quiet", "--hard", &before])?;
@@ -1879,6 +1928,44 @@ mod tests {
 
         assert!(report.pulled && report.pushed);
         assert!(directory.join("snippets.d/team.toml").is_file());
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    /// Sync validates only the files it tracks. A remote change that makes
+    /// the default library fail to load with its other layers (an installed
+    /// pack, organization snippets) is undone like any invalid change.
+    #[test]
+    fn remote_changes_that_break_other_layers_are_not_kept() {
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+        push_from_another_clone(
+            &remote_url,
+            &[(
+                "snippets.d/team.toml",
+                "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n",
+                false,
+            )],
+        );
+        // Stands in for an installed pack that already defines `;team`.
+        let team = directory.join("snippets.d/team.toml");
+        let pack_has_team = |_: &Path| {
+            if team.exists() {
+                bail!("library fail to load with its other layers: duplicate trigger")
+            }
+            Ok(())
+        };
+
+        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team)
+            .expect_err("a clash with another layer is refused");
+
+        assert!(format!("{error:#}").contains("kept the local library"));
+        assert!(!team.exists());
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
     }

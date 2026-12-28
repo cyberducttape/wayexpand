@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand sync` on the default library also checks that pulled changes
+  still load together with installed packs and organization snippets, and
+  keeps the local library if they don't. A synced trigger that a pack also
+  defined used to be applied, and the daemon then failed to load.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or
