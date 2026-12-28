@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: the IBus engine no longer writes the whole configuration file
+  to its log when the file does not parse. It returned the error from
+  `main`, which prints its debug form, and a TOML parse error carries the
+  entire document, so every snippet replacement reached the journal. It
+  now prints the error's location only and exits with status 1 (it
+  exited 0 before).
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

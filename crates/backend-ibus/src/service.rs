@@ -38,8 +38,11 @@ pub(crate) const MAX_IBUS_ENGINE_INSTANCES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IbusServiceError {
-    #[error("could not load WayExpand configuration: {0}")]
-    Config(#[from] wayexpand_core::ConfigError),
+    /// Shown through [`wayexpand_core::ConfigError::safe_summary`], and
+    /// deliberately not exposed as the error source: the full error can
+    /// quote the configuration (a TOML parse error carries the whole file).
+    #[error("could not load WayExpand configuration: {}", .0.safe_summary())]
+    Config(wayexpand_core::ConfigError),
     #[error("D-Bus service failed: {0}")]
     Dbus(#[from] zbus::Error),
     #[error("could not start configuration watcher: {0}")]
@@ -48,6 +51,12 @@ pub enum IbusServiceError {
     Policy(String),
     #[error("could not load snippet layers: {0}")]
     Fleet(String),
+}
+
+impl From<wayexpand_core::ConfigError> for IbusServiceError {
+    fn from(error: wayexpand_core::ConfigError) -> Self {
+        Self::Config(error)
+    }
 }
 
 /// Feed only authenticated GNOME Shell focus updates to IBus engines. A
@@ -1725,6 +1734,28 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broken configuration is reported by location only. The parse error
+    /// itself carries the whole file, and the engine's stderr is the journal.
+    #[test]
+    fn configuration_errors_do_not_quote_the_configuration() {
+        let error = wayexpand_core::Config::parse(
+            "[[expansion]]\ntrigger = \":pw\"\nreplacement = \"hunter2-secret\n",
+        )
+        .expect_err("malformed TOML must fail");
+        let error = IbusServiceError::from(error);
+        let mut chained = error.to_string();
+        let mut cause = std::error::Error::source(&error);
+        while let Some(current) = cause {
+            chained.push_str(&format!(": {current}"));
+            cause = current.source();
+        }
+        assert!(
+            chained.starts_with("could not load WayExpand configuration: "),
+            "{chained}"
+        );
+        assert!(!chained.contains("hunter2"), "{chained}");
+    }
     use wayexpand_core::ExpansionEngine;
 
     #[test]
