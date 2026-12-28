@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Edits in a snippet layer directory created after WayExpand started, or
+  one removed and recreated (a package upgrade can do that), are picked up
+  immediately again. Such a directory had no filesystem watch, so its edits
+  waited for the periodic check: up to 60 s in the daemon (fleet mode),
+  until the daemon restarted, and up to 30 s in the IBus engine. One
+  example is the user's `snippets.d` after the first `wayexpand sync`
+  creates it. Both now notice the directory and watch it.
+
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

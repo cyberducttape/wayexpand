@@ -40,6 +40,9 @@ const WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// be started, for example while the inotify instance limit was exhausted.
 /// Until one starts, only the integrity poll sees edits.
 const WATCHER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often a complete watcher's fleet layer directories are compared with
+/// the ones it watches (a few `stat` calls).
+const FLEET_LAYOUT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConfigDiagnostics {
@@ -164,6 +167,8 @@ pub struct ReloadableConfig {
     /// When to try again to start a watcher, while there is none or it does
     /// not cover every configuration directory.
     watcher_retry_at: Option<Instant>,
+    /// When to next compare a complete watcher's fleet layer directories.
+    fleet_check_at: Instant,
     watcher_update: Option<Receiver<(PathBuf, Option<ConfigWatcher>)>>,
     fleet: bool,
     policy: OrganizationPolicy,
@@ -498,6 +503,7 @@ impl ReloadableConfig {
             watch_check_after: None,
             _watcher: watcher,
             watcher_retry_at,
+            fleet_check_at: Instant::now() + FLEET_LAYOUT_CHECK_INTERVAL,
             watcher_update: None,
             fleet,
             policy,
@@ -728,14 +734,27 @@ impl ReloadableConfig {
     /// could not watch every directory, so a temporary shortage (such as
     /// the inotify instance or watch limit) does not leave reloads on the
     /// slow integrity poll until the daemon restarts.
+    ///
+    /// A complete watcher is replaced too when a fleet layer directory
+    /// appeared, disappeared or was replaced since it started: its watches
+    /// cannot cover a directory created later, or one recreated with a new
+    /// inode. The new watcher's installation asks for a rescan.
     fn retry_watcher(&mut self, now: Instant) {
-        if self
-            ._watcher
-            .as_ref()
-            .is_some_and(|watcher| watcher.complete)
-            || self.watcher_update.is_some()
-            || self.watcher_retry_at.is_some_and(|retry_at| now < retry_at)
-        {
+        if self.watcher_update.is_some() {
+            return;
+        }
+        if let Some(watcher) = self._watcher.as_ref().filter(|watcher| watcher.complete) {
+            if now < self.fleet_check_at {
+                return;
+            }
+            self.fleet_check_at = now + FLEET_LAYOUT_CHECK_INTERVAL;
+            if watcher.fleet_directories_changed() {
+                info!("a fleet layer directory appeared, disappeared or was replaced; watching the configuration again");
+                self.start_watcher_update();
+            }
+            return;
+        }
+        if self.watcher_retry_at.is_some_and(|retry_at| now < retry_at) {
             return;
         }
         self.watcher_retry_at = Some(now + WATCHER_RETRY_INTERVAL);

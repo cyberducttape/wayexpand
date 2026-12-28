@@ -1035,6 +1035,86 @@ fn a_configuration_watcher_that_could_not_start_is_started_again() {
     let _ = fs::remove_dir_all(directory);
 }
 
+/// A fleet layer directory created after the watcher started (the first
+/// `wayexpand sync` creates the user's `snippets.d`), or removed and
+/// recreated, had no watch, so edits in it waited for the integrity poll
+/// until the daemon restarted. The comparison sees each change.
+#[test]
+fn fleet_directory_changes_are_detected() {
+    let root = temporary_config().with_extension("d");
+    fs::create_dir(&root).unwrap();
+    let layer = root.join("snippets.d");
+    let watcher = ConfigWatcher {
+        _watcher: notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap(),
+        complete: true,
+        fleet_directories: vec![(layer.clone(), files::directory_identity(&layer))],
+    };
+    assert!(!watcher.fleet_directories_changed(), "still missing");
+    fs::create_dir(&layer).unwrap();
+    assert!(watcher.fleet_directories_changed(), "created");
+
+    let watcher = ConfigWatcher {
+        fleet_directories: vec![(layer.clone(), files::directory_identity(&layer))],
+        ..watcher
+    };
+    assert!(!watcher.fleet_directories_changed(), "unchanged");
+    // Keep the old inode alive so the new directory cannot reuse it.
+    fs::rename(&layer, root.join("snippets.d.old")).unwrap();
+    fs::create_dir(&layer).unwrap();
+    assert!(watcher.fleet_directories_changed(), "recreated");
+    fs::remove_dir(&layer).unwrap();
+    assert!(watcher.fleet_directories_changed(), "removed");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A complete watcher whose fleet layer directories changed is replaced
+/// (no more than every FLEET_LAYOUT_CHECK_INTERVAL), and the new watcher
+/// asks for a rescan when it is installed.
+#[test]
+fn a_complete_watcher_is_replaced_when_a_fleet_directory_appears() {
+    let (directory, _path, mut config) = watched_test_config();
+    let layer = directory.join("layer");
+    config
+        ._watcher
+        .as_mut()
+        .expect("the configuration watcher did not start")
+        .fleet_directories = vec![(layer.clone(), None)];
+    config.last_integrity_check = Instant::now();
+
+    // Unchanged, or not due: nothing is started.
+    config.fleet_check_at = Instant::now();
+    config.reload_if_changed();
+    assert!(config.watcher_update.is_none());
+    fs::create_dir(&layer).unwrap();
+    config.reload_if_changed();
+    assert!(config.watcher_update.is_none(), "checked before it was due");
+
+    config.fleet_check_at = Instant::now();
+    config.reload_if_changed();
+    assert!(
+        config.watcher_update.is_some(),
+        "no new watcher was started"
+    );
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    while config.watcher_update.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the new watcher was not installed"
+        );
+        config.last_integrity_check = Instant::now();
+        config.collect_watcher_update();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let installed = config._watcher.as_ref().expect("no watcher installed");
+    assert!(installed.complete);
+    assert!(!installed.fleet_directories_changed());
+    assert!(
+        config.watch_dirty.load(Ordering::Acquire),
+        "no rescan requested"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
 /// WX-1226F-01: after a library switch, an edit saved between the new
 /// library's load and its watcher attaching is applied when the watcher
 /// attaches, not at the next integrity poll.

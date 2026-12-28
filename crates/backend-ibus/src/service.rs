@@ -1279,7 +1279,10 @@ impl EngineObject {
 /// until it succeeds.
 #[derive(Default)]
 struct LayerWatches {
-    watched: HashSet<PathBuf>,
+    /// Each watched directory with the device and inode it had when the
+    /// watch was added: a directory removed and recreated at the same path
+    /// lost its inotify watch with the old inode.
+    watched: HashMap<PathBuf, (u64, u64)>,
     failed: HashSet<PathBuf>,
     retry_at: Option<Instant>,
 }
@@ -1298,10 +1301,23 @@ impl LayerWatches {
         let retry_due = self.retry_at.is_none_or(|retry_at| now >= retry_at);
         let mut attached = false;
         self.failed.retain(|directory| directory.is_dir());
+        self.watched.retain(|directory, identity| {
+            let current = directory_identity(directory);
+            if current == Some(*identity) {
+                return true;
+            }
+            // Gone or replaced: its watch went with the old directory. A
+            // recreated one is watched again below.
+            let _ = watcher.unwatch(directory);
+            false
+        });
         for directory in directories {
-            if self.watched.contains(&directory) || !directory.is_dir() {
+            if self.watched.contains_key(&directory) {
                 continue;
             }
+            let Some(identity) = directory_identity(&directory) else {
+                continue;
+            };
             let failed_before = self.failed.contains(&directory);
             if failed_before && !retry_due {
                 continue;
@@ -1312,7 +1328,7 @@ impl LayerWatches {
                         info!(path = %directory.display(), "snippet layer directory is now watched");
                         self.failed.remove(&directory);
                     }
-                    self.watched.insert(directory);
+                    self.watched.insert(directory, identity);
                     attached = true;
                 }
                 Err(error) => {
@@ -1336,6 +1352,16 @@ impl LayerWatches {
     fn complete(&self) -> bool {
         self.failed.is_empty()
     }
+}
+
+/// The device and inode of `path` if it is a directory (following
+/// symlinks, as the watch does).
+fn directory_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Build and run the IBus engine process. The process owns a private bus name,
@@ -3226,6 +3252,41 @@ replacement = "signature"
         std::fs::remove_dir_all(&pack).unwrap();
         layers.update(&mut watcher, directories(), start);
         assert!(layers.complete());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A watched layer directory that is removed and recreated (a package
+    /// upgrade can do that) lost its inotify watch with the old inode, so
+    /// edits inside the new one waited for the 30 s check. It is watched
+    /// again, and the new watch asks for a rescan.
+    #[test]
+    fn a_recreated_layer_directory_is_watched_again() {
+        let root = temporary_directory("layer-recreated");
+        let pack = root.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let directories = || vec![pack.clone()];
+        let mut watcher = LimitedWatcher::default();
+        let mut layers = LayerWatches::default();
+        let start = Instant::now();
+
+        assert!(layers.update(&mut watcher, directories(), start));
+        assert!(!layers.update(&mut watcher, directories(), start));
+        assert_eq!(watcher.attempts.len(), 1);
+
+        // Keep the old inode alive so the new directory cannot reuse it.
+        let moved = root.join("pack.old");
+        std::fs::rename(&pack, &moved).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        assert!(layers.update(&mut watcher, directories(), start));
+        assert_eq!(watcher.attempts, vec![pack.clone(), pack.clone()]);
+        assert!(layers.complete());
+
+        // Removed for good: forgotten, so a later directory is watched.
+        std::fs::remove_dir_all(&pack).unwrap();
+        assert!(!layers.update(&mut watcher, directories(), start));
+        std::fs::create_dir_all(&pack).unwrap();
+        assert!(layers.update(&mut watcher, directories(), start));
+        assert_eq!(watcher.attempts.len(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -134,6 +134,32 @@ pub(super) struct ConfigWatcher {
     /// Held so its watches stay registered.
     pub(super) _watcher: RecommendedWatcher,
     pub(super) complete: bool,
+    /// Each fleet layer directory with the device and inode it had when the
+    /// watches were added (`None`: it did not exist). A directory created
+    /// later was never watched, and one removed and recreated lost its
+    /// watch with the old inode.
+    pub(super) fleet_directories: Vec<(PathBuf, Option<(u64, u64)>)>,
+}
+
+impl ConfigWatcher {
+    /// Whether a fleet layer directory appeared, disappeared or was replaced
+    /// since the watches were added, so a new watcher is needed to see edits
+    /// in it without waiting for the integrity poll.
+    pub(super) fn fleet_directories_changed(&self) -> bool {
+        self.fleet_directories
+            .iter()
+            .any(|(directory, identity)| directory_identity(directory) != *identity)
+    }
+}
+
+/// The device and inode of `path` if it is a directory (following
+/// symlinks, as the watch does).
+pub(super) fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 pub(super) fn start_config_watcher(
@@ -201,8 +227,13 @@ pub(super) fn start_config_watcher(
         return None;
     }
 
+    let mut fleet_identities = Vec::with_capacity(fleet_directories.len());
     for directory in fleet_directories {
-        if !directory.is_dir() {
+        // Recorded before the watch, so a replacement in between is seen
+        // by the next comparison.
+        let identity = directory_identity(&directory);
+        fleet_identities.push((directory.clone(), identity));
+        if identity.is_none() {
             continue;
         }
         if let Err(error) = watcher.watch(&directory, RecursiveMode::Recursive) {
@@ -213,5 +244,6 @@ pub(super) fn start_config_watcher(
     Some(ConfigWatcher {
         _watcher: watcher,
         complete,
+        fleet_directories: fleet_identities,
     })
 }
