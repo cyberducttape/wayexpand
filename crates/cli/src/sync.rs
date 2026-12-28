@@ -1117,7 +1117,7 @@ fn verify_outgoing_paths(directory: &Path, base: Option<&str>, primary: &str) ->
 /// Commit local changes, rebase onto the remote, re-validate, and push.
 #[cfg(test)]
 pub(crate) fn sync(config_path: &Path) -> Result<SyncReport> {
-    sync_with_policy(config_path, false, None)
+    sync_with_layer_check(config_path, false, None, &|_, _| Ok(()))
 }
 
 /// Synchronize a library with an explicit executable-content approval policy.
@@ -1125,6 +1125,97 @@ pub(crate) fn sync_with_policy(
     config_path: &Path,
     allow_executable: bool,
     approved_revision: Option<&str>,
+) -> Result<SyncReport> {
+    sync_with_layer_check(
+        config_path,
+        allow_executable,
+        approved_revision,
+        &layered_library_loads,
+    )
+}
+
+/// The daemon loads the default library together with the organization
+/// snippets and installed packs, which sync neither tracks nor validates. A
+/// trigger defined in two of them stops the daemon loading the library.
+fn layered_library_loads(config_path: &Path, staged: Option<&Path>) -> Result<()> {
+    let policy = crate::doctor::policy::load_policy()?;
+    let primary = library_primary_name(config_path)?;
+    let staged_primary = staged.map(|dir| dir.join(primary));
+    let staged_snippets = staged.map(|dir| dir.join("snippets.d"));
+    let candidate = match (&staged_primary, &staged_snippets) {
+        (Some(primary), Some(snippets)) => {
+            wayexpand_core::Candidate::staged_library(primary, snippets)
+        }
+        _ => wayexpand_core::Candidate::default(),
+    };
+    wayexpand_core::EffectiveLibrary::load_candidate(config_path, &policy, &candidate)
+        .map(drop)
+        .map_err(|error| anyhow::anyhow!(error.safe_summary()))
+}
+
+/// A detached Git worktree of the library under `.git/`, where a pull is
+/// combined and validated before the live library sees it. Removed on drop.
+struct SyncStaging {
+    repository: PathBuf,
+    path: PathBuf,
+}
+
+impl SyncStaging {
+    fn create(repository: &Path, revision: &str) -> Result<Self> {
+        let path = repository
+            .join(".git")
+            .join(format!("wayexpand-sync-staging-{}", std::process::id()));
+        if path.exists() {
+            let _ = git(
+                repository,
+                &["worktree", "remove", "--force", &path.to_string_lossy()],
+            );
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        let _ = git(repository, &["worktree", "prune"]);
+        git_ok(
+            repository,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &path.to_string_lossy(),
+                revision,
+            ],
+        )?;
+        Ok(Self {
+            repository: repository.to_path_buf(),
+            path,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SyncStaging {
+    fn drop(&mut self) {
+        let _ = git(
+            &self.repository,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &self.path.to_string_lossy(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = git(&self.repository, &["worktree", "prune"]);
+    }
+}
+
+fn sync_with_layer_check(
+    config_path: &Path,
+    allow_executable: bool,
+    approved_revision: Option<&str>,
+    layers_load: &dyn Fn(&Path, Option<&Path>) -> Result<()>,
 ) -> Result<SyncReport> {
     let directory = config_path
         .parent()
@@ -1151,6 +1242,12 @@ pub(crate) fn sync_with_policy(
         return Ok(report);
     };
     let before = git_ok(&directory, &["rev-parse", "HEAD"])?;
+    // An error the layered library already has without the remote changes
+    // (an organization layer, an installed pack) is not theirs, and must not
+    // block a pull that may fix it; a new or different error must.
+    let existing_layer_error = layers_load(config_path, None)
+        .err()
+        .map(|error| format!("{error:#}"));
     let branch = git_ok(&directory, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let listing = git(
         &directory,
@@ -1164,40 +1261,68 @@ pub(crate) fn sync_with_policy(
         git_ok(&directory, &["fetch", "--quiet", "origin", &branch])?;
         verify_library_tree(&directory, "FETCH_HEAD", primary)?;
         let fetched_revision = git_ok(&directory, &["rev-parse", "FETCH_HEAD"])?;
-        let rebase = git(&directory, &["rebase", "--quiet", "FETCH_HEAD"])?;
+        // Combine and validate the result in a private staging worktree. The
+        // live library changes only by moving to an already
+        // validated commit, which Git refuses rather than overwrite an edit
+        // saved meanwhile; it is never hard-reset.
+        let staging = SyncStaging::create(&directory, &before)?;
+        // FETCH_HEAD is per worktree; rebase onto the fetched object itself.
+        let rebase = git(staging.path(), &["rebase", "--quiet", &fetched_revision])?;
         if !rebase.status.success() {
-            let _ = git(&directory, &["rebase", "--abort"]);
-            restrict_library_permissions(&directory, primary);
+            let _ = git(staging.path(), &["rebase", "--abort"]);
             bail!(
                 "the remote library conflicts with local changes; your local library is unchanged. \
                  Resolve it with git in {}",
                 directory.display()
             );
         }
-        report.pulled = true;
-        restrict_library_permissions(&directory, primary);
-        if let Err(error) = validate_library(config_path)
-            .and_then(|()| validate_library_executable_policy(config_path, allow_executable))
+        restrict_library_permissions(staging.path(), primary);
+        let staged_config = staging.path().join(primary);
+        if let Err(error) = validate_library(&staged_config)
+            .and_then(|()| validate_library_executable_policy(&staged_config, allow_executable))
+            .and_then(|()| {
+                match (
+                    layers_load(config_path, Some(staging.path())),
+                    &existing_layer_error,
+                ) {
+                    (Ok(()), _) => Ok(()),
+                    (Err(error), Some(existing)) if format!("{error:#}") == *existing => Ok(()),
+                    (Err(error), _) => Err(error),
+                }
+            })
         {
-            // Never leave the daemon a broken library: restore the local one.
-            git_ok(&directory, &["reset", "--quiet", "--hard", &before])?;
-            // The reset rewrites files with the umask; keep them loadable.
-            restrict_library_permissions(&directory, primary);
-            bail!("remote changes would make the {error:#}; kept the local library");
+            bail!("remote changes were refused ({error:#}); kept the local library");
         }
-        if allow_executable {
+        if allow_executable && has_executable_content(&staged_config)? {
             // Approval is tied to the exact fetched object, never merely to a
             // branch name that can move between review and synchronization.
-            let executable_present = has_executable_content(config_path)?;
-            if executable_present {
-                if let Err(error) = validate_approved_revision(approved_revision, &fetched_revision)
-                {
-                    git_ok(&directory, &["reset", "--quiet", "--hard", &before])?;
-                    restrict_library_permissions(&directory, primary);
-                    bail!("remote executable approval failed: {error:#}; kept the local library");
-                }
+            if let Err(error) = validate_approved_revision(approved_revision, &fetched_revision) {
+                bail!("remote executable approval failed: {error:#}; kept the local library");
             }
         }
+        let validated = git_ok(staging.path(), &["rev-parse", "HEAD"])?;
+        drop(staging);
+        // `reset --keep` moves the branch to the validated commit (local
+        // commits rebased onto the remote) and updates only paths that
+        // differ; it aborts without touching anything if one of those has
+        // an uncommitted edit, unlike `reset --hard`.
+        let unmoved = git_ok(&directory, &["rev-parse", "HEAD"])? == before;
+        let advance = if unmoved {
+            Some(git(
+                &directory,
+                &["reset", "--quiet", "--keep", &validated],
+            )?)
+        } else {
+            None
+        };
+        if !advance.is_some_and(|output| output.status.success()) {
+            bail!(
+                "the local library changed while syncing; nothing was pulled and your edits are \
+                 unchanged. Run the sync again"
+            );
+        }
+        report.pulled = true;
+        restrict_library_permissions(&directory, primary);
     }
     verify_outgoing_paths(
         &directory,
@@ -1887,6 +2012,150 @@ mod tests {
 
         assert!(report.pulled && report.pushed);
         assert!(directory.join("snippets.d/team.toml").is_file());
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    /// Sync validates only the files it tracks. A remote change that makes
+    /// the default library fail to load with its other layers (an installed
+    /// pack, organization snippets) is undone like any invalid change.
+    #[test]
+    fn remote_changes_that_break_other_layers_are_not_kept() {
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+        push_from_another_clone(
+            &remote_url,
+            &[(
+                "snippets.d/team.toml",
+                "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n",
+                false,
+            )],
+        );
+        // Stands in for an installed pack that already defines `;team`.
+        let team = directory.join("snippets.d/team.toml");
+        let candidate_checked = std::cell::Cell::new(false);
+        let pack_has_team = |_: &Path, staged: Option<&Path>| {
+            let root = staged.unwrap_or(&directory);
+            candidate_checked.set(candidate_checked.get() || staged.is_some());
+            if root.join("snippets.d/team.toml").exists() {
+                bail!("library fail to load with its other layers: duplicate trigger")
+            }
+            Ok(())
+        };
+
+        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team)
+            .expect_err("a clash with another layer is refused");
+
+        assert!(format!("{error:#}").contains("kept the local library"));
+        assert!(
+            candidate_checked.get(),
+            "the staged result was never checked"
+        );
+        assert!(!team.exists());
+        assert_no_staging_left(&directory);
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    fn assert_no_staging_left(directory: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(directory.join(".git"))
+            .expect("read .git")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("wayexpand-sync-staging"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
+        let worktrees = git_ok(directory, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+    }
+
+    /// WX-1228-04: a rejected pull never rewrites the live library. An
+    /// edit saved while the sync validates (uncommitted, so a hard reset
+    /// would have destroyed it) survives, byte for byte.
+    #[test]
+    fn a_rejected_pull_keeps_an_edit_saved_during_the_sync() {
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+        push_from_another_clone(
+            &remote_url,
+            &[(
+                "snippets.d/team.toml",
+                "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n",
+                false,
+            )],
+        );
+        let edited = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"saved during sync\"\n";
+        let reject_and_edit = |_: &Path, staged: Option<&Path>| {
+            if staged.is_some() {
+                // The editor saves while the staged result is checked.
+                std::fs::write(&config_path, edited).unwrap();
+                bail!("library fail to load with its other layers: duplicate trigger")
+            }
+            Ok(())
+        };
+
+        let error = sync_with_layer_check(&config_path, false, None, &reject_and_edit)
+            .expect_err("the pull is refused");
+
+        assert!(
+            format!("{error:#}").contains("kept the local library"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), edited);
+        assert!(!directory.join("snippets.d/team.toml").exists());
+        assert_no_staging_left(&directory);
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    /// An accepted pull meets an edit saved meanwhile to a file it changes:
+    /// Git refuses the fast-forward, so the edit survives and nothing is
+    /// pulled; the next sync commits the edit and combines both.
+    #[test]
+    fn an_accepted_pull_does_not_overwrite_an_edit_saved_during_the_sync() {
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+        push_from_another_clone(
+            &remote_url,
+            &[(
+                "snippets.d/team.toml",
+                "[[expansion]]\ntrigger = \";team\"\nreplacement = \"remote\"\n",
+                false,
+            )],
+        );
+        let team = directory.join("snippets.d/team.toml");
+        let local = "[[expansion]]\ntrigger = \";team2\"\nreplacement = \"local\"\n";
+        let edit_meanwhile = |_: &Path, staged: Option<&Path>| {
+            if staged.is_some() {
+                std::fs::create_dir_all(team.parent().unwrap()).unwrap();
+                std::fs::write(&team, local).unwrap();
+            }
+            Ok(())
+        };
+
+        let error = sync_with_layer_check(&config_path, false, None, &edit_meanwhile)
+            .expect_err("the fast-forward is refused");
+
+        assert!(
+            format!("{error:#}").contains("changed while syncing"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&team).unwrap(), local);
+        assert_no_staging_left(&directory);
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
     }
