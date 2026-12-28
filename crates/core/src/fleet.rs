@@ -109,6 +109,71 @@ impl FleetError {
 /// Bound discovery before any fleet source is parsed. This includes signed
 /// pack metadata and review fixtures because they participate in trust
 /// decisions and are read during pack verification.
+/// Point the layer `label` (`pack:<name>`) at `candidate`, or add it in
+/// discovery (name) order among the named packs when it is not installed.
+fn substitute_pack_source(sources: &mut Vec<(PathBuf, String)>, label: &str, candidate: &Path) {
+    if let Some(entry) = sources.iter_mut().find(|(_, layer)| layer == label) {
+        entry.0 = candidate.to_path_buf();
+        return;
+    }
+    let at = sources
+        .iter()
+        .position(|(_, layer)| {
+            layer.starts_with("pack:") && layer != "pack:root" && layer.as_str() > label
+        })
+        .unwrap_or(sources.len());
+    sources.insert(at, (candidate.to_path_buf(), label.to_owned()));
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    fn sources() -> Vec<(PathBuf, String)> {
+        [
+            "organization",
+            "user",
+            "pack:root",
+            "pack:alpha",
+            "pack:gamma",
+        ]
+        .into_iter()
+        .map(|layer| (PathBuf::from(format!("/{layer}")), layer.to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn an_installed_pack_is_replaced_by_its_candidate() {
+        let mut sources = sources();
+        substitute_pack_source(&mut sources, "pack:alpha", Path::new("/staged"));
+        assert_eq!(sources.len(), 5);
+        assert_eq!(
+            sources[3],
+            (PathBuf::from("/staged"), "pack:alpha".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_new_pack_is_added_in_name_order() {
+        let mut sources = sources();
+        substitute_pack_source(&mut sources, "pack:beta", Path::new("/staged"));
+        let layers: Vec<&str> = sources.iter().map(|(_, layer)| layer.as_str()).collect();
+        assert_eq!(
+            layers,
+            [
+                "organization",
+                "user",
+                "pack:root",
+                "pack:alpha",
+                "pack:beta",
+                "pack:gamma"
+            ]
+        );
+        substitute_pack_source(&mut sources, "pack:zeta", Path::new("/z"));
+        assert_eq!(sources.last().unwrap().1, "pack:zeta");
+    }
+}
+
 fn preflight_sources(
     sources: &[(PathBuf, String)],
     policy: &OrganizationPolicy,
@@ -742,18 +807,61 @@ impl FleetConfig {
         )
     }
 
+    /// Load the standard layered library exactly as
+    /// [`Self::load_standard_with_base_source_and_policy`] does, but with the
+    /// installed pack `name` replaced by the directory `candidate` (or, when
+    /// no such pack is installed, with `candidate` added as pack `name`).
+    ///
+    /// This is how an installer validates the effective library a pack
+    /// would produce *before* activating it, so an invalid pack is never
+    /// visible to the daemon or the IBus engine.
+    pub fn load_standard_with_pack_candidate(
+        base: Config,
+        base_source: &str,
+        policy: &OrganizationPolicy,
+        name: &str,
+        candidate: &Path,
+    ) -> Result<Self, FleetError> {
+        let fields = setting_fields_from_source(base_source);
+        let label = format!("pack:{name}");
+        Self::load_standard_with_edited_sources(
+            base,
+            fields,
+            policy,
+            Some(base_source.len() as u64),
+            |sources| substitute_pack_source(sources, &label, candidate),
+        )
+    }
+
     fn load_standard_with_base_fields_and_policy(
         base: Config,
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
+        Self::load_standard_with_edited_sources(
+            base,
+            base_fields,
+            policy,
+            base_source_bytes,
+            |_| {},
+        )
+    }
+
+    fn load_standard_with_edited_sources(
+        base: Config,
+        base_fields: BTreeSet<String>,
+        policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
+        edit_sources: impl FnOnce(&mut Vec<(PathBuf, String)>),
+    ) -> Result<Self, FleetError> {
         let mut budget = if base_source_bytes.is_some() {
             DiscoveryBudget::with_base_file()
         } else {
             DiscoveryBudget::default()
         };
-        let sources = standard_layer_dirs_with_budget(&mut budget)?;
+        let mut sources = standard_layer_dirs_with_budget(&mut budget)?;
+        edit_sources(&mut sources);
         let fleet = Self::load_sources_with_budget(sources, policy, base_source_bytes, budget)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
