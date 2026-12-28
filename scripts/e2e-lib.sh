@@ -49,8 +49,15 @@ e2e_validate_results() {
         # Without the plan there is nothing to check the results against.
         v_problem='the session recorded no planned scenarios'
     else
-        v_mismatch=$(awk '
+        # A line whose outcome is not pass, fail or unverified, or that has
+        # no name, is malformed: the runners would count it as unverified.
+        # If awk itself fails, its empty output must not read as a match.
+        if v_mismatch=$(awk '
             FNR == NR { if (!($0 in want)) order[++n] = $0; want[$0]++; next }
+            $1 !~ /^(pass|fail|unverified)$/ || $2 == "" {
+                printf "malformed result line %d ", FNR
+                next
+            }
             { got[$2]++ }
             END {
                 for (i = 1; i <= n; i++) {
@@ -58,8 +65,11 @@ e2e_validate_results() {
                     if (got[name] != want[name])
                         printf "%s (%d result(s), expected %d) ", name, got[name], want[name]
                 }
-            }' "$v_results.expected" "$v_results")
-        [ -z "$v_mismatch" ] || v_problem="scenario results do not match the scenarios run: $v_mismatch"
+            }' "$v_results.expected" "$v_results"); then
+            [ -z "$v_mismatch" ] || v_problem="scenario results do not match the scenarios run: $v_mismatch"
+        else
+            v_problem='the scenario results could not be checked (awk failed)'
+        fi
     fi
     [ -n "$v_problem" ] || return 0
     printf 'error: incomplete run: %s\n' "$v_problem" >&2
@@ -92,6 +102,8 @@ e2e_require_scenarios() {
         printf 'error: required-scenario manifest %s is missing\n' "$r_manifest" >&2
         return 2
     fi
+    # If awk fails (for example on an unreadable plan), its empty output
+    # must not read as "nothing missing".
     r_missing=$(awk -v suite="$r_suite" '
         FNR == NR {
             if ($0 ~ /^[[:space:]]*(#|$)/) next
@@ -103,7 +115,10 @@ e2e_require_scenarios() {
             if (!listed) { print "NO-ENTRIES"; exit }
             for (i = 1; i <= n; i++)
                 if (!(required[i] in planned)) printf "%s ", required[i]
-        }' "$r_manifest" "$r_results.expected")
+        }' "$r_manifest" "$r_results.expected") || {
+        printf 'error: required scenarios for suite %s could not be checked (awk failed)\n' "$r_suite" >&2
+        return 2
+    }
     case "$r_missing" in
         '') return 0 ;;
         NO-ENTRIES)

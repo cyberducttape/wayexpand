@@ -108,6 +108,23 @@ printf '%s\n' 'pass first ok' >"$partial/results.txt"
     rm "$partial/results.txt.expected"
     if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
     grep -F 'recorded no planned scenarios' "$partial/err" >/dev/null
+    # A malformed outcome (counted as unverified by the runners) or a line
+    # with no scenario name is rejected, not matched.
+    printf '%s\n' first second >"$partial/results.txt.expected"
+    printf '%s\n' 'pass first ok' 'PASS second ok' >"$partial/results.txt"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'malformed result line 2' "$partial/err" >/dev/null
+    printf '%s\n' 'pass first ok' 'pass second ok' 'pass' >"$partial/results.txt"
+    if e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'malformed result line 3' "$partial/err" >/dev/null
+    # If awk fails, its empty output must not read as a clean match.
+    printf '%s\n' 'pass first ok' 'pass second ok' >"$partial/results.txt"
+    e2e_validate_results "$partial/results.txt" 0 /dev/null
+    mkdir -p "$partial/broken-awk"
+    printf '#!/bin/sh\nexit 3\n' >"$partial/broken-awk/awk"
+    chmod +x "$partial/broken-awk/awk"
+    if PATH="$partial/broken-awk:$PATH" e2e_validate_results "$partial/results.txt" 0 /dev/null 2>"$partial/err"; then exit 1; fi
+    grep -F 'could not be checked (awk failed)' "$partial/err" >/dev/null
 )
 printf '%s\n' 'e2e runners reject sessions that end before every scenario reports'
 
@@ -136,6 +153,13 @@ printf '%s\n' '# suite scenario' 'demo-stdin first' 'demo-stdin second' 'other-s
     grep -F 'lists no required scenarios for suite new-suite' "$required/err" >/dev/null
     if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/absent.txt" 2>"$required/err"; then exit 1; fi
     grep -F 'is missing' "$required/err" >/dev/null
+    # A missing plan, or awk failing, must not read as "nothing missing".
+    printf '%s\n' first second >"$required/results.txt.expected"
+    e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt"
+    if PATH="$partial/broken-awk:$PATH" e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
+    grep -F 'could not be checked (awk failed)' "$required/err" >/dev/null
+    rm "$required/results.txt.expected"
+    if e2e_require_scenarios "$required/results.txt" demo-stdin "$required/manifest.txt" 2>"$required/err"; then exit 1; fi
 )
 # Each runner checks its suite on a full default source-build run, and the
 # suites it can name are listed in the real manifest.
