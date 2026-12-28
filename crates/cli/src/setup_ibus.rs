@@ -2919,7 +2919,9 @@ pub(crate) fn configure_evdev_apps_only(
     }
     require_evdev_consent("wayexpand setup --backend evdev --evdev-apps")?;
 
-    let active_config = Config::load(default_config_path())?;
+    let config_path = default_config_path();
+    let active_config =
+        Config::load(&config_path).map_err(|error| config_load_error(&config_path, error))?;
     if active_config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {
         bail!("WX-POLICY-001: evdev matching is disabled while compatibility_mode = \"off\". Review the raw-input and non-atomic replacement risks, then explicitly choose a supported compatibility mode in Settings > Engine or [settings] before retrying `wayexpand setup --backend evdev --evdev-apps`.");
     }
@@ -3015,7 +3017,9 @@ pub(crate) fn configure_evdev_output_backend(output_backend: Option<&str>) -> Re
     if !marker.exists() {
         bail!("uinput output still requires explicit consent to global raw-keyboard capture. Review docs/BACKENDS_SENSITIVE_FIELDS.md, create the consent marker with the instructions from `wayexpand setup --backend evdev`, then retry.");
     }
-    let config = Config::load(default_config_path())?;
+    let config_path = default_config_path();
+    let config =
+        Config::load(&config_path).map_err(|error| config_load_error(&config_path, error))?;
     if config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {
         bail!("uinput output requires an explicitly enabled compatibility mode; automatic replacement remains off");
     }
