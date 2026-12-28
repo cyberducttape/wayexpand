@@ -340,6 +340,33 @@ fn import_merge_skips_snippets_that_include_a_conflicting_trigger() {
     assert_eq!(triggers, [";addr", ";ok"]);
 }
 
+/// Replacing the library replaces snippets only; the import's default
+/// settings, empty hotkeys and empty organization policy must not wipe the
+/// user's.
+#[test]
+fn replacing_the_library_keeps_settings_hotkeys_and_policy() {
+    let current = Config::parse(
+        "[settings]\nmax_buffer_chars = 2048\n\n\
+         [organization]\ndisable_title_matching = true\n\n\
+         [[hotkey]]\nchord = \"Ctrl+Alt+P\"\ncommand = { program = \"/usr/bin/true\" }\n\n\
+         [[expansion]]\ntrigger=';old'\nreplacement='old'\n",
+    )
+    .unwrap();
+    let imported = Config {
+        expansion: vec![import_expansion(";new", "new")],
+        hotkey: Vec::new(),
+        settings: wayexpand_core::Settings::default(),
+        organization: wayexpand_core::OrganizationPolicy::default(),
+    };
+
+    let replaced = import::replace_library_with_imported(&current, &imported);
+    assert_eq!(replaced.expansion.len(), 1);
+    assert_eq!(replaced.expansion[0].trigger, ";new");
+    assert_eq!(replaced.settings, current.settings);
+    assert_eq!(replaced.hotkey, current.hotkey);
+    assert_eq!(replaced.organization, current.organization);
+}
+
 fn draft() -> Draft {
     Draft {
         group: String::new(),
