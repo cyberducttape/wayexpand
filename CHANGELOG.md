@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal paste no longer reports a delivered expansion as "may have
+  partially applied" when the terminal reads the clipboard before the
+  post-dispatch barrier. A dispatch-window read now counts as the paste
+  only when the clipboard manager already declined the offer (it read
+  KDE's secret hint, and no text, before the paste key) and no other read
+  came first; every other case stays unattributed.
 - `wayexpand sync` combines and validates pulled changes in a private
   staging worktree and moves the live library only to an already validated
   commit, with `git reset --keep`, which refuses rather than overwrite an

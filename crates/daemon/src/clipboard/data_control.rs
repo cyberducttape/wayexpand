@@ -672,6 +672,10 @@ struct PasteDeliveryState {
     before_shortcut_transfer: bool,
     dispatch_window_transfer: bool,
     ambiguous_transfer: bool,
+    /// A reader completed the secret-hint request before the paste key and
+    /// no text was read before it: a clipboard manager looked at this offer
+    /// and declined it, as KDE's password-manager hint asks.
+    secret_hint_screened: bool,
     served_at: Option<Instant>,
 }
 
@@ -695,6 +699,28 @@ impl PasteDeliveryState {
         self.dispatched = true;
     }
 
+    /// Record a complete secret-hint read. Only one before the paste key
+    /// counts: it is a clipboard manager deciding about the offer.
+    fn note_secret_hint_read(&mut self, dispatch_phase: PasteDispatchPhase) {
+        if dispatch_phase == PasteDispatchPhase::BeforeDispatch {
+            self.secret_hint_screened = true;
+        }
+    }
+
+    /// A text read during the dispatch window is attributable to the paste
+    /// only when the clipboard manager already declined the offer (it read
+    /// the secret hint, and no text, before the paste key) and nothing else
+    /// has read or half-read the text since. Fast targets such as Konsole
+    /// request the text before the post-dispatch barrier completes, so
+    /// without this their genuine paste is reported as unattributable.
+    fn screened_dispatch_window_read(&self) -> bool {
+        self.secret_hint_screened
+            && !self.before_shortcut_transfer
+            && !self.dispatch_window_transfer
+            && !self.ambiguous_transfer
+            && self.served_at.is_none()
+    }
+
     fn note_complete_text_transfer(
         &mut self,
         at: Instant,
@@ -712,6 +738,12 @@ impl PasteDeliveryState {
                 self.served_at = Some(at);
                 TransferAttribution::AfterBarrier
             }
+            PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling
+                if self.screened_dispatch_window_read() =>
+            {
+                self.served_at = Some(at);
+                TransferAttribution::ScreenedDispatchWindow
+            }
             PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling => {
                 self.dispatch_window_transfer = true;
                 TransferAttribution::DispatchWindow
@@ -724,9 +756,14 @@ impl PasteDeliveryState {
         self.dispatched && dispatch_phase == PasteDispatchPhase::AfterDispatch
     }
 
+    /// The grace period runs only once the post-dispatch barrier completed:
+    /// a screened dispatch-window read must not end the session (and restore
+    /// the previous clipboard) before the paste shortcut is acknowledged.
     fn grace_elapsed(&self, now: Instant) -> bool {
-        self.served_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= PASTE_GRACE)
+        self.dispatched
+            && self
+                .served_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= PASTE_GRACE)
     }
 
     fn dispatch_window_unconfirmed(&self) -> bool {
@@ -739,6 +776,9 @@ enum TransferAttribution {
     Unrelated,
     BeforeShortcut,
     DispatchWindow,
+    /// A dispatch-window read after the clipboard manager declined the
+    /// offer: the only remaining reader is the paste target.
+    ScreenedDispatchWindow,
     AfterBarrier,
 }
 
@@ -1314,7 +1354,11 @@ pub(super) fn paste_session(
                         transfer = ?transfer,
                         "clipboard offer response completed"
                     );
-                    if mime_type != SECRET_HINT_TYPE {
+                    if mime_type == SECRET_HINT_TYPE {
+                        if matches!(transfer, ClipboardTransfer::Complete { .. }) {
+                            delivery.note_secret_hint_read(dispatch_phase);
+                        }
+                    } else {
                         match transfer {
                             ClipboardTransfer::Complete { .. } => {
                                 let attribution = delivery
@@ -1331,14 +1375,19 @@ pub(super) fn paste_session(
                                 let timing = match attribution {
                                     TransferAttribution::BeforeShortcut
                                     | TransferAttribution::Unrelated => None,
-                                    TransferAttribution::DispatchWindow => {
+                                    TransferAttribution::DispatchWindow
+                                    | TransferAttribution::ScreenedDispatchWindow => {
                                         Some(TransferTiming::DispatchWindow)
                                     }
                                     TransferAttribution::AfterBarrier => {
                                         Some(TransferTiming::AfterBarrier)
                                     }
                                 };
-                                let reportable = attribution == TransferAttribution::AfterBarrier;
+                                let reportable = matches!(
+                                    attribution,
+                                    TransferAttribution::AfterBarrier
+                                        | TransferAttribution::ScreenedDispatchWindow
+                                );
                                 if let Some(timing) = timing.filter(|_| reportable) {
                                     let _ = events.send(PasteEvent::Served(timing));
                                 }
@@ -2183,6 +2232,82 @@ mod tests {
         assert!(!after_barrier_delivery
             .grace_elapsed(later_read_at + PASTE_GRACE - Duration::from_millis(1)));
         assert!(after_barrier_delivery.grace_elapsed(later_read_at + PASTE_GRACE));
+    }
+
+    /// KDE's clipboard manager reads the secret hint, sees "secret" and
+    /// skips the text, all before the paste key; Konsole then reads the
+    /// text before the post-dispatch barrier completes (traced on Plasma
+    /// 6.6). That single read is the paste, not an unattributable one.
+    #[test]
+    fn a_dispatch_window_read_after_the_manager_declined_the_offer_is_the_paste() {
+        let start = Instant::now();
+        for phase in [
+            PasteDispatchPhase::Dispatching,
+            PasteDispatchPhase::Settling,
+        ] {
+            let mut delivery = PasteDeliveryState::default();
+            delivery.note_secret_hint_read(PasteDispatchPhase::BeforeDispatch);
+            let read_at = start + Duration::from_millis(30);
+            assert_eq!(
+                delivery.note_complete_text_transfer(read_at, phase),
+                TransferAttribution::ScreenedDispatchWindow
+            );
+            assert_eq!(delivery.served_at, Some(read_at));
+            assert!(!delivery.dispatch_window_unconfirmed());
+            // Grace starts only once the barrier has completed.
+            assert!(!delivery.grace_elapsed(read_at + PASTE_GRACE * 2));
+            delivery.note_dispatch();
+            assert!(delivery.grace_elapsed(read_at + PASTE_GRACE));
+            // A second representation read in the window is not attributed
+            // again, and does not undo the first attribution.
+            assert_eq!(
+                delivery.note_complete_text_transfer(read_at, phase),
+                TransferAttribution::DispatchWindow
+            );
+            assert!(!delivery.dispatch_window_unconfirmed());
+        }
+    }
+
+    /// Without the manager's evidence, the window stays unattributable.
+    #[test]
+    fn a_dispatch_window_read_stays_unattributed_without_the_screening_evidence() {
+        let at = Instant::now();
+        // No hint read at all (no hint-aware manager, or none reacted).
+        let mut delivery = PasteDeliveryState::default();
+        assert_eq!(
+            delivery.note_complete_text_transfer(at, PasteDispatchPhase::Settling),
+            TransferAttribution::DispatchWindow
+        );
+        assert!(delivery.dispatch_window_unconfirmed());
+
+        // The hint was read only after the paste key: not a manager's
+        // decision before the paste.
+        let mut delivery = PasteDeliveryState::default();
+        delivery.note_secret_hint_read(PasteDispatchPhase::Dispatching);
+        assert_eq!(
+            delivery.note_complete_text_transfer(at, PasteDispatchPhase::Settling),
+            TransferAttribution::DispatchWindow
+        );
+
+        // Someone also read the text before the paste key: a manager that
+        // ignores the hint exists, so a window read may be it again.
+        let mut delivery = PasteDeliveryState::default();
+        delivery.note_secret_hint_read(PasteDispatchPhase::BeforeDispatch);
+        delivery.note_complete_text_transfer(at, PasteDispatchPhase::BeforeDispatch);
+        assert_eq!(
+            delivery.note_complete_text_transfer(at, PasteDispatchPhase::Settling),
+            TransferAttribution::DispatchWindow
+        );
+        assert!(delivery.dispatch_window_unconfirmed());
+
+        // An incomplete read in the window came first: ambiguous.
+        let mut delivery = PasteDeliveryState::default();
+        delivery.note_secret_hint_read(PasteDispatchPhase::BeforeDispatch);
+        delivery.ambiguous_transfer = true;
+        assert_eq!(
+            delivery.note_complete_text_transfer(at, PasteDispatchPhase::Dispatching),
+            TransferAttribution::DispatchWindow
+        );
     }
 
     #[test]
