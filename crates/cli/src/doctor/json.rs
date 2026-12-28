@@ -683,10 +683,11 @@ fn config_watcher_report(daemon: &serde_json::Value) -> serde_json::Value {
     let state = daemon["config_watcher"].as_str().unwrap_or("unknown");
     serde_json::json!({
         "state": state,
-        "degraded": state == "polling",
+        "degraded": matches!(state, "polling" | "partial"),
         "detail": match state {
             "active" => "Configuration edits are picked up immediately.",
             "starting" => "The daemon is installing the watcher for a newly selected snippet library.",
+            "partial" => "A configuration directory (such as a symlinked library's real directory or a fleet layer directory) could not be watched, for example with the inotify watch limit reached. Edits there are picked up within 60 seconds, or at once with `wayexpand reload`; the daemon tries again every 30 seconds.",
             "polling" => "No configuration file watcher could be started (for example, the inotify instance limit is exhausted). Edits are picked up within 60 seconds, or at once with `wayexpand reload`; the daemon tries to start a watcher again every 30 seconds.",
             _ => "The daemon did not report whether configuration edits are watched.",
         },
@@ -710,6 +711,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("wayexpand reload"));
+        let partial = config_watcher_report(&serde_json::json!({"config_watcher": "partial"}));
+        assert_eq!(partial["degraded"], true);
+        assert!(partial["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not be watched"));
         let active = config_watcher_report(&serde_json::json!({"config_watcher": "active"}));
         assert_eq!(active["degraded"], false);
         let missing = config_watcher_report(&serde_json::Value::Null);

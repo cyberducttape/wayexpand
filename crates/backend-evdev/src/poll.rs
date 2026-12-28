@@ -326,6 +326,9 @@ impl EvdevSource {
         if added > 0 && self.layout_provider.has_device_specific_snapshots() {
             self.update_device_layout_availability();
         }
+        if added > 0 {
+            self.seed_locks_from_connected_keyboards();
+        }
         added
     }
 
