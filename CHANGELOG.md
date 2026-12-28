@@ -33,7 +33,9 @@ All notable changes to WayExpand are documented here.
   state, before the next key press. The comparison waits half a second after
   a lock key that state tracked itself, because that key's LED update may
   still be coming, and it catches up afterwards. Keyboards with their own
-  layout state (Sway) wait for their own lock keys only. A Caps Lock or
+  layout state (Sway) wait for their own lock keys only, each lock waits
+  on its own, an LED write from before a newer lock key is discarded, and
+  key repeats are reconciled like presses. A Caps Lock or
   Num Lock LED that the keymap uses for something else, such as the layout
   group with `grp_led:caps`, is ignored.
 - `wayexpand why` and the GUI's next step now share one diagnosis of the

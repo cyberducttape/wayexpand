@@ -2209,3 +2209,56 @@ fn another_keyboards_lock_key_does_not_hold_back_this_keyboards_led() {
     let events = typed_at(&mut source, 0, 30, S(101) + MS(60));
     assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
 }
+
+/// Missing LED echo: Caps Lock pressed twice, and only the first press's
+/// LED write arrives. That write described a state the second press
+/// changed, so it is discarded; the tracked state (off) stands.
+#[test]
+fn an_led_write_from_before_a_newer_lock_key_is_not_evidence() {
+    let mut source = clocked_source("us", None);
+    clock(S(100));
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    clock(S(100) + MS(50));
+    press_release(&mut source, 0, 58);
+    // The second press's echo (off) never arrives.
+    let events = typed_at(&mut source, 0, 30, S(102));
+    assert!(events.contains(&InputEvent::TextChar('a')), "{events:?}");
+    assert!(!events.contains(&InputEvent::Reset), "{events:?}");
+}
+
+/// Interleaved locks: a Caps Lock key does not hold back a Num Lock change
+/// made elsewhere right after it.
+#[test]
+fn a_caps_lock_key_does_not_hold_back_num_lock() {
+    let mut source = clocked_source("us", None);
+    typed_at(&mut source, 0, 30, S(100));
+    led_on(&mut source, 0, LED_NUML, false);
+    typed_at(&mut source, 0, 30, S(101));
+    clock(S(102));
+    press_release(&mut source, 0, 58);
+    led_on(&mut source, 0, LED_CAPSL, true);
+    led_on(&mut source, 0, LED_NUML, true);
+    let events = typed_at(&mut source, 0, 79, S(102) + MS(100));
+    assert!(events.contains(&InputEvent::TextChar('1')), "{events:?}");
+}
+
+/// Key repeats produce text like presses and are translated under the
+/// reconciled lock state.
+#[test]
+fn a_key_repeat_after_an_external_lock_change_uses_the_led() {
+    let mut source = clocked_source("us", None);
+    typed_at(&mut source, 0, 30, S(100));
+    clock(S(101));
+    source.take_pending_events();
+    source.translate_for_device(0, raw(evdev::EventType::KEY, 30, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('a')));
+    led_on(&mut source, 0, LED_CAPSL, true);
+    clock(S(101) + MS(600));
+    source.translate_for_device(0, raw(evdev::EventType::KEY, 30, 2));
+    let events = source.take_pending_events();
+    assert!(events.contains(&InputEvent::TextChar('A')), "{events:?}");
+    source.translate_for_device(0, raw(evdev::EventType::KEY, 30, 0));
+}

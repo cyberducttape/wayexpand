@@ -48,6 +48,9 @@ impl EvdevSource {
                     self.layout_unavailable_key_events_total.saturating_add(1);
                 return;
             }
+            // A repeat produces text like a press, so it is translated under
+            // the same reconciled lock state.
+            self.reconcile_lock_leds(device_index);
             let action = if device_specific {
                 self.device_layout_states
                     .get(device_index)
@@ -151,23 +154,61 @@ impl EvdevSource {
         Some(state.serialize_mods(StateComponent::MODS_LOCKED))
     }
 
-    /// Remember when a key last changed a lock of the state that translated
-    /// it, so the LED update the compositor makes for it is not mistaken
-    /// for an external change.
+    /// Remember which locks a key changed in the state that translated it,
+    /// and when. An LED value recorded before that change is no longer
+    /// evidence of anything (it described the state the key just changed),
+    /// so it is discarded; and the compositor's LED write for the change
+    /// itself is held back for [`LOCK_LED_SETTLE`] so it is not mistaken
+    /// for an external change. Each lock is tracked on its own: Caps Lock
+    /// never holds back Num Lock.
     fn note_lock_change(
         &mut self,
         device_index: usize,
         before: Option<u32>,
         _event: &evdev::InputEvent,
     ) {
-        if before == self.locked_mods(device_index) {
+        let after = self.locked_mods(device_index);
+        let (Some(before), Some(after)) = (before, after) else {
+            return;
+        };
+        let changed = before ^ after;
+        if changed == 0 {
             return;
         }
+        let bits = self.lock_bits(device_index);
         let now = (self.boottime_now)();
         if let Some(watch) = self.lock_watch_mut(device_index) {
-            // Without a clock, no LED is applied at all (see reconcile).
-            watch.last_change_ns = Some(now.unwrap_or(u64::MAX));
+            for (slot, bit) in bits.into_iter().enumerate() {
+                if bit.is_some_and(|bit| changed & bit != 0) {
+                    watch.leds[slot] = None;
+                    // Without a clock, no LED is applied at all (see reconcile).
+                    watch.last_change_ns[slot] = Some(now.unwrap_or(u64::MAX));
+                }
+            }
         }
+    }
+
+    /// The Lock and Mod2 modifier bits of the state translating
+    /// `device_index`'s keys, in [`LockWatch`] slot order.
+    fn lock_bits(&self, device_index: usize) -> [Option<u32>; 2] {
+        let state = if self.layout_provider.has_device_specific_snapshots() {
+            match self
+                .device_layout_states
+                .get(device_index)
+                .and_then(|layout| layout.state.as_ref())
+            {
+                Some(state) => state,
+                None => return [None, None],
+            }
+        } else {
+            &self.state
+        };
+        LOCKS.map(|(_, modifier)| {
+            state
+                .get_keymap()
+                .mod_get_index(modifier)
+                .and_then(|index| 1u32.checked_shl(index as u32))
+        })
     }
 
     /// The lock watch of the state that translates `device_index`'s keys.
@@ -238,12 +279,9 @@ impl EvdevSource {
         let Some(watch) = self.lock_watch_mut(device_index).copied() else {
             return;
         };
-        if watch
-            .last_change_ns
-            .is_some_and(|last| now < last.saturating_add(settle))
-        {
-            return;
-        }
+        let settled = |slot: usize| {
+            watch.last_change_ns[slot].is_none_or(|last| now >= last.saturating_add(settle))
+        };
         let state = if device_specific {
             match self
                 .device_layout_states
@@ -257,8 +295,8 @@ impl EvdevSource {
             &mut self.state
         };
         let mut corrected = false;
-        for (slot, indicator, modifier) in [(0, "Caps Lock", "Lock"), (1, "Num Lock", "Mod2")] {
-            let Some(lit) = watch.leds[slot] else {
+        for (slot, (indicator, modifier)) in LOCKS.into_iter().enumerate() {
+            let Some(lit) = watch.leds[slot].filter(|_| settled(slot)) else {
                 continue;
             };
             let Some(locked) = lock_matching_indicator(state, indicator, modifier, lit) else {
@@ -549,9 +587,14 @@ pub(crate) struct SeededLocks {
 /// [`EvdevSource::reconcile_lock_leds`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LockWatch {
+    /// The latest LED write per lock seen since this state last changed
+    /// that lock itself; `None` when there is no such evidence.
     leds: [Option<bool>; 2],
-    last_change_ns: Option<u64>,
+    last_change_ns: [Option<u64>; 2],
 }
+
+/// The keymap indicator and modifier of each [`LockWatch`] slot.
+const LOCKS: [(&str, &str); 2] = [("Caps Lock", "Lock"), ("Num Lock", "Mod2")];
 
 /// The locked modifiers that make `indicator` show `lit`, if they differ
 /// from the current ones only in `modifier`: the indicator must follow that
