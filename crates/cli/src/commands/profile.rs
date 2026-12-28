@@ -118,7 +118,12 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
             Config::validate_library_files(&config_path)
-                .map_err(|error| config_error(format!("current library is invalid: {error}")))?;
+                .map_err(|error| {
+                    config_error(format!(
+                        "current library is invalid: {}",
+                        error.safe_summary()
+                    ))
+                })?;
             Config::save_atomic_text(&target, current.source()).map_err(|error| {
                 config_error(format!("could not save profile: {}", error.safe_summary()))
             })?;
