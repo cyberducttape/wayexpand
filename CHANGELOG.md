@@ -17,6 +17,12 @@ All notable changes to WayExpand are documented here.
   the same. A destination library that did not parse printed its
   offending line, and a merge that failed validation could quote
   template text.
+- `wayexpand import … --add` no longer adds an imported snippet that
+  includes (`{{snippet:...}}`) a trigger the library already defines
+  differently. The library's definition is kept, so the imported snippet
+  would have expanded the library's text instead of the text it was
+  imported with. It is now counted as a conflict, as is anything that
+  includes it.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

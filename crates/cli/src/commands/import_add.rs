@@ -113,6 +113,9 @@ fn merge_imported(
     }
 
     let mut added = Vec::new();
+    // Triggers whose imported definition was not added because the library
+    // already defines them differently.
+    let mut shadowed = std::collections::HashSet::new();
     for candidate in &imported.expansion {
         let candidate_triggers = candidate.effective_triggers();
         let mut matching_index: Option<usize> = None;
@@ -137,7 +140,10 @@ fn merge_imported(
             Some(existing) if same_expansion_content(existing, candidate) => {
                 stats.identical_duplicates += 1;
             }
-            Some(_) => stats.conflicts_kept += 1,
+            Some(_) => {
+                stats.conflicts_kept += 1;
+                shadowed.extend(candidate_triggers);
+            }
             None => {
                 let index = merged.expansion.len();
                 merged.expansion.push(candidate.clone());
@@ -153,7 +159,48 @@ fn merge_imported(
             }
         }
     }
+    // An added snippet that includes a shadowed trigger would expand the
+    // library's definition instead of the imported one. Leave it out as a
+    // conflict too; that can shadow what includes it, so repeat until stable.
+    loop {
+        let stranded: Vec<String> = added
+            .iter()
+            .filter(|expansion| includes_any(expansion, &shadowed))
+            .map(|expansion| expansion.id.clone())
+            .collect();
+        if stranded.is_empty() {
+            break;
+        }
+        for expansion in added
+            .iter()
+            .filter(|expansion| stranded.contains(&expansion.id))
+        {
+            shadowed.extend(expansion.effective_triggers());
+        }
+        added.retain(|expansion| !stranded.contains(&expansion.id));
+        let before = merged.expansion.len();
+        let kept = current.expansion.len();
+        let mut index = 0;
+        merged.expansion.retain(|expansion| {
+            let keep = index < kept || !stranded.contains(&expansion.id);
+            index += 1;
+            keep
+        });
+        let removed = before - merged.expansion.len();
+        stats.added -= removed;
+        stats.conflicts_kept += removed;
+    }
     (merged, stats, added)
+}
+
+/// Whether `expansion`'s replacement includes (`{{snippet:...}}`) any of
+/// `triggers`.
+fn includes_any(expansion: &ExpansionConfig, triggers: &std::collections::HashSet<String>) -> bool {
+    expansion.command.is_none()
+        && wayexpand_core::template_variables(&expansion.replacement)
+            .into_iter()
+            .filter_map(|name| name.strip_prefix("snippet:"))
+            .any(|trigger| triggers.contains(trigger.trim()))
 }
 
 fn same_expansion_content(left: &ExpansionConfig, right: &ExpansionConfig) -> bool {
@@ -277,6 +324,40 @@ mod tests {
         assert_eq!(merged.expansion.len(), 4);
         assert_eq!(merged.expansion[1].replacement, "old");
         assert_eq!(added.len(), 1);
+        merged.validate().unwrap();
+    }
+
+    /// An imported snippet that includes a trigger whose import was skipped
+    /// as a conflict would expand the library's text instead of the imported
+    /// text, so it is skipped too, along with anything that includes it.
+    #[test]
+    fn snippets_including_a_conflicting_trigger_are_skipped_too() {
+        let current = config("[[expansion]]\ntrigger=';addr'\nreplacement='old address'\n");
+        let imported = config(
+            "[[expansion]]\ntrigger=';addr'\nreplacement='new address'\n\n\
+             [[expansion]]\ntrigger=';sig'\nreplacement='Regards, {{snippet:;addr}}'\n\n\
+             [[expansion]]\ntrigger=';card'\nreplacement='{{snippet:;sig}} (card)'\n\n\
+             [[expansion]]\ntrigger=';ok'\nreplacement='fine'\n",
+        );
+
+        let (merged, stats, added) = merge_imported(&current, &imported);
+
+        let triggers: Vec<&str> = merged
+            .expansion
+            .iter()
+            .map(|expansion| expansion.trigger.as_str())
+            .collect();
+        assert_eq!(triggers, [";addr", ";ok"]);
+        assert_eq!(merged.expansion[0].replacement, "old address");
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            stats,
+            MergeStats {
+                added: 1,
+                identical_duplicates: 0,
+                conflicts_kept: 3,
+            }
+        );
         merged.validate().unwrap();
     }
 
