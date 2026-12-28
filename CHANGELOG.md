@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI quick-insert picker and the diagnostics library summary follow
+  the daemon's rule for snippet layers. With `WAYEXPAND_CONFIG` set, the
+  daemon serves that file alone, but the picker also offered snippets from
+  `snippets.d`, installed packs and organization layers.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste
