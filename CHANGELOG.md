@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand import ... --add` into the default library now skips imported
+  snippets whose trigger another layer (an installed pack, `snippets.d`, or
+  organization snippets) already uses, and reports them as conflicts. They
+  used to be added, and the daemon then failed to load the combined library.
 - CLI error messages no longer repeat a cause. Errors whose message
   already includes their cause (for example "could not parse Espanso
   YAML: …") printed that cause a second time.
