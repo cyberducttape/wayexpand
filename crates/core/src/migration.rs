@@ -515,6 +515,21 @@ fn import_espanso_file_with_limit(
         } else {
             (replacement, form_details)
         };
+        // The converter copies text outside the variables it maps as-is, so
+        // brace syntax Espanso reads differently (for example `{{{v}}`, a
+        // literal `{` before `{{v}}`) can produce a template WayExpand
+        // cannot parse. Leave out only that match; failing the whole file
+        // would blame template text the user never wrote.
+        if crate::CompiledTemplate::compile(&replacement).is_err() {
+            report.unsupported += 1;
+            report.unsupported_matches.push(EspansoUnsupportedMatch {
+                trigger,
+                reason: "the replacement uses brace syntax that has no safe automatic \
+                         conversion; convert it manually"
+                    .into(),
+            });
+            continue;
+        }
         let mut details = item
             .extra
             .keys()
@@ -790,43 +805,58 @@ fn drop_matches(
 }
 
 fn remove_unresolved_nested_matches(config: &mut Config, report: &mut EspansoImportReport) {
-    let mut includable = std::collections::HashSet::new();
-    for expansion in &config.expansion {
-        if crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty()) {
-            includable.insert(expansion.trigger.clone());
-            includable.extend(expansion.aliases.iter().cloned());
-        }
-    }
     let warned: std::collections::HashSet<_> = report
         .warnings
         .iter()
         .map(|warning| warning.trigger.clone())
         .collect();
-    let mut retained = Vec::with_capacity(config.expansion.len());
-    for expansion in config.expansion.drain(..) {
-        let missing = crate::template_variables(&expansion.replacement)
-            .into_iter()
-            .filter_map(|name| name.strip_prefix("snippet:"))
-            .map(str::trim)
-            .find(|trigger| !includable.contains(*trigger));
-        if let Some(trigger) = missing {
-            if warned.contains(&expansion.trigger) {
-                report.migrated_with_warnings = report.migrated_with_warnings.saturating_sub(1);
-            } else {
-                report.fully_migrated = report.fully_migrated.saturating_sub(1);
+    // Removing a match can strand a match that includes it, so repeat until
+    // a pass removes nothing. Each pass removes at least one match or ends.
+    loop {
+        let mut includable = std::collections::HashSet::new();
+        for expansion in &config.expansion {
+            // An included snippet must be static text without a cursor
+            // marker, or the template refuses to render it.
+            let has_cursor = crate::template_variables(&expansion.replacement)
+                .into_iter()
+                .any(|name| name.trim() == "cursor");
+            if !has_cursor
+                && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
+            {
+                includable.insert(expansion.trigger.clone());
+                includable.extend(expansion.aliases.iter().cloned());
             }
-            report.unsupported += 1;
-            report.unsupported_matches.push(EspansoUnsupportedMatch {
-                trigger: expansion.trigger,
-                reason: format!(
-                    "nested match references {trigger:?}, which was not imported as a static snippet"
-                ),
-            });
-        } else {
-            retained.push(expansion);
+        }
+        let before = config.expansion.len();
+        let mut retained = Vec::with_capacity(before);
+        for expansion in config.expansion.drain(..) {
+            let missing = crate::template_variables(&expansion.replacement)
+                .into_iter()
+                .filter_map(|name| name.strip_prefix("snippet:"))
+                .map(str::trim)
+                .find(|trigger| !includable.contains(*trigger));
+            if let Some(trigger) = missing {
+                if warned.contains(&expansion.trigger) {
+                    report.migrated_with_warnings = report.migrated_with_warnings.saturating_sub(1);
+                } else {
+                    report.fully_migrated = report.fully_migrated.saturating_sub(1);
+                }
+                report.unsupported += 1;
+                report.unsupported_matches.push(EspansoUnsupportedMatch {
+                    trigger: expansion.trigger,
+                    reason: format!(
+                        "nested match references {trigger:?}, which was not imported as a static snippet"
+                    ),
+                });
+            } else {
+                retained.push(expansion);
+            }
+        }
+        config.expansion = retained;
+        if config.expansion.len() == before {
+            break;
         }
     }
-    config.expansion = retained;
 }
 
 fn collect_espanso_match_files(
@@ -1296,6 +1326,79 @@ matches:
             .collect();
         left_out.sort_unstable();
         assert_eq!(left_out, [":emptychoice", ":emptyrandom", ":many"]);
+    }
+
+    /// A match the converter cannot express is left out on its own; the
+    /// rest of a valid Espanso file still imports.
+    #[test]
+    fn unconvertible_matches_are_left_out_without_failing_the_file() {
+        let imported = import_text(
+            "unconvertible",
+            r#"matches:
+  - trigger: ':braces'
+    replace: "\\frac{{{v}}}{2}"
+    vars:
+      - name: v
+        type: echo
+        params:
+          echo: "a"
+  - trigger: ':outer'
+    replace: "{{inner}}"
+    vars:
+      - name: inner
+        type: match
+        params:
+          trigger: ':middle'
+  - trigger: ':middle'
+    replace: "{{pick}}"
+    vars:
+      - name: pick
+        type: match
+        params:
+          trigger: ':form'
+  - trigger: ':form'
+    replace: "{{c}}"
+    vars:
+      - name: c
+        type: choice
+        params:
+          values: [a, b]
+  - trigger: ':withcursor'
+    replace: "{{sig}}"
+    vars:
+      - name: sig
+        type: match
+        params:
+          trigger: ':sig'
+  - trigger: ':sig'
+    replace: "Regards,$|$"
+  - trigger: ':ok'
+    replace: "fine"
+"#,
+        )
+        .unwrap();
+
+        let mut imported_triggers: Vec<&str> = imported
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| expansion.trigger.as_str())
+            .collect();
+        imported_triggers.sort_unstable();
+        assert_eq!(imported_triggers, [":form", ":ok", ":sig"]);
+        let mut left_out: Vec<&str> = imported
+            .report
+            .unsupported_matches
+            .iter()
+            .map(|unsupported| unsupported.trigger.as_str())
+            .collect();
+        left_out.sort_unstable();
+        assert_eq!(left_out, [":braces", ":middle", ":outer", ":withcursor"]);
+        assert_eq!(imported.report.unsupported, 4);
+        assert_eq!(
+            imported.report.fully_migrated + imported.report.migrated_with_warnings,
+            3
+        );
     }
 
     #[test]
