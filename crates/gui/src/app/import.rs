@@ -25,7 +25,10 @@ impl GuiApp {
             return;
         };
         let (candidate, merge_stats) = if replace_library {
-            (imported.clone(), None)
+            (
+                import::replace_library_with_imported(&self.config, &imported),
+                None,
+            )
         } else {
             let (merged, stats) = import::merge_imported_expansions(&self.config, &imported);
             (merged, Some(stats))

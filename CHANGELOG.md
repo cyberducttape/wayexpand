@@ -4,6 +4,30 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- CLI error messages no longer repeat a cause. Errors whose message
+  already includes their cause (for example "could not parse Espanso
+  YAML: …") printed that cause a second time.
+- `wayexpand setup` paths for the evdev, uinput and IBus routes now report
+  an invalid configuration through its safe summary with the configuration
+  exit code, as other commands do. Before, they printed the raw parse
+  error, which quotes the offending line of the file, and exited with 1.
+  The GUI's configuration status does the same for layered configuration
+  errors.
+- `wayexpand import … --add` and `wayexpand setup --verify-unverified` do
+  the same. A destination library that did not parse printed its
+  offending line, and a merge that failed validation could quote
+  template text.
+- `wayexpand import … --add` no longer adds an imported snippet that
+  includes (`{{snippet:...}}`) a trigger the library already defines
+  differently. The library's definition is kept, so the imported snippet
+  would have expanded the library's text instead of the text it was
+  imported with. It is now counted as a conflict, as is anything that
+  includes it. The GUI's import screen had its own copy of the merge with
+  the same flaw; both now use one shared merge in `wayexpand-core`.
+- The GUI's "Replace current library" import no longer resets settings,
+  removes hotkeys, or clears the `[organization]` section. It replaced the
+  whole configuration with the import, which carries only defaults for
+  those; it now replaces the snippets only, as the dialog describes.
 - The layered library is validated with the settings every layer resolves
   to. When the primary configuration was added on top, only its own settings
   were used, so any pack relying on its own `template_env` or

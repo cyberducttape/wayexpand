@@ -871,7 +871,7 @@ fn resolve_compatibility_summary(
     config.settings.compatibility_mode = CompatibilityMode::Off;
     let source = document.to_string();
     let fleet = FleetConfig::load_standard_with_base_source_and_policy(config, &source, &policy)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.safe_summary())?;
     let mode = fleet.config.settings.compatibility_mode;
     let source = fleet
         .effective_settings_sources
@@ -1073,7 +1073,7 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
                     &source,
                     &policy,
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.safe_summary())
             }) {
                 Ok(fleet) => {
                     let mut status = format!(

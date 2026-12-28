@@ -33,6 +33,7 @@ mod fleet;
 #[doc(hidden)]
 pub mod fuzzing;
 mod grapheme;
+mod import_merge;
 mod insertion_plan;
 mod keys;
 pub mod limits;
@@ -60,6 +61,7 @@ pub use autokey_import::{
     AutoKeyImportWarning,
 };
 pub use desktop_name::DesktopName;
+pub use import_merge::{merge_imported_expansions, ImportMergeStats};
 
 pub use backend::{
     configured_libei_socket, direct_libei_socket_discovered, discover_backends,

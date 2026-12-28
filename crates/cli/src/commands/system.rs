@@ -137,10 +137,13 @@ fn ensure_setup_configuration(path: &std::path::Path) -> Result<()> {
         // empty file. Preserve that newer configuration; it is the user's
         // current setup and will be validated by its own writer.
         Err(error) if error.is_revision_conflict() => {
-            Config::load(path)?;
+            Config::load(path).map_err(|error| config_load_error(path, error))?;
             Ok(())
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(config_error(format!(
+            "could not initialize configuration: {}",
+            error.safe_summary()
+        ))),
     }
 }
 
@@ -448,7 +451,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         let config_path = wayexpand_core::default_config_path();
         let config = wayexpand_core::Config::load_read_only(&config_path)
             .map(|loaded| loaded.config)
-            .context("could not load the configuration for the harmless trial test")?;
+            .map_err(|error| config_load_error(&config_path, error))?;
         let trigger = setup_test_trigger(&config).ok_or_else(|| {
             anyhow::anyhow!("no known harmless tutorial expansion is available; create one in the GUI Test Expansion flow, then retry `wayexpand setup --verify-unverified`")
         })?;
@@ -930,7 +933,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         bail!("WX-GNOME-SHELL-UNSUPPORTED-001: IBus setup cannot continue on this GNOME Shell version");
     }
     ensure_setup_configuration(&default_config_path())?;
-    let test_config = Config::load(default_config_path())?;
+    let config_path = default_config_path();
+    let test_config =
+        Config::load(&config_path).map_err(|error| config_load_error(&config_path, error))?;
     let test_trigger = setup_test_trigger(&test_config);
     // `--yes` is used by automation and the GUI worker. It configures and
     // checks the route, but cannot claim that text was inserted in a real
