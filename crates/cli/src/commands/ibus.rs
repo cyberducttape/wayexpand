@@ -333,7 +333,7 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
         reading.live && reading.status.config_watcher.as_deref() == Some("partial")
     }) {
         println!(
-            "Configuration watcher: PARTIAL; a snippet layer directory could not be watched, so edits there are noticed within 30 s while the IBus engine retries the watch. A lasting failure usually means the inotify watch limit (fs.inotify.max_user_watches) is reached."
+            "Configuration watcher: PARTIAL; a snippet layer directory or a symlinked library's real directory could not be watched, so edits there are noticed within 30 s while the IBus engine retries the watch. A lasting failure usually means the inotify watch limit (fs.inotify.max_user_watches) is reached."
         );
     }
     match &report.activity {
