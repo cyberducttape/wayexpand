@@ -20,6 +20,23 @@ pub struct ImportMergeStats {
 /// Merge `imported` into `current` without replacing anything the library
 /// already has. Returns the merged configuration, what happened, and the
 /// snippets that were added.
+/// [`merge_imported_expansions`] for a library served with other layers:
+/// `layer_expansions` count as existing snippets (an imported trigger one
+/// of them defines is a conflict), but only `current` and the added
+/// snippets are returned, since the layers live in other files.
+pub fn merge_imported_expansions_beside_layers(
+    current: &Config,
+    layer_expansions: &[ExpansionConfig],
+    imported: &Config,
+) -> (Config, ImportMergeStats, Vec<ExpansionConfig>) {
+    let mut combined = current.clone();
+    combined.expansion.extend(layer_expansions.iter().cloned());
+    let (_, stats, added) = merge_imported_expansions(&combined, imported);
+    let mut merged = current.clone();
+    merged.expansion.extend(added.iter().cloned());
+    (merged, stats, added)
+}
+
 pub fn merge_imported_expansions(
     current: &Config,
     imported: &Config,

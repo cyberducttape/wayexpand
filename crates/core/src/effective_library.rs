@@ -158,6 +158,34 @@ impl EffectiveLibrary {
         Self::with_primary(path, policy, config, revision.source())
     }
 
+    /// The served snippets that come from layers other than `primary`
+    /// (`snippets.d`, organization snippets, installed packs). An import
+    /// treats them as existing snippets, so a trigger another layer already
+    /// defines is skipped as a conflict instead of breaking the library.
+    /// Empty when the library is not layered.
+    pub fn layer_expansions(&self, primary: &Config) -> Vec<crate::ExpansionConfig> {
+        let Some(fleet) = self.fleet.as_ref() else {
+            return Vec::new();
+        };
+        // A layer entry sharing a primary entry's ID replaces it in place;
+        // that is the primary snippet's slot, not an extra one.
+        let primary_ids: std::collections::HashSet<&str> = primary
+            .expansion
+            .iter()
+            .map(|expansion| expansion.id.as_str())
+            .collect();
+        fleet
+            .config
+            .expansion
+            .iter()
+            .filter(|expansion| {
+                fleet.expansions_source.contains_key(&expansion.trigger)
+                    && !primary_ids.contains(expansion.id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
     /// One merge attempt; `None` when a layer changed during it.
     fn merge_once(
         layered: bool,

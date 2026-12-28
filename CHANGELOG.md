@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI's Espanso import merge skips a snippet whose trigger a pack,
+  `snippets.d` or an organization layer already defines, as
+  `wayexpand import --add` does. Before, one such clash made the save
+  refuse the whole import.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste
