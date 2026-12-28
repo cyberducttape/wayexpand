@@ -106,41 +106,21 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-/// Load `path` as the daemon serves it. For the default library that is the
-/// primary file with the standard snippet layers (`snippets.d`, organization
-/// snippets, installed packs) merged on top and administrator policy
-/// applied; another path is a standalone library and loads on its own.
-/// Commands that look up or preview a trigger must use this, or a snippet
-/// from a layer is reported as missing although the daemon expands it.
+/// Load `path` as the daemon serves it, through the shared
+/// [`wayexpand_core::EffectiveLibrary`] loader: the daemon's rule for when
+/// the standard layers apply, a read-only primary load, the layered merge
+/// and administrator policy. Commands that look up or preview a trigger must
+/// use this, or a snippet from a layer is reported as missing although the
+/// daemon expands it.
 pub(crate) fn load_effective_config(path: &Path) -> Result<wayexpand_core::Config> {
-    let loaded = wayexpand_core::Config::load_versioned(path)
-        .map_err(|error| config_load_error(path, error))?;
-    if path != wayexpand_core::default_config_path() {
-        return Ok(loaded.config);
-    }
-    let policy = crate::doctor::policy::load_policy()?;
-    let source = loaded.source().to_owned();
-    let mut config = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
-        loaded.config,
-        &source,
-        &policy,
-    )
-    .map_err(|error| {
-        config_error(format!(
-            "fleet configuration invalid: {}",
-            error.safe_summary()
-        ))
-    })?
-    .config;
-    config
-        .apply_administrator_policy(&policy)
-        .map_err(|error| {
-            config_error(format!(
-                "organization policy rejects configuration: {}",
-                error.safe_summary()
-            ))
-        })?;
-    Ok(config)
+    use wayexpand_core::EffectiveLibraryError;
+    wayexpand_core::EffectiveLibrary::load(path)
+        .map(|library| library.config)
+        .map_err(|error| match error {
+            // Keeps the typed exit code of a primary configuration error.
+            EffectiveLibraryError::Primary(error) => config_load_error(path, error),
+            other => config_error(other.safe_summary()),
+        })
 }
 
 #[cfg(test)]

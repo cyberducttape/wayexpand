@@ -206,35 +206,36 @@ impl GuiApp {
             }
         }
         config.validate().map_err(|error| error.safe_summary())?;
-        Ok(self.with_other_layers(config))
+        self.with_other_layers(config)
     }
 
-    /// The daemon serves the default library with `snippets.d`, organization
-    /// snippets and installed packs merged on top. Without them, typing a
-    /// pack trigger in the playground matched a shorter trigger of the
-    /// user's instead. Falls back to the library alone when the layers do
-    /// not load (that is reported elsewhere).
-    fn with_other_layers(&self, config: Config) -> Config {
-        if self.path != wayexpand_core::default_config_path() {
-            return config;
-        }
-        let Some(policy) = self.administrator_policy.as_ref() else {
-            return config;
-        };
-        match wayexpand_core::FleetConfig::load_standard_with_base_and_policy(
-            config.clone(),
-            policy,
-        ) {
-            Ok(fleet) => {
-                let mut merged = fleet.config;
-                if merged.apply_administrator_policy(policy).is_ok() {
-                    merged
-                } else {
-                    config
-                }
+    /// The library the daemon would serve with this draft: for the default
+    /// library, `snippets.d`, organization snippets and installed packs are
+    /// merged on top. Without them, typing a pack trigger in the playground
+    /// matched a shorter trigger of the user's instead. Settings resolve
+    /// from the saved file's exact text (WX-1228-09), and a library that
+    /// does not load with its layers is reported, not silently tested alone.
+    fn with_other_layers(&self, config: Config) -> Result<Config, String> {
+        // The diagnostics snapshot may not have arrived yet; never test
+        // against a more permissive policy than the daemon enforces.
+        let loaded_policy;
+        let policy = match self.administrator_policy.as_ref() {
+            Some(policy) => policy,
+            None => {
+                loaded_policy = wayexpand_core::load_organization_policy().map_err(|error| {
+                    wayexpand_core::EffectiveLibraryError::Policy(error).safe_summary()
+                })?;
+                &loaded_policy
             }
-            Err(_) => config,
-        }
+        };
+        wayexpand_core::EffectiveLibrary::with_primary_revision(
+            &self.path,
+            policy,
+            config,
+            &self.config_revision,
+        )
+        .map(|library| library.config)
+        .map_err(|error| error.safe_summary())
     }
 
     pub(crate) fn invalidate_preview(&mut self) {
