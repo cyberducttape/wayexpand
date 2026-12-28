@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Clicking a refusal notice's copy action while earlier copies are still
+  stopping now shows "Snippet copy rejected: earlier copies are still
+  stopping; try again in a moment", as `wayexpand recovery` already
+  reports, instead of silently doing nothing.
 - The action broker rejects more code-injecting environment names in
   `server_env` and `client_forward_env` unless `allow_dangerous_env` is
   set. The list named `LD_PRELOAD` and `LD_LIBRARY_PATH` but not

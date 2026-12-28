@@ -689,10 +689,7 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
             return ControlCopy::Unavailable(crate::recovery::LookupError::NotFound)
         }
         crate::recovery::CopyStart::Backpressure => {
-            return ControlCopy::Failed(
-                id,
-                "earlier copies are still stopping; try again in a moment",
-            )
+            return ControlCopy::Failed(id, COPY_BACKPRESSURE_REASON)
         }
     };
     let copy = CopyOperation { id, part, op };
@@ -798,9 +795,12 @@ fn notification_action_listener() {
             let op = match crate::recovery::begin_copy(recovery_id, part, ticket.clone()) {
                 crate::recovery::CopyStart::Started(op) => op,
                 // One copy at a time: the pending one reports its outcome.
-                crate::recovery::CopyStart::AlreadyPending(_)
-                | crate::recovery::CopyStart::Gone
-                | crate::recovery::CopyStart::Backpressure => continue,
+                other => {
+                    if let Some(result) = unstarted_notice_copy_feedback(&other) {
+                        report_copy_result_async(Some(id), immediate_copy_result(result), None);
+                    }
+                    continue;
+                }
             };
             let copy = CopyOperation {
                 id: recovery_id,
@@ -817,6 +817,25 @@ fn notification_action_listener() {
             }
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Why a copy was refused while earlier copies are still stopping, for the
+/// control path and the notification's copy action alike.
+const COPY_BACKPRESSURE_REASON: &str = "earlier copies are still stopping; try again in a moment";
+
+/// Feedback for a notification copy action that did not start: a refusal
+/// the user can act on is reported, rather than the click doing nothing.
+/// A pending copy reports its own outcome, and a text that is gone has no
+/// copy action left to retry.
+fn unstarted_notice_copy_feedback(
+    start: &crate::recovery::CopyStart,
+) -> Option<crate::clipboard::CopyResult> {
+    match start {
+        crate::recovery::CopyStart::Backpressure => Some(crate::clipboard::CopyResult::Rejected(
+            COPY_BACKPRESSURE_REASON,
+        )),
+        _ => None,
     }
 }
 
@@ -1041,6 +1060,20 @@ mod tests {
         for (_, body) in [copied, superseded, rejected, failed] {
             assert!(!body.contains("private snippet text"));
         }
+    }
+
+    #[test]
+    fn a_refused_notification_copy_is_reported_not_ignored() {
+        let feedback = unstarted_notice_copy_feedback(&crate::recovery::CopyStart::Backpressure)
+            .expect("backpressure must be reported");
+        let (summary, body) = copy_result_notice(feedback);
+        assert_eq!(summary, "Snippet copy rejected");
+        assert!(body.contains("try again in a moment"), "{body}");
+        assert!(unstarted_notice_copy_feedback(&crate::recovery::CopyStart::Gone).is_none());
+        assert!(
+            unstarted_notice_copy_feedback(&crate::recovery::CopyStart::AlreadyPending(1))
+                .is_none()
+        );
     }
 
     #[test]
