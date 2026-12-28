@@ -10,6 +10,9 @@ All notable changes to WayExpand are documented here.
   administrator policy. They used to read the primary file alone, so a
   snippet from a layer was reported as missing, or a shorter trigger from
   the primary file was shown as the match instead.
+- The GUI's test playground includes the other snippet layers when editing
+  the default library, so a pack trigger typed there shows the pack's
+  expansion instead of a shorter trigger of yours.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

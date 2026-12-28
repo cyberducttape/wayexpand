@@ -206,7 +206,35 @@ impl GuiApp {
             }
         }
         config.validate().map_err(|error| error.safe_summary())?;
-        Ok(config)
+        Ok(self.with_other_layers(config))
+    }
+
+    /// The daemon serves the default library with `snippets.d`, organization
+    /// snippets and installed packs merged on top. Without them, typing a
+    /// pack trigger in the playground matched a shorter trigger of the
+    /// user's instead. Falls back to the library alone when the layers do
+    /// not load (that is reported elsewhere).
+    fn with_other_layers(&self, config: Config) -> Config {
+        if self.path != wayexpand_core::default_config_path() {
+            return config;
+        }
+        let Some(policy) = self.administrator_policy.as_ref() else {
+            return config;
+        };
+        match wayexpand_core::FleetConfig::load_standard_with_base_and_policy(
+            config.clone(),
+            policy,
+        ) {
+            Ok(fleet) => {
+                let mut merged = fleet.config;
+                if merged.apply_administrator_policy(policy).is_ok() {
+                    merged
+                } else {
+                    config
+                }
+            }
+            Err(_) => config,
+        }
     }
 
     pub(crate) fn invalidate_preview(&mut self) {
