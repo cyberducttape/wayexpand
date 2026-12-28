@@ -7,7 +7,12 @@ use libfuzzer_sys::fuzz_target;
 use wayexpand_backend_ibus::{IbusAction, IbusEngineAdapter, IBUS_CAP_SURROUNDING_TEXT};
 use wayexpand_core::{Config, ExpansionEngine};
 
+// The adapter admits a replacement only in tracked-focus mode (the
+// default refuses it before matching output). Without this setting no
+// input ever expanded, so the deletion invariant below was never tested.
 const CONFIG: &str = r#"
+[settings]
+compatibility_mode = "tracked-focus"
 [[expansion]]
 trigger = ":sig"
 replacement = "signature"
