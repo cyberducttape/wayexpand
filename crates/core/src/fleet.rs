@@ -305,6 +305,13 @@ fn resolve_setting_candidates(
     resolve_field!(font_scale, all_sources);
     resolve_field!(libei_token_persistence, all_sources);
     resolve_field!(fcitx5_direct_commit, all_sources);
+    // A permission, resolved by precedence like every other setting: the
+    // highest layer that sets it decides. Combining the layers' lists let
+    // an installed pack widen what a user (or organization) had narrowed,
+    // even an explicit `template_env = []`, and granted the pack's names to
+    // every snippet. A layer's snippet that needs a name the winning list
+    // does not grant fails closed; `pack install` refuses such a pack
+    // before activating it.
     resolve_field!(template_env, all_sources);
     resolve_field!(allow_clipboard, all_sources);
     resolve_field!(clipboard_mode, all_sources);
@@ -885,6 +892,13 @@ impl FleetConfig {
         // used by portable-library validation. This preserves stable-ID layer
         // updates instead of appending duplicate IDs and then rejecting them
         // during Config::validate().
+        // Validate against the settings every layer resolved to (which
+        // include the primary file's explicit choices), not the base file's
+        // alone: a pack's `allow_clipboard` that no higher layer overrides
+        // otherwise made its `{{clipboard}}` snippets invalid, and the
+        // whole library failed to load.
+        let mut base = base;
+        base.settings = fleet_settings.clone();
         let mut merger = ConfigMerger::new();
         merger.add_config(
             base,
@@ -2223,6 +2237,99 @@ disable_commands = true
         let mut fleet = merger.merge().unwrap();
         fleet.pack_directories.insert("team".into(), pack);
         fleet
+    }
+
+    fn private_layer(root: &Path, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = root.join(name);
+        fs::create_dir_all(&directory).unwrap();
+        for path in [root.to_path_buf(), directory.clone()] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = directory.join("main.toml");
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        directory
+    }
+
+    fn pack_fleet(name: &str, pack: &str) -> FleetConfig {
+        let root =
+            std::env::temp_dir().join(format!("wayexpand-fleet-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let directory = private_layer(&root, "pack", pack);
+        let mut merger = ConfigMerger::new();
+        let mut budget = DiscoveryBudget::default();
+        merger
+            .load_layer_named(&directory, "pack:team".to_owned(), &mut budget)
+            .unwrap();
+        let fleet = merger.merge();
+        fs::remove_dir_all(&root).unwrap();
+        fleet.unwrap()
+    }
+
+    fn with_primary(fleet: FleetConfig, source: &str) -> Result<FleetConfig, FleetError> {
+        let base: Config = toml::from_str(source).unwrap();
+        FleetConfig::apply_base_and_policy_with_fields(
+            fleet,
+            base,
+            setting_fields_from_source(source),
+            &OrganizationPolicy::default(),
+        )
+    }
+
+    /// WX-1228-06: `template_env` is a permission and resolves by
+    /// precedence. A pack must not widen a list the user narrowed, even to
+    /// nothing, and so cannot grant the user's own snippets a secret.
+    #[test]
+    fn a_pack_cannot_widen_the_users_environment_allow_list() {
+        let pack = "[settings]\ntemplate_env = [\"SECRET\"]\n\n[[expansion]]\ntrigger=';p'\nreplacement='pack'\n";
+        let error = with_primary(
+            pack_fleet("env-narrowed", pack),
+            "[settings]\ntemplate_env = []\n\n[[expansion]]\ntrigger=';mine'\nreplacement='{{env:SECRET}}'\n",
+        )
+        .expect_err("the user's explicit empty list wins");
+        assert!(error.to_string().contains("template_env"), "{error}");
+
+        let combined = with_primary(
+            pack_fleet("env-explicit-empty", pack),
+            "[settings]\ntemplate_env = []\n\n[[expansion]]\ntrigger=';mine'\nreplacement='plain'\n",
+        )
+        .unwrap();
+        assert!(combined.config.settings.template_env.is_empty());
+        assert_eq!(
+            combined.effective_settings_sources["template_env"].layer,
+            "base"
+        );
+    }
+
+    /// A pack's settings apply when no higher layer sets them, and the
+    /// library is validated against those effective settings: a pack's own
+    /// `template_env` and `allow_clipboard` make its snippets valid.
+    #[test]
+    fn a_packs_permissions_apply_when_no_higher_layer_sets_them() {
+        let pack = "[settings]\ntemplate_env = [\"USER\"]\nallow_clipboard = true\n\n[[expansion]]\ntrigger=';user'\nreplacement='{{env:USER}} {{clipboard}}'\n";
+        let combined = with_primary(
+            pack_fleet("env-pack-only", pack),
+            "[[expansion]]\ntrigger=';base'\nreplacement='plain'\n",
+        )
+        .unwrap();
+        assert_eq!(combined.config.settings.template_env, ["USER"]);
+        assert!(combined.config.settings.allow_clipboard);
+        assert_eq!(combined.config.expansion.len(), 2);
+    }
+
+    /// The user's explicit choice of a default value (`allow_clipboard =
+    /// false`) still beats a pack, and a pack snippet needing what it was
+    /// refused fails closed.
+    #[test]
+    fn an_explicit_user_refusal_beats_a_packs_permission() {
+        let pack = "[settings]\nallow_clipboard = true\n\n[[expansion]]\ntrigger=';clip'\nreplacement='{{clipboard}}'\n";
+        let error = with_primary(
+            pack_fleet("clipboard-refused", pack),
+            "[settings]\nallow_clipboard = false\n\n[[expansion]]\ntrigger=';base'\nreplacement='plain'\n",
+        )
+        .expect_err("the refused clipboard is not granted");
+        assert!(error.to_string().contains("clipboard"), "{error}");
     }
 
     #[test]

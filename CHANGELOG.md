@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The layered library is validated with the settings every layer resolves
+  to. When the primary configuration was added on top, only its own settings
+  were used, so any pack relying on its own `template_env` or
+  `allow_clipboard` made the whole library fail to load, even when the user
+  had set neither. These permissions still resolve by precedence: a pack
+  cannot widen an allow-list or clipboard choice a higher layer made.
 - A picker insert that fails with an uncertain outcome (it may have partly
   reached the application) clears the previous expansion's undo record, as
   a typed expansion's failure already did; the undo chord could otherwise

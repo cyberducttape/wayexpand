@@ -162,6 +162,16 @@ choice. For other settings, use `wayexpand fleet status` to inspect the
 effective value and winning source. Security restrictions in root policy
 remain enforced regardless of the preference displayed by the GUI.
 
+`template_env` and `allow_clipboard` are permissions and follow the same
+precedence: the highest layer that sets them decides, and an installed pack
+cannot widen what the user or organization narrowed (an explicit
+`template_env = []` or `allow_clipboard = false` included). A pack's own
+values apply when no higher layer sets them, and the combined library is
+validated with these effective settings. A snippet that needs a name or
+the clipboard the effective settings do not grant makes the library fail
+to load; `wayexpand pack install` refuses such a pack before activating
+it. Root policy's `disable_template_env` still applies.
+
 **Duplicate/Conflict Behavior:**
 
 | Object | Duplicate behavior | Notes |
