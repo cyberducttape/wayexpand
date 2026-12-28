@@ -139,17 +139,34 @@ pub(super) struct ConfigWatcher {
     /// later was never watched, and one removed and recreated lost its
     /// watch with the old inode.
     pub(super) fleet_directories: Vec<(PathBuf, Option<(u64, u64)>)>,
+    /// The configuration path, and the directory of the file it resolved to
+    /// when the watches were added. A symlinked library re-pointed into
+    /// another directory (by a dotfile manager, say) is read from there,
+    /// but only the old directory was watched.
+    pub(super) config_path: PathBuf,
+    pub(super) resolved_parent: Option<PathBuf>,
 }
 
 impl ConfigWatcher {
-    /// Whether a fleet layer directory appeared, disappeared or was replaced
-    /// since the watches were added, so a new watcher is needed to see edits
-    /// in it without waiting for the integrity poll.
-    pub(super) fn fleet_directories_changed(&self) -> bool {
-        self.fleet_directories
-            .iter()
-            .any(|(directory, identity)| directory_identity(directory) != *identity)
+    /// Whether the directories this watcher must cover changed since it
+    /// started: a fleet layer directory appeared, disappeared or was
+    /// replaced, or the configuration now resolves into another directory.
+    /// A new watcher is then needed to see edits there without waiting for
+    /// the integrity poll.
+    pub(super) fn layout_changed(&self) -> bool {
+        resolved_parent(&self.config_path) != self.resolved_parent
+            || self
+                .fleet_directories
+                .iter()
+                .any(|(directory, identity)| directory_identity(directory) != *identity)
     }
+}
+
+/// The directory of the file `path` resolves to.
+fn resolved_parent(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| resolved.parent().map(Path::to_path_buf))
 }
 
 /// The device and inode of `path` if it is a directory (following
@@ -182,6 +199,9 @@ pub(super) fn start_config_watcher(
     }
     filter.trees.push(parent.join("snippets.d"));
     watched_paths.insert(parent);
+    // Recorded before the watches, so a re-point in between is seen by the
+    // next comparison.
+    let resolved_directory = resolved_parent(path);
     if let Ok(resolved) = fs::canonicalize(path) {
         if let Some(parent) = resolved.parent() {
             filter.trees.push(parent.join("snippets.d"));
@@ -245,5 +265,7 @@ pub(super) fn start_config_watcher(
         _watcher: watcher,
         complete,
         fleet_directories: fleet_identities,
+        config_path: path.to_path_buf(),
+        resolved_parent: resolved_directory,
     })
 }

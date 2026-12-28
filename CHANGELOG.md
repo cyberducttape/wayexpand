@@ -10,7 +10,9 @@ All notable changes to WayExpand are documented here.
   waited for the periodic check: up to 60 s in the daemon (fleet mode),
   until the daemon restarted, and up to 30 s in the IBus engine. One
   example is the user's `snippets.d` after the first `wayexpand sync`
-  creates it. Both now notice the directory and watch it.
+  creates it. Both now notice the directory and watch it. Likewise, when a
+  symlinked library is re-pointed into another directory (by a dotfile
+  manager, say), the daemon now watches the new directory, not the old one.
 
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it

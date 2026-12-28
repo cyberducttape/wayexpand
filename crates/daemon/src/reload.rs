@@ -40,8 +40,9 @@ const WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// be started, for example while the inotify instance limit was exhausted.
 /// Until one starts, only the integrity poll sees edits.
 const WATCHER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-/// How often a complete watcher's fleet layer directories are compared with
-/// the ones it watches (a few `stat` calls).
+/// How often a complete watcher's directories (fleet layers, a symlinked
+/// library's target) are compared with the ones it watches (a few `stat`
+/// calls).
 const FLEET_LAYOUT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default)]
@@ -736,9 +737,10 @@ impl ReloadableConfig {
     /// slow integrity poll until the daemon restarts.
     ///
     /// A complete watcher is replaced too when a fleet layer directory
-    /// appeared, disappeared or was replaced since it started: its watches
-    /// cannot cover a directory created later, or one recreated with a new
-    /// inode. The new watcher's installation asks for a rescan.
+    /// appeared, disappeared or was replaced since it started, or the
+    /// library now resolves into another directory: its watches cannot cover
+    /// a directory created later, one recreated with a new inode, or a new
+    /// symlink target. The new watcher's installation asks for a rescan.
     fn retry_watcher(&mut self, now: Instant) {
         if self.watcher_update.is_some() {
             return;
@@ -748,8 +750,8 @@ impl ReloadableConfig {
                 return;
             }
             self.fleet_check_at = now + FLEET_LAYOUT_CHECK_INTERVAL;
-            if watcher.fleet_directories_changed() {
-                info!("a fleet layer directory appeared, disappeared or was replaced; watching the configuration again");
+            if watcher.layout_changed() {
+                info!("a configuration directory to watch appeared, disappeared, was replaced or was re-pointed; watching the configuration again");
                 self.start_watcher_update();
             }
             return;
