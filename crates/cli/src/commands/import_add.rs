@@ -31,12 +31,15 @@ struct MergeStats {
 /// expansions. Every changed expansion is validated and smoke-tested before
 /// an atomic, revision-checked write; the old file is backed up first.
 pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAddReport> {
-    let current = Config::load_versioned(path)
-        .with_context(|| format!("could not load destination library {}", path.display()))?;
+    let current =
+        Config::load_versioned(path).map_err(|error| crate::config_load_error(path, error))?;
     let (merged, stats, added_expansions) = merge_imported(&current.config, imported);
-    merged
-        .validate()
-        .context("merged import failed configuration validation")?;
+    merged.validate().map_err(|error| {
+        crate::config_error(format!(
+            "merged import failed configuration validation: {}",
+            error.safe_summary()
+        ))
+    })?;
 
     let smoke = smoke_test_imported(&merged, &added_expansions)?;
     let mut report = ImportAddReport {
@@ -195,11 +198,18 @@ fn smoke_test_imported(merged: &Config, imported: &[ExpansionConfig]) -> Result<
         }
     }
     smoke_config.organization = Default::default();
-    smoke_config
-        .validate()
-        .context("import smoke-test config is invalid")?;
-    let mut engine = ExpansionEngine::new(smoke_config)
-        .context("could not initialize imported expansions for smoke tests")?;
+    smoke_config.validate().map_err(|error| {
+        crate::config_error(format!(
+            "import smoke-test config is invalid: {}",
+            error.safe_summary()
+        ))
+    })?;
+    let mut engine = ExpansionEngine::new(smoke_config).map_err(|error| {
+        crate::config_error(format!(
+            "could not initialize imported expansions for smoke tests: {}",
+            error.safe_summary()
+        ))
+    })?;
     let mut stats = SmokeTestStats {
         app_filters_not_exercised,
         ..SmokeTestStats::default()
@@ -307,6 +317,37 @@ mod tests {
         assert_eq!(report.form_checks, 1);
         assert_eq!(report.trigger_checks, 1);
         assert_eq!(report.expansions_tested, 1);
+    }
+
+    /// A destination library that does not parse is reported by location
+    /// only, with the configuration exit code, as other commands report it.
+    #[test]
+    fn a_broken_destination_library_is_reported_without_quoting_it() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-import-add-broken-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("expansions.toml");
+        std::fs::write(
+            &path,
+            "[[expansion]]\ntrigger = ';pw'\nreplacement = \"hunter2-secret\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let imported = config("[[expansion]]\ntrigger=';new'\nreplacement='new text'\n");
+
+        let error = crate::normalize_error(add_to_library(&path, &imported).unwrap_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        let message = format!("{error:#}");
+        assert!(!message.contains("hunter2"), "{message}");
+        assert_eq!(crate::exit_code_for(&error), crate::EXIT_CONFIG);
     }
 
     #[test]

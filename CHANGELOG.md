@@ -13,6 +13,10 @@ All notable changes to WayExpand are documented here.
   error, which quotes the offending line of the file, and exited with 1.
   The GUI's configuration status does the same for layered configuration
   errors.
+- `wayexpand import … --add` and `wayexpand setup --verify-unverified` do
+  the same. A destination library that did not parse printed its
+  offending line, and a merge that failed validation could quote
+  template text.
 - Security: zbus is updated to 5.19.1 and 6.9.0 for RUSTSEC-2026-0724. Older
   zbus stopped reading from D-Bus when a message carried a header field it
   did not know. On a bus that passes such fields on (dbus-broker, or

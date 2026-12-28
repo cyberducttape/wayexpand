@@ -451,7 +451,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         let config_path = wayexpand_core::default_config_path();
         let config = wayexpand_core::Config::load_read_only(&config_path)
             .map(|loaded| loaded.config)
-            .context("could not load the configuration for the harmless trial test")?;
+            .map_err(|error| config_load_error(&config_path, error))?;
         let trigger = setup_test_trigger(&config).ok_or_else(|| {
             anyhow::anyhow!("no known harmless tutorial expansion is available; create one in the GUI Test Expansion flow, then retry `wayexpand setup --verify-unverified`")
         })?;
