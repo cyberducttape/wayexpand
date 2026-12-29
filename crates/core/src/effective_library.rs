@@ -16,15 +16,23 @@ use crate::{Config, ConfigError, OrganizationPolicy};
 
 const CONSISTENCY_ATTEMPTS: usize = 3;
 
-/// Whether the daemon and IBus engine serve the standard layers
-/// (organization snippets, the user's `snippets.d`, installed packs) on top
-/// of `path`. They do only for the default library started without an
-/// explicit path: `WAYEXPAND_CONFIG` or a path argument serves that file
-/// alone. (`default_config_path()` returns `WAYEXPAND_CONFIG` when set, so
-/// comparing with it alone is not enough.)
+/// Whether the standard layers (organization snippets, the user's
+/// `snippets.d`, installed packs) are served on top of `path`. This is the
+/// one rule every component uses: the daemon, the IBus engine (and its
+/// application profiles, which get layers exactly when the primary does),
+/// the CLI, the GUI and the picker (WX-1229-05).
 ///
-/// A path that resolves to the same file as the default (a symlinked
-/// configuration directory, say) is the same library, so it counts too.
+/// - `WAYEXPAND_CONFIG` set: never. It selects a library to serve alone,
+///   even when it names the default file. (`default_config_path()` returns
+///   `WAYEXPAND_CONFIG` when set, so it cannot be compared with here.)
+/// - Otherwise, exactly when `path` is the default library: the same path,
+///   or any path that resolves to the same file (an explicit argument, a
+///   relative path from inside the configuration directory, a symlinked
+///   configuration directory). How the path was given does not matter.
+/// - Any other file, even one next to the default, is served alone.
+///
+/// A default library that does not exist yet matches only by its literal
+/// path, since nothing can be resolved.
 pub fn serves_standard_layers(path: &Path) -> bool {
     if std::env::var_os("WAYEXPAND_CONFIG").is_some() {
         return false;
