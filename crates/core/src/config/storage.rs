@@ -1786,12 +1786,12 @@ pub(super) fn resolve_config_target(path: &Path) -> Result<std::path::PathBuf, C
     }
 }
 
-pub(super) struct ConfigWriteLock {
+pub(crate) struct ConfigWriteLock {
     _file: fs::File,
 }
 
 impl ConfigWriteLock {
-    pub(super) fn acquire(target: &Path) -> Result<Self, ConfigError> {
+    pub(crate) fn acquire(target: &Path) -> Result<Self, ConfigError> {
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let name = target
             .file_name()

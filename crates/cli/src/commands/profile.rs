@@ -231,8 +231,6 @@ fn update_app_profile_assignment(
         .join("profiles");
     prepare_profile_root(&root)?;
     let assignments_path = root.join("applications.toml");
-    let mut assignments = wayexpand_core::ProfileAssignments::load(&assignments_path)
-        .map_err(|error| config_error(error.to_string()))?;
     let normalized_app = wayexpand_core::ProfileAssignments::normalize_application_id(app_id)
         .map_err(|error| config_error(error.to_string()))?;
     if let Some(name) = profile {
@@ -253,25 +251,33 @@ fn update_app_profile_assignment(
         let current = Config::load_read_only(config_path)
             .map_err(|error| config_load_error(config_path, error))?;
         ensure_profile_loads_with_layers(config_path, &current, &config)?;
-        assignments
-            .applications
-            .insert(normalized_app, name.to_owned());
-        println!(
+    }
+    // One serialized read-modify-write: a concurrent assignment (another
+    // CLI run, or the GUI, which runs this command) is applied after this
+    // one instead of being overwritten (WX-1229-09).
+    let removed = wayexpand_core::ProfileAssignments::update(&assignments_path, |assignments| {
+        Ok(match profile {
+            Some(name) => {
+                assignments
+                    .applications
+                    .insert(normalized_app.clone(), name.to_owned());
+                true
+            }
+            None => assignments.applications.remove(&normalized_app).is_some(),
+        })
+    })
+    .map_err(|error| config_error(error.to_string()))?;
+    match profile {
+        Some(name) => println!(
             "assigned application {} to profile {name}",
             app_id.to_ascii_lowercase()
-        );
-    } else {
-        if assignments.applications.remove(&normalized_app).is_none() {
-            bail!("application {} has no profile assignment", app_id);
-        }
-        println!(
+        ),
+        None if removed => println!(
             "removed profile assignment for {}",
             app_id.to_ascii_lowercase()
-        );
+        ),
+        None => bail!("application {} has no profile assignment", app_id),
     }
-    assignments
-        .save(&assignments_path)
-        .map_err(|error| config_error(error.to_string()))?;
     let using_default_config = std::fs::canonicalize(config_path)
         .ok()
         .zip(std::fs::canonicalize(default_config_path()).ok())

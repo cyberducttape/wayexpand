@@ -35,6 +35,28 @@ pub enum ProfileAssignmentsError {
     Read(#[source] std::io::Error),
     #[error("could not write profile assignments: {0}")]
     Write(#[source] std::io::Error),
+    #[error("profile assignments are being changed by another WayExpand process; try again")]
+    Busy,
+    #[error("profile assignments changed while being updated; nothing was saved, try again")]
+    Conflict,
+}
+
+/// Identity of the assignment file as last read: device, inode, size and
+/// modification time. `None` when it did not exist.
+type AssignmentStamp = Option<(u64, u64, u64, i64, i64)>;
+
+fn assignment_stamp(path: &Path) -> Result<AssignmentStamp, ProfileAssignmentsError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.size(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ProfileAssignmentsError::Read(error)),
+    }
 }
 
 impl ProfileAssignments {
@@ -138,8 +160,40 @@ impl ProfileAssignments {
         profile.map(String::as_str)
     }
 
+    /// Read, change and save the mapping as one serialized update
+    /// (WX-1229-09). WayExpand processes (the CLI, and the GUI through it)
+    /// hold the same private write lock beside the file as configuration
+    /// writers do, so concurrent updates apply one after another instead of
+    /// overwriting each other. A file replaced by something that does not
+    /// take the lock while the update ran is reported as
+    /// [`ProfileAssignmentsError::Conflict`] and not overwritten. `change`
+    /// returning an error saves nothing.
+    pub fn update<T>(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> Result<T, ProfileAssignmentsError>,
+    ) -> Result<T, ProfileAssignmentsError> {
+        let parent = path
+            .parent()
+            .ok_or(ProfileAssignmentsError::InsecureDirectory)?;
+        validate_profile_directory(parent)?;
+        let _lock = crate::config::ConfigWriteLock::acquire(path).map_err(|error| match error {
+            crate::ConfigError::Busy { .. } => ProfileAssignmentsError::Busy,
+            crate::ConfigError::Read { source, .. } => ProfileAssignmentsError::Write(source),
+            _ => ProfileAssignmentsError::InsecureFile,
+        })?;
+        let before = assignment_stamp(path)?;
+        let mut assignments = Self::load(path)?;
+        let result = change(&mut assignments)?;
+        if assignment_stamp(path)? != before {
+            return Err(ProfileAssignmentsError::Conflict);
+        }
+        assignments.save(path)?;
+        Ok(result)
+    }
+
     /// Write through a private temporary file, then atomically replace the
     /// mapping so the daemon sees either the old or complete new table.
+    /// Use [`Self::update`] to change an existing mapping.
     pub fn save(&self, path: &Path) -> Result<(), ProfileAssignmentsError> {
         let mut validated = self.clone();
         validated.validate_and_normalize()?;
@@ -164,10 +218,15 @@ impl ProfileAssignments {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)
             .map_err(ProfileAssignmentsError::Write)?;
-        file.write_all(text.as_bytes())
+        // A failed write or rename must not leave the temporary file behind.
+        if let Err(error) = file
+            .write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
-            .map_err(ProfileAssignmentsError::Write)?;
-        fs::rename(&temporary, path).map_err(ProfileAssignmentsError::Write)?;
+            .and_then(|()| fs::rename(&temporary, path))
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(ProfileAssignmentsError::Write(error));
+        }
         fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(ProfileAssignmentsError::Write)?;
@@ -285,9 +344,11 @@ mod tests {
     };
 
     fn private_directory() -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "wayexpand-profile-assignments-{}-{}",
+            "wayexpand-profile-assignments-{}-{}-{}",
             std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -344,6 +405,152 @@ mod tests {
             ProfileAssignments::load(&missing).unwrap(),
             ProfileAssignments::default()
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn names(directory: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// WX-1229-09: an update that starts while another is between its read
+    /// and its save is applied after it, so neither assignment is lost.
+    #[test]
+    fn concurrent_updates_are_serialized_and_none_is_lost() {
+        use std::sync::{mpsc, Arc};
+        let directory = Arc::new(private_directory());
+        let path = directory.join("applications.toml");
+        ProfileAssignments::default().save(&path).unwrap();
+        ProfileAssignments::update(&path, |assignments| {
+            assignments
+                .applications
+                .insert("org.example.leaving".into(), "work".into());
+            Ok(())
+        })
+        .unwrap();
+
+        let (inside, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let first = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                ProfileAssignments::update(&path, |assignments| {
+                    // Hold the update open after reading, as a slow writer.
+                    inside.send(()).unwrap();
+                    wait.recv().unwrap();
+                    assignments
+                        .applications
+                        .insert("org.example.first".into(), "work".into());
+                    Ok(())
+                })
+            })
+        };
+        entered.recv().unwrap();
+        let second = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                ProfileAssignments::update(&path, |assignments| {
+                    assignments
+                        .applications
+                        .insert("org.example.second".into(), "personal".into());
+                    // Concurrent unassignment of another application.
+                    assignments.applications.remove("org.example.leaving");
+                    Ok(())
+                })
+            })
+        };
+        // Give the second update time to reach the lock; it must wait.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            ProfileAssignments::load(&path).unwrap().applications.len(),
+            1,
+            "the second update did not wait for the first"
+        );
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+
+        let saved = ProfileAssignments::load(&path).unwrap();
+        assert_eq!(
+            saved.profile_for_app(Some("org.example.first")),
+            Some("work")
+        );
+        assert_eq!(
+            saved.profile_for_app(Some("org.example.second")),
+            Some("personal")
+        );
+        assert_eq!(saved.profile_for_app(Some("org.example.leaving")), None);
+        // Only the mapping and the private lock remain.
+        assert_eq!(
+            names(&directory),
+            [".applications.toml.wayexpand.lock", "applications.toml"]
+        );
+        let lock = directory.join(".applications.toml.wayexpand.lock");
+        assert_eq!(std::fs::metadata(lock).unwrap().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&*directory).unwrap();
+    }
+
+    /// A writer that does not take the lock replaced the file during the
+    /// update: report a conflict and keep its version.
+    #[test]
+    fn an_external_change_during_an_update_is_a_conflict() {
+        let directory = private_directory();
+        let path = directory.join("applications.toml");
+        ProfileAssignments::default().save(&path).unwrap();
+        let error = ProfileAssignments::update(&path, |assignments| {
+            assignments
+                .applications
+                .insert("org.example.mine".into(), "work".into());
+            let mut external = ProfileAssignments::default();
+            external
+                .applications
+                .insert("org.example.theirs".into(), "personal".into());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            external.save(&path).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(error, super::ProfileAssignmentsError::Conflict));
+        let saved = ProfileAssignments::load(&path).unwrap();
+        assert_eq!(
+            saved.profile_for_app(Some("org.example.theirs")),
+            Some("personal")
+        );
+        assert_eq!(saved.profile_for_app(Some("org.example.mine")), None);
+
+        // A change that fails saves nothing.
+        let error = ProfileAssignments::update(&path, |assignments| {
+            assignments.applications.clear();
+            Err::<(), _>(super::ProfileAssignmentsError::Invalid("refused".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, super::ProfileAssignmentsError::Invalid(_)));
+        assert_eq!(ProfileAssignments::load(&path).unwrap(), saved);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A commit that fails leaves the old mapping and no temporary file.
+    #[test]
+    fn a_failed_commit_leaves_no_temporary_file() {
+        let directory = private_directory();
+        // The mapping's path is taken by a directory, so the final rename
+        // fails after the temporary file was written.
+        let path = directory.join("applications.toml");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), "").unwrap();
+        let mut assignments = ProfileAssignments::default();
+        assignments
+            .applications
+            .insert("org.example.app".into(), "work".into());
+        assert!(matches!(
+            assignments.save(&path),
+            Err(super::ProfileAssignmentsError::Write(_))
+        ));
+        assert_eq!(names(&directory), ["applications.toml"]);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
