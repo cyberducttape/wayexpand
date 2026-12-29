@@ -17,9 +17,6 @@ pub struct ImportMergeStats {
     pub conflicts_kept: usize,
 }
 
-/// Merge `imported` into `current` without replacing anything the library
-/// already has. Returns the merged configuration, what happened, and the
-/// snippets that were added.
 /// [`merge_imported_expansions`] for a library served with other layers:
 /// `layer_expansions` count as existing snippets (an imported trigger one
 /// of them defines is a conflict), but only `current` and the added
@@ -37,6 +34,9 @@ pub fn merge_imported_expansions_beside_layers(
     (merged, stats, added)
 }
 
+/// Merge `imported` into `current` without replacing anything the library
+/// already has. Returns the merged configuration, what happened, and the
+/// snippets that were added.
 pub fn merge_imported_expansions(
     current: &Config,
     imported: &Config,
