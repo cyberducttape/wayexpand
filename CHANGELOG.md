@@ -26,6 +26,16 @@ All notable changes to WayExpand are documented here.
   actually connected to instead of the address file, and logs competing
   daemons explicitly (WX-1229-01). WayExpand never stops IBus processes
   itself.
+- Inspecting a library no longer writes to it. `doctor`, `validate`,
+  `list`, `search`, `fleet status`, `metrics`, the GUI's compatibility
+  summary and fleet status, the picker, and editor/import validation used
+  to migrate legacy snippet IDs into `snippets.d` layer files and writable
+  installed packs (and `validate`, `list`, `search`, `fleet status` and
+  `metrics` also into the primary file), changing their bytes and
+  modification times. Layered loads now take an explicit
+  `LibraryLoadMode` (`Inspect`, `ValidateCandidate`, `Activate`); only the
+  daemon and the IBus engine activate, and only activation persists IDs
+  (WX-1229-03).
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

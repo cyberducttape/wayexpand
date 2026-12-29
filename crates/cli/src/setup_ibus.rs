@@ -4709,6 +4709,7 @@ mod tests {
                 original.config.clone(),
                 original.source(),
                 &wayexpand_core::OrganizationPolicy::default(),
+                wayexpand_core::LibraryLoadMode::Inspect,
             )
             .unwrap()
             .config
@@ -4744,6 +4745,7 @@ mod tests {
                 after.config.clone(),
                 after.source(),
                 &wayexpand_core::OrganizationPolicy::default(),
+                wayexpand_core::LibraryLoadMode::Inspect,
             )
             .unwrap()
             .config

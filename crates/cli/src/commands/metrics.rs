@@ -182,7 +182,7 @@ pub(crate) fn metrics_command(args: Args) -> Result<()> {
 }
 
 fn config_metrics(path: &Path) -> ConfigMetrics {
-    let Ok(loaded) = Config::load_versioned(path) else {
+    let Ok(loaded) = Config::load_read_only(path) else {
         return ConfigMetrics::Invalid;
     };
     let base_source = loaded.source().to_owned();
@@ -193,6 +193,7 @@ fn config_metrics(path: &Path) -> ConfigMetrics {
         loaded.config,
         &base_source,
         &policy,
+        wayexpand_core::LibraryLoadMode::Inspect,
     ) {
         Ok(fleet) => ConfigMetrics::Valid {
             files_loaded: fleet.stats.total_files_loaded,

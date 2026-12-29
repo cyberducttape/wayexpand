@@ -17,7 +17,7 @@ use std::{
 use tracing::{info, warn};
 use wayexpand_core::{
     default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
-    OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
+    LibraryLoadMode, OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
 };
 use wayexpand_session::{Compositor, SessionResolution, WindowTrackerKind};
 use zbus::{
@@ -539,10 +539,17 @@ pub(crate) fn build_effective_config(
         let before = FleetConfig::standard_source_signature_for_policy(policy);
         let base = (*snapshot.config).clone();
         let merged = match snapshot.source.as_deref() {
-            Some(source) => {
-                FleetConfig::load_standard_with_base_source_and_policy(base, source, policy)
-            }
-            None => FleetConfig::load_standard_with_base_and_policy(base, policy),
+            Some(source) => FleetConfig::load_standard_with_base_source_and_policy(
+                base,
+                source,
+                policy,
+                LibraryLoadMode::Activate,
+            ),
+            None => FleetConfig::load_standard_with_base_and_policy(
+                base,
+                policy,
+                LibraryLoadMode::Activate,
+            ),
         }
         .map_err(|error| error.safe_summary())?;
         let after = FleetConfig::standard_source_signature_for_policy(policy);

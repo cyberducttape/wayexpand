@@ -629,7 +629,7 @@ impl FleetConfig {
     fn load_standard_with_policy(policy: &OrganizationPolicy) -> Result<Self, FleetError> {
         let mut budget = DiscoveryBudget::default();
         let sources = standard_layer_dirs_with_budget(&mut budget)?;
-        Self::load_sources_with_budget(sources, policy, None, budget)
+        Self::load_sources_with_budget(sources, policy, None, budget, LibraryLoadMode::Inspect)
     }
 
     fn load_sources_with_budget(
@@ -637,6 +637,7 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
         mut discovery_budget: DiscoveryBudget,
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
         preflight_sources_with_budget(&sources, policy, base_source_bytes, &mut discovery_budget)?;
         let mut load_budget = if base_source_bytes.is_some() {
@@ -645,6 +646,7 @@ impl FleetConfig {
             DiscoveryBudget::default()
         };
         let mut merger = ConfigMerger::new();
+        merger.read_only = !mode.persists_ids();
         let mut pack_directories = BTreeMap::new();
         let mut policy_violations = Vec::new();
         for (dir, layer_name) in sources {
@@ -853,16 +855,21 @@ impl FleetConfig {
     /// **Policy enforcement:** If organization policy restricts allowed_packs,
     /// pack-sourced expansions not in the allowed list are filtered out.
     pub fn load_standard_with_base(base: Config) -> Result<Self, FleetError> {
-        Self::load_standard_with_base_and_policy(base, &OrganizationPolicy::default())
+        Self::load_standard_with_base_and_policy(
+            base,
+            &OrganizationPolicy::default(),
+            LibraryLoadMode::Inspect,
+        )
     }
 
     /// Load fleet layers while applying the administrator-owned policy.
     pub fn load_standard_with_base_and_policy(
         base: Config,
         policy: &OrganizationPolicy,
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_non_defaults(&base.settings);
-        Self::load_standard_with_base_fields_and_policy(base, fields, policy, Some(0))
+        Self::load_standard_with_base_fields_and_policy(base, fields, policy, Some(0), mode)
     }
 
     /// Load fleet layers using the exact primary-config setting keys. This
@@ -872,6 +879,7 @@ impl FleetConfig {
         base: Config,
         base_source: &str,
         policy: &OrganizationPolicy,
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_source(base_source);
         Self::load_standard_with_base_fields_and_policy(
@@ -879,6 +887,7 @@ impl FleetConfig {
             fields,
             policy,
             Some(base_source.len() as u64),
+            mode,
         )
     }
 
@@ -890,13 +899,21 @@ impl FleetConfig {
     /// This is how a mutation validates the effective library it would
     /// produce *before* publishing it, so an invalid result is never visible
     /// to the daemon or the IBus engine: a pack install stages the pack, a
-    /// library sync stages the incoming tree.
+    /// library sync stages the incoming tree. It never writes: `mode` is
+    /// [`LibraryLoadMode::Inspect`] or [`LibraryLoadMode::ValidateCandidate`];
+    /// [`LibraryLoadMode::Activate`] is refused as an inspection.
     pub fn load_standard_candidate(
         base: Config,
         base_source: &str,
         policy: &OrganizationPolicy,
         candidate: &CandidateLayers<'_>,
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
+        let mode = if mode.persists_ids() {
+            LibraryLoadMode::ValidateCandidate
+        } else {
+            mode
+        };
         let fields = setting_fields_from_source(base_source);
         Self::load_standard_with_edited_sources(
             base,
@@ -904,6 +921,7 @@ impl FleetConfig {
             policy,
             Some(base_source.len() as u64),
             |sources| candidate.apply(sources),
+            mode,
         )
     }
 
@@ -912,6 +930,7 @@ impl FleetConfig {
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
         Self::load_standard_with_edited_sources(
             base,
@@ -919,6 +938,7 @@ impl FleetConfig {
             policy,
             base_source_bytes,
             |_| {},
+            mode,
         )
     }
 
@@ -928,6 +948,7 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
         edit_sources: impl FnOnce(&mut Vec<(PathBuf, String)>),
+        mode: LibraryLoadMode,
     ) -> Result<Self, FleetError> {
         let mut budget = if base_source_bytes.is_some() {
             DiscoveryBudget::with_base_file()
@@ -936,7 +957,8 @@ impl FleetConfig {
         };
         let mut sources = standard_layer_dirs_with_budget(&mut budget)?;
         edit_sources(&mut sources);
-        let fleet = Self::load_sources_with_budget(sources, policy, base_source_bytes, budget)?;
+        let fleet =
+            Self::load_sources_with_budget(sources, policy, base_source_bytes, budget, mode)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
             .config
@@ -1361,8 +1383,35 @@ struct ConfigMerger {
     expansion_candidates: usize,
     hotkey_candidates: usize,
     stats: MergeStats,
-    /// Validation only: load layers without persisting legacy-ID migration.
+    /// Load layers without persisting legacy-ID migration. Only an
+    /// [`LibraryLoadMode::Activate`] load clears it.
     read_only: bool,
+}
+
+/// What loading a layered library may do to the files it reads
+/// (WX-1229-03). Legacy layer files (snippets without IDs) get IDs on every
+/// load; only activation writes them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryLoadMode {
+    /// Diagnostics and display (doctor, metrics, GUI summaries, the
+    /// picker): never write. Legacy snippets get deterministic in-memory
+    /// IDs.
+    Inspect,
+    /// Checking a staged or edited library before it is published: never
+    /// write.
+    ValidateCandidate,
+    /// Serving the library (the daemon and the IBus engine): legacy IDs in
+    /// writable layer files are persisted, so usage and undo stay attached
+    /// to stable IDs. Root-owned layers this process cannot write keep
+    /// in-memory IDs.
+    Activate,
+}
+
+impl LibraryLoadMode {
+    /// Whether this load may write migrated snippet IDs to layer files.
+    pub fn persists_ids(self) -> bool {
+        matches!(self, Self::Activate)
+    }
 }
 
 impl ConfigMerger {
@@ -1375,7 +1424,7 @@ impl ConfigMerger {
             expansion_candidates: 0,
             hotkey_candidates: 0,
             stats: MergeStats::default(),
-            read_only: false,
+            read_only: true,
         }
     }
 
@@ -2547,6 +2596,7 @@ disable_commands = true
             &policy,
             None,
             DiscoveryBudget::default(),
+            LibraryLoadMode::Inspect,
         )
         .unwrap();
         let fleet =
@@ -2578,6 +2628,7 @@ disable_commands = true
             &audit,
             None,
             DiscoveryBudget::default(),
+            LibraryLoadMode::Inspect,
         )
         .unwrap();
         let fleet =

@@ -125,6 +125,7 @@ enabled = true
         reloaded.config.clone(),
         reloaded.source(),
         &OrganizationPolicy::default(),
+        crate::LibraryLoadMode::Inspect,
     )
     .unwrap();
     assert_eq!(
