@@ -32,7 +32,12 @@ const CONSISTENCY_ATTEMPTS: usize = 3;
 /// - A profile library of the default library (`profiles/<name>.toml`
 ///   beside it) is served the same way: the daemon and the IBus engine
 ///   serve a profile with the layers exactly when its primary gets them, so
-///   an edit to a profile must be checked against them too.
+///   an edit to a profile must be checked against them too. A custom
+///   primary kept beside the default file shares this `profiles/`
+///   directory, so a path alone cannot tell whose profile it is; it follows
+///   the default library, which the bundled units serve. To serve such a
+///   primary and its profiles alone, use `WAYEXPAND_CONFIG` or keep the
+///   custom primary in its own directory.
 /// - Any other file, even one next to the default, is served alone.
 ///
 /// A default library that does not exist yet matches only by its literal
@@ -56,16 +61,21 @@ fn same_file(left: &Path, right: &Path) -> bool {
 /// `<default directory>/profiles/<name>.toml`, other than the assignment
 /// file, which is not a library.
 fn is_default_profile_library(path: &Path, default: &Path) -> bool {
-    let Some(directory) = path.parent() else {
-        return false;
-    };
-    path.extension()
+    if !(path
+        .extension()
         .is_some_and(|extension| extension == "toml")
         && path
             .file_stem()
-            .is_some_and(|stem| !stem.is_empty() && stem != "applications")
-        && directory.file_name().is_some_and(|name| name == "profiles")
-        && same_file(parent_or_current(directory), parent_or_current(default))
+            .is_some_and(|stem| !stem.is_empty() && stem != "applications"))
+    {
+        return false;
+    }
+    // Resolve the containing directory, so `work.toml` or `./work.toml`
+    // given from inside `profiles/` is recognized too.
+    let directory = parent_or_current(path);
+    let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    directory.file_name().is_some_and(|name| name == "profiles")
+        && same_file(parent_or_current(&directory), parent_or_current(default))
 }
 
 /// A path's directory; `.` for a bare file name (whose parent is "").

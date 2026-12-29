@@ -208,8 +208,14 @@ fn the_served_library_matches_the_daemon() {
         "profiles/work.toml"
     )));
     std::env::set_current_dir(config_home.join("wayexpand/profiles")).unwrap();
-    assert!(wayexpand_core::serves_standard_layers(Path::new(
-        "../profiles/work.toml"
+    for relative in ["../profiles/work.toml", "work.toml", "./work.toml"] {
+        assert!(
+            wayexpand_core::serves_standard_layers(Path::new(relative)),
+            "{relative}"
+        );
+    }
+    assert!(!wayexpand_core::serves_standard_layers(Path::new(
+        "applications.toml"
     )));
     std::env::set_current_dir(previous_directory).unwrap();
     // The assignment file is not a library, and a custom library's
