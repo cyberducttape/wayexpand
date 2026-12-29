@@ -71,7 +71,7 @@ pub enum FleetError {
     },
     #[error("organization policy is not allowed in fleet layer file {file}; use /etc/wayexpand/policy.toml")]
     OrganizationPolicyInLayer { file: String },
-    #[error("organization fleet path {path} is not owned by root (uid {uid})")]
+    #[error("organization fleet path {path} is not owned by root")]
     OrganizationPathNotRootOwned { path: String, uid: u32 },
     #[error("organization fleet directory {path} must be a real, non-writable directory")]
     InvalidOrganizationDirectory { path: String },
