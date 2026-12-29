@@ -710,6 +710,73 @@ pub struct TriggerRisk {
     pub reason: String,
 }
 
+/// A note about a hotkey or the undo chord: one that can never run, or two
+/// that may name the same key (WX-1229-06/07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HotkeyNote {
+    pub chord: String,
+    pub reason: String,
+}
+
+/// Notes about enabled hotkeys and the undo chord that validation accepts
+/// but that may not behave as written: a key name no backend reports, so
+/// the binding never runs; or two bindings with Shift held whose keys are a
+/// digit and a symbol, which several layouts put on one key (Shift+1 types
+/// `!` on a US layout, `1` on a French one). When one key carries both
+/// names, the binding naming the symbol it types runs and the daemon
+/// reports the other as shadowed; which pairs collide depends on the active
+/// layout, so this is only a note.
+pub fn hotkey_notes(config: &Config) -> Vec<HotkeyNote> {
+    let mut bindings: Vec<(String, crate::KeyChord)> = config
+        .hotkey
+        .iter()
+        .filter(|hotkey| hotkey.enabled)
+        .map(|hotkey| hotkey.chord.as_str())
+        .chain(config.settings.undo_chord.as_deref())
+        .filter_map(|text| Some((text.to_owned(), crate::KeyChord::parse(text).ok()?)))
+        .collect();
+    bindings.dedup_by(|left, right| left.0 == right.0);
+    let mut notes = Vec::new();
+    for (text, chord) in &bindings {
+        if !chord.key_is_known() {
+            notes.push(HotkeyNote {
+                chord: text.clone(),
+                reason: format!(
+                    "{} is not a key name the keyboard reports, so this binding never runs; \
+                     use an XKB keysym name such as exclam, slash or F5",
+                    chord.key
+                ),
+            });
+        }
+    }
+    let is_digit = |key: &str| key.len() == 1 && key.as_bytes()[0].is_ascii_digit();
+    // A Latin-1 symbol other than a letter or digit (EXCLAM, AMPERSAND,
+    // EACUTE, SECTION): what a number-row key types on some level.
+    let is_symbol = |key: &str| {
+        (0x20u32..=0xff).any(|raw| {
+            !char::from(raw as u8).is_ascii_alphanumeric()
+                && xkeysym::Keysym::new(raw)
+                    .name()
+                    .is_some_and(|name| name.trim_start_matches("XK_").eq_ignore_ascii_case(key))
+        })
+    };
+    for (index, (text, chord)) in bindings.iter().enumerate() {
+        for (other_text, other) in &bindings[index + 1..] {
+            let digit_and_symbol = (is_digit(&chord.key) && is_symbol(&other.key))
+                || (is_symbol(&chord.key) && is_digit(&other.key));
+            if chord.modifiers == other.modifiers && chord.modifiers.shift && digit_and_symbol {
+                notes.push(HotkeyNote {
+                    chord: format!("{text} / {other_text}"),
+                    reason: "on keyboard layouts where one key types both, the binding naming \
+                             the typed symbol runs and the other is shadowed"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    notes
+}
+
 struct TriggerAppScope {
     unrestricted: bool,
     filters: Vec<AppFilter>,

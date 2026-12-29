@@ -223,9 +223,6 @@ impl ExpansionEngine {
     /// Check if a key chord is the configured undo chord. Used to preserve
     /// undo validity across the chord that triggers it.
     pub fn is_undo_chord(&self, chord: &KeyChord) -> bool {
-        self.validated
-            .undo_chord
-            .as_ref()
-            .is_some_and(|undo| undo.matches(chord))
+        self.key_binding(chord).binding == Some(super::hotkeys::KeyBinding::Undo)
     }
 }

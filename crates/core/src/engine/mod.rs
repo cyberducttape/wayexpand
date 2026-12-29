@@ -21,6 +21,7 @@ pub use commands::{
     ProcessWaitFailure, ProcessWaitOperation,
 };
 pub use explain::{CheckStatus, ExplainCheck, Explanation, RouteFit};
+pub use hotkeys::{KeyBinding, KeyResolution};
 pub use insertion::InsertError;
 pub use state::{
     ExpansionResult, InputEvent, MatchPlan, PendingExpansionDispatch, PendingExpansionResult,
@@ -153,6 +154,9 @@ pub struct ExpansionEngine {
     /// lifecycle updates, but it must not produce automatic expansions.
     backend_policy_blocked: bool,
     compatibility_mode_override: Option<crate::CompatibilityMode>,
+    /// Pairs of configured chords (the one that ran, the one it shadowed)
+    /// already reported by [`Self::take_new_key_ambiguity`].
+    reported_key_ambiguities: std::collections::HashSet<(String, String)>,
     /// Compiled app-id globs corresponding positionally to `app_filters`.
     app_filter_globs: Vec<Vec<Option<GlobPattern>>>,
     /// `settings.terminal_apps`, parsed and compiled.
@@ -468,6 +472,7 @@ impl ExpansionEngine {
             runtime_policy: validated.resolved_policy.clone(),
             backend_policy_blocked: false,
             compatibility_mode_override: None,
+            reported_key_ambiguities: std::collections::HashSet::new(),
             app_filter_globs,
             terminal_app_scope,
             terminal_apps_len,

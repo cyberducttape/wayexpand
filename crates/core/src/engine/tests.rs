@@ -846,6 +846,70 @@ fn active_composition_suspends_matching_until_commit() {
     assert_eq!(results.pop().unwrap().insert, "Hello from Wayland!");
 }
 
+/// WX-1229-06/07: spellings that name the same key are one binding, so two
+/// of them are a duplicate; validation notes unknown keys and digit/symbol
+/// pairs that some layouts put on one key.
+#[test]
+fn equivalent_key_spellings_are_duplicates_and_doubtful_bindings_are_noted() {
+    let hotkeys = |chords: &[&str]| {
+        chords
+            .iter()
+            .map(|chord| {
+                format!(
+                    "[[hotkey]]\nchord = {chord:?}\n[hotkey.command]\nprogram = \"/bin/true\"\n"
+                )
+            })
+            .collect::<String>()
+    };
+    for pair in [
+        ["Ctrl+Return", "Ctrl+KP_Enter"],
+        ["Ctrl+Page_Up", "Ctrl+Prior"],
+        ["Ctrl+PgDn", "Ctrl+Next"],
+        ["Ctrl+Shift+!", "Ctrl+Shift+exclam"],
+        ["Ctrl+ä", "Ctrl+adiaeresis"],
+    ] {
+        assert!(
+            matches!(
+                Config::parse(&hotkeys(&pair)),
+                Err(crate::ConfigError::DuplicateHotkey { .. })
+            ),
+            "{pair:?}"
+        );
+    }
+    let undo = format!(
+        "[settings]\nundo_chord = \"Ctrl+Shift+!\"\n{}",
+        hotkeys(&["Ctrl+Shift+exclam"])
+    );
+    assert!(matches!(
+        Config::parse(&undo),
+        Err(crate::ConfigError::UndoHotkeyCollision { .. })
+    ));
+
+    let config = Config::parse(&format!(
+        "[settings]\nundo_chord = \"Ctrl+Shift+1\"\n{}",
+        hotkeys(&[
+            "Ctrl+Shift+&",
+            "Ctrl+PrintScreen",
+            "Ctrl+Shift+A",
+            "Ctrl+Shift+2"
+        ])
+    ))
+    .unwrap();
+    let notes = crate::hotkey_notes(&config);
+    let chords: Vec<&str> = notes.iter().map(|note| note.chord.as_str()).collect();
+    assert_eq!(
+        chords,
+        // Which digit `&` shares a key with depends on the layout (7 on a
+        // US one, 1 on a French one), so each pair is noted; letters are not.
+        [
+            "Ctrl+PrintScreen",
+            "Ctrl+Shift+& / Ctrl+Shift+2",
+            "Ctrl+Shift+& / Ctrl+Shift+1"
+        ],
+        "{notes:?}"
+    );
+}
+
 #[test]
 fn a_shifted_hotkey_fires_by_its_alternate_key_name() {
     let config = Config::parse(

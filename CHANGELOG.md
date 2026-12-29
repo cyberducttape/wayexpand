@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Hotkeys written with literal punctuation or accented keys
+  (`Ctrl+Shift+!`, `Ctrl+/`, `Ctrl+ä`) now fire: the key is read as the
+  keysym that types it, which is what the keyboard reports. The plus key is
+  written `plus`. When a key's two names (its symbol and its unshifted or
+  Latin name) are bound to different actions, only the one naming the
+  symbol runs, the undo chord included, so one key press can no longer run
+  both a hotkey and undo; the daemon logs the shadowed binding.
+  `wayexpand validate` notes chords naming unknown keys and Shift
+  digit/symbol pairs that share a key on some layouts (`hotkey_notes` in
+  `--json`) (WX-1229-06, WX-1229-07).
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

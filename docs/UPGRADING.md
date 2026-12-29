@@ -77,6 +77,26 @@ to load although only one of them could ever fire; it is now rejected with
 `duplicate hotkey in entries N and M`. Run `wayexpand validate` before
 upgrading and remove the binding you do not use.
 
+A literal punctuation or accented key in a chord now names the keysym that
+types it, which is what the keyboard reports: `Ctrl+Shift+!` is
+`Ctrl+Shift+exclam`, `Ctrl+/` is `Ctrl+slash`, `Ctrl+ä` is
+`Ctrl+adiaeresis`. Such chords used to load but never fire; they work now,
+and a configuration that also binds the keysym spelling is rejected as a
+duplicate in the same way. The plus key is written `plus` (`Ctrl+plus`),
+since `+` separates the parts of a chord; `Ctrl++` is rejected with that
+hint.
+
+A key carries two names when Shift changes its symbol (Shift+1 types `!`
+on a US layout and is reported as `exclam` with `1` as its other name) or
+when a non-Latin layout is active (C on a Russian layout is `Cyrillic_es`
+with `C`). A hotkey or the undo chord may use either name. When both names
+of one key are bound to different actions, only the binding naming the
+symbol the key types runs, the undo chord included, so one key press never
+runs two actions; the daemon logs the shadowed binding once.
+`wayexpand validate` prints a `hotkey note` for a chord naming a key no
+keyboard reports (`Ctrl+PrintScreen`; XKB calls it `Print`) and for Shift
+bindings on a digit and a symbol, which share one key on some layouts.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable
