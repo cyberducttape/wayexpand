@@ -150,12 +150,12 @@ fn canonical_key_name(name: &str) -> String {
         }
     }
     let upper = name.to_ascii_uppercase();
-    if let Some(character) = unicode_key_name_code_point(&upper).and_then(char::from_u32) {
-        // `U1F600` and `U0001F600` name the same key, and `U00E9` is the
-        // key capture reports as EACUTE: use the name capture reports.
-        if let Some(name) = character_keysym_name(character) {
-            return name;
-        }
+    if let Some(code_point) = unicode_key_name_code_point(&upper) {
+        // `U1F600` and `U0001F600` name the same Unicode keysym; capture
+        // reports xkbcommon's spelling. A `U` name stays a Unicode keysym
+        // name: a keymap that uses the Unicode keysym (`U03C8`) is reported
+        // by that name, not as the legacy keysym (GREEK_PSI).
+        return unicode_key_name(code_point);
     }
     match upper.as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_owned(),
@@ -389,8 +389,8 @@ mod tests {
     }
 
     /// Capture reports an unnamed supplementary character as `U` and eight
-    /// hex digits (xkbcommon's spelling); every way of writing that key, and
-    /// a `U` name for a character with its own keysym, matches it.
+    /// hex digits (xkbcommon's spelling); every way of writing that key
+    /// matches it.
     #[test]
     fn unicode_key_names_use_the_spelling_capture_reports() {
         for written in ["Ctrl+😀", "Ctrl+U1F600", "Ctrl+u0001f600", "Ctrl+U01F600"] {
@@ -398,8 +398,8 @@ mod tests {
             assert_eq!(chord.key, "U0001F600", "{written}");
             assert!(chord.key_is_known(), "{written}");
         }
-        assert_eq!(KeyChord::parse("Ctrl+U00E9").unwrap().key, "EACUTE");
-        assert_eq!(KeyChord::parse("Ctrl+U0021").unwrap().key, "EXCLAM");
+        // A `U` name stays the Unicode keysym capture reports for it.
+        assert_eq!(KeyChord::parse("Ctrl+u03c8").unwrap().key, "U03C8");
         // Not a Unicode scalar value: left as written, and unknown.
         let surrogate = KeyChord::parse("Ctrl+UD800").unwrap();
         assert_eq!(surrogate.key, "UD800");

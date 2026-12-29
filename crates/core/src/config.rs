@@ -1652,8 +1652,12 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let (migrated, _) =
-                edit::render_mutation(&current.source, ConfigMutation::AssignMissingIds)?;
+            // Persist the IDs read-only loads already use for this file, so
+            // an editor or picker that opened it before the migration keeps
+            // finding the same snippets afterwards.
+            let mut config = current.config.clone();
+            assign_read_only_legacy_ids(&mut config, &current.source, &resolved);
+            let migrated = add_missing_expansion_ids(&current.source, &config)?;
             Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {

@@ -233,6 +233,10 @@ fn build_libraries(
 #[derive(PartialEq, Eq)]
 struct SourceSignature {
     assignments: FileStamp,
+    /// Why the assignments could not be read, if they could not. A repair
+    /// that changes no file stamp (`chmod 700 profiles`, say) still changes
+    /// this, so the cached failure is not kept.
+    assignments_error: Option<String>,
     profiles: Vec<(String, FileStamp)>,
     layers: u64,
 }
@@ -261,6 +265,7 @@ fn signature(
     profiles.dedup();
     SourceSignature {
         assignments: assignments_stamp,
+        assignments_error: None,
         profiles,
         layers: if fleet {
             FleetConfig::standard_source_signature_for_policy(policy)
@@ -336,6 +341,7 @@ fn refresh(
         fleet,
         policy,
     );
+    current.assignments_error = assignments_error.clone();
     if built.as_ref() == Some(&current) {
         return;
     }
@@ -348,13 +354,14 @@ fn refresh(
             coherent = false;
             for _ in 0..BUILD_ATTEMPTS {
                 profile_libraries = build_libraries(primary_path, &assignments, fleet, policy);
-                let after = signature(
+                let mut after = signature(
                     primary_path,
                     Some(&assignments),
                     assignments_stamp,
                     fleet,
                     policy,
                 );
+                after.assignments_error = assignments_error.clone();
                 let stable = after == current;
                 current = after;
                 if stable {
@@ -604,6 +611,60 @@ mod tests {
                 .choose(Some("org.example.mail"), &primary),
             ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repair that changes no file stamp (here the profile directory's
+    /// mode) still clears a cached assignment failure.
+    #[test]
+    fn repairing_the_profile_directory_clears_the_pause() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-profile-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        private_dir(&root);
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        std::fs::set_permissions(
+            &profiles,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        let mut refresh_now = || {
+            refresh(
+                &slot,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            Arc::clone(&slot.lock().unwrap())
+        };
+        assert!(refresh_now().assignments_unavailable);
+        std::fs::set_permissions(
+            &profiles,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(!refresh_now().assignments_unavailable);
+        assert!(telemetry
+            .snapshot()
+            .application_profiles
+            .unwrap()
+            .assignments_error
+            .is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

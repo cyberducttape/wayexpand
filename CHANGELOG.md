@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The legacy snippet ID migration writes the same IDs that read-only loads
+  already use, so a picker or editor opened before the daemon activates a
+  library keeps finding its snippets afterwards.
+- The IBus engine clears a cached profile-assignment failure after a repair
+  that changes no file, such as `chmod 700` on the profiles directory.
 - A failed `application-profiles` check reports `WX-IBUS-PROFILES-001`, so
   `wayexpand doctor` no longer calls an IBus route working while assigned
   applications cannot expand.
@@ -34,8 +39,7 @@ All notable changes to WayExpand are documented here.
 - A hotkey or `undo_chord` written as `Ctrl++` reports how to write the plus
   key (`Ctrl+plus`) instead of a generic error.
 - Hotkeys on unnamed characters outside the Basic Multilingual Plane (`😀`,
-  `U1F600`) use the name capture reports (`U0001F600`), so they fire; a `U`
-  name for a character with its own keysym (`U00E9`) matches it too.
+  `U1F600`) use the name capture reports (`U0001F600`), so they fire.
 - `wayexpand profile assign-app` warns when the running daemon has no window
   tracking: while any assignment exists, an application that cannot be
   identified pauses matching, so such a route would stop expanding in every

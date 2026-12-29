@@ -2405,3 +2405,31 @@ fn a_literal_plus_chord_tells_how_to_write_the_plus_key() {
     assert!(undo.to_string().contains("Ctrl+plus"), "{undo}");
     assert!(undo.safe_summary().contains("Ctrl+plus"));
 }
+
+/// The legacy ID migration persists the IDs read-only loads already use,
+/// so an editor or picker opened before activation keeps its snippets.
+#[test]
+fn legacy_id_migration_persists_the_read_only_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-same-ids-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    fs::write(
+        &path,
+        "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\nenabled = false\n\n[[expansion]]\ntrigger = \";c\"\nreplacement = \"c\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ids = |config: &Config| -> Vec<String> {
+        config.expansion.iter().map(|e| e.id.clone()).collect()
+    };
+    let read_only = ids(&Config::load_read_only(&path).unwrap().config);
+    let migrated = Config::load_versioned(&path).unwrap();
+    assert!(migrated.source().contains("id = "));
+    assert_eq!(ids(&migrated.config), read_only);
+    fs::remove_dir_all(&directory).unwrap();
+}
