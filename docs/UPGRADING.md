@@ -67,6 +67,16 @@ reports `update_required`; run `wayexpand setup` first, then log out. When
 no copy is installed, or GNOME Shell has not loaded it, the check reports
 `not_installed` or `not_in_use` and needs nothing.
 
+### Hotkeys naming the same key two ways (next release)
+
+Hotkey chords now name `Return`/`KP_Enter` and `Enter`, `Escape` and `Esc`,
+and `Page_Up`/`PageUp`/`PgUp` and `Prior` (likewise Page Down and `Next`) as
+the same key, because that is how captured keys arrive. A configuration with
+two hotkeys on such a pair, for example `Ctrl+Return` and `Ctrl+Enter`, used
+to load although only one of them could ever fire; it is now rejected with
+`duplicate hotkey in entries N and M`. Run `wayexpand validate` before
+upgrading and remove the binding you do not use.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable
