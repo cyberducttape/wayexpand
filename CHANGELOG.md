@@ -4,6 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A failed `application-profiles` check reports `WX-IBUS-PROFILES-001`, so
+  `wayexpand doctor` no longer calls an IBus route working while assigned
+  applications cannot expand.
 - `wayexpand setup --backend ibus --terminals` now does what it says: it turns
   on terminal expansion through IBus (`ibus_terminal_preedit`) and fills an
   empty `terminal_apps`. The option reached setup as off, so it changed

@@ -63,7 +63,9 @@ that fails to load pauses matching only in its applications' fields. A
 rejected assignment file keeps the last valid assignments; if none was ever
 valid, every field pauses until it is fixed.
 
-`wayexpand ibus status` reports this as the `application-profiles` check, and
+`wayexpand ibus status` reports this as the `application-profiles` check
+(`WX-IBUS-PROFILES-001` when it fails, which `wayexpand doctor` counts as a
+route problem), and
 the engine's status file records, per recent field, the profile it served or
 why matching paused (`paused-unknown-application`,
 `paused-profile-unavailable`). Application IDs are not recorded there. The

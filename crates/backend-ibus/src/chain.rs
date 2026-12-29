@@ -819,6 +819,13 @@ fn check(
             })
             .or_else(|| (state == IbusCheckState::Fail && id == "daemon").then_some("WX-IBUS-004"))
             .or_else(|| {
+                // A failure pauses matching for whole applications (or every
+                // field), so doctor must count it; a field whose application
+                // was not identified is a warning about that field only.
+                (state == IbusCheckState::Fail && id == "application-profiles")
+                    .then_some("WX-IBUS-PROFILES-001")
+            })
+            .or_else(|| {
                 (state != IbusCheckState::Pass && id == "field-input").then_some("WX-IBUS-003")
             })
             .or_else(|| {
@@ -3237,6 +3244,8 @@ mod tests {
         );
         let broken = application_profiles_check(Some(&reading(Some(profiles(2, 1, 1)))));
         assert_eq!(broken.state, IbusCheckState::Fail);
+        // Doctor counts only checks with a problem ID.
+        assert_eq!(broken.problem_id, Some("WX-IBUS-PROFILES-001"));
         assert!(broken.detail.contains("1 assigned profile"));
         let mut rejected = profiles(0, 0, 0);
         rejected.assignments_error = Some("profile assignments are invalid".into());
@@ -3266,6 +3275,7 @@ mod tests {
         let unknown = application_profiles_check(Some(&reading(Some(profiles(1, 1, 0)))));
         assert_eq!(unknown.state, IbusCheckState::Warn);
         assert!(unknown.detail.contains("could not be identified"));
+        assert_eq!(unknown.problem_id, None);
 
         assert_eq!(application_profiles_check(None).state, IbusCheckState::Skip);
     }
