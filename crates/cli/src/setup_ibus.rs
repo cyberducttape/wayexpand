@@ -2796,7 +2796,7 @@ enum CompanionService {
 
 /// Phase 1: everything setup needs, checked before anything changes.
 fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<CompanionService> {
-    require_coordinated_ibus_fallback(options.terminals, options.evdev_apps)?;
+    require_coordinated_ibus_fallback(options.evdev_apps)?;
     if command_output("sh", &["-c", "command -v ibus"]).is_none() {
         bail!(
             "IBus is not installed. {} Rerun `wayexpand setup --backend ibus`.",
@@ -3447,6 +3447,9 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
             return Ok(true);
         }
         disable_ibus_evdev_fallback(&mut transaction.config)?;
+        if options.terminals {
+            enable_ibus_terminals(&mut transaction.config)?;
+        }
         if companion != CompanionService::Terminals {
             let prepared = transaction
                 .prepared_file
@@ -3684,7 +3687,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
 /// unsupported application from a failed installation.
 fn terminal_expansion_note(preedit_enabled: bool) -> Option<&'static str> {
     (!preedit_enabled).then_some(
-        "Optional, terminals: GNOME Terminal, Ptyxis and other VTE terminals give IBus no text before the cursor, so WayExpand does not expand there by default. To try experimental terminal support, turn on \"Expand in terminals through IBus\" in WayExpand's settings, or set `ibus_terminal_preedit = true` under `[settings]`. If a snippet does not expand somewhere, `wayexpand why` tells an unsupported application apart from a setup problem.",
+        "Optional, terminals: GNOME Terminal, Ptyxis and other VTE terminals give IBus no text before the cursor, so WayExpand does not expand there by default. To try experimental terminal support, run `wayexpand setup --backend ibus --terminals` (it also covers Konsole and other terminals in `terminal_apps`), or turn on \"Expand in terminals through IBus\" in WayExpand's settings (`ibus_terminal_preedit = true` under `[settings]`). If a snippet does not expand somewhere, `wayexpand why` tells an unsupported application apart from a setup problem.",
     )
 }
 
@@ -3706,6 +3709,14 @@ fn disable_ibus_evdev_fallback_at(
     }
     let mut config = loaded.config.clone();
     config.settings.raw_capture_fallback_enabled = false;
+    // The retired companion served `terminal_apps`; IBus now expands there
+    // itself, holding a possible trigger as preedit, so terminals keep
+    // working with one owner.
+    let terminals_moved_to_ibus =
+        !config.settings.terminal_apps.is_empty() && !config.settings.ibus_terminal_preedit;
+    if terminals_moved_to_ibus {
+        config.settings.ibus_terminal_preedit = true;
+    }
     config.validate().map_err(|error| {
         config_error(format!(
             "configuration invalid after disabling IBus fallback: {}",
@@ -3725,13 +3736,62 @@ fn disable_ibus_evdev_fallback_at(
         ))
     })?;
     journal.note_write(revision);
-    step("Disabled the app-scoped evdev companion; IBus is the sole expansion owner until coordinated handoff is available");
+    step("Disabled the app-scoped evdev companion; IBus is the sole expansion owner");
+    if terminals_moved_to_ibus {
+        step(IBUS_TERMINALS_STEP);
+    }
     Ok(true)
 }
 
-pub(crate) fn require_coordinated_ibus_fallback(terminals: bool, evdev_apps: bool) -> Result<()> {
-    if terminals || evdev_apps {
-        bail!("WX-IBUS-FALLBACK-OWNERSHIP-001: app-scoped evdev fallback beside IBus is temporarily unavailable because runtime ownership is not yet coordinated atomically. Set up IBus alone, or choose a standalone evdev route; WayExpand will not enable two independent expansion owners.");
+const IBUS_TERMINALS_STEP: &str = "Terminals in terminal_apps now expand through IBus itself (ibus_terminal_preedit = true): a possible trigger is held at the cursor until it expands, so nothing has to be deleted";
+
+/// `--terminals` beside IBus: expand in `terminal_apps` through IBus itself
+/// (`ibus_terminal_preedit`), listing the common terminals when the list is
+/// empty. One owner, so nothing has to be coordinated with evdev.
+fn enable_ibus_terminals(journal: &mut ConfigMutationJournal) -> Result<()> {
+    let path = default_config_path();
+    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    let mut config = loaded.config.clone();
+    if config.settings.terminal_apps.is_empty() {
+        config.settings.terminal_apps = DEFAULT_TERMINAL_APPS
+            .iter()
+            .map(|app| (*app).to_owned())
+            .collect();
+    }
+    config.settings.ibus_terminal_preedit = true;
+    if config.settings == loaded.config.settings {
+        step("Terminals in terminal_apps already expand through IBus");
+        return Ok(());
+    }
+    config.validate().map_err(|error| {
+        config_error(format!(
+            "configuration invalid after edit: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.write_attempted = true;
+    let revision = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(config),
+    )
+    .map_err(|error| {
+        config_error(format!(
+            "could not save configuration: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.note_write(revision);
+    step(IBUS_TERMINALS_STEP);
+    Ok(())
+}
+
+/// Browsers on evdev beside IBus would need two expansion owners to agree at
+/// every keystroke, which is not coordinated; terminals go through IBus
+/// itself instead (`--terminals`).
+pub(crate) fn require_coordinated_ibus_fallback(evdev_apps: bool) -> Result<()> {
+    if evdev_apps {
+        bail!("WX-IBUS-FALLBACK-OWNERSHIP-001: app-scoped evdev fallback beside IBus is unavailable because runtime ownership is not coordinated atomically. Set up IBus alone (add --terminals to expand in terminals through IBus), or choose a standalone evdev route; WayExpand will not enable two independent expansion owners.");
     }
     Ok(())
 }
@@ -3803,17 +3863,58 @@ mod tests {
     }
 
     #[test]
-    fn ibus_setup_rejects_uncoordinated_evdev_companion_options() {
-        let terminals = require_coordinated_ibus_fallback(true, false)
-            .unwrap_err()
-            .to_string();
-        assert!(terminals.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
-
-        let applications = require_coordinated_ibus_fallback(false, true)
+    fn ibus_setup_rejects_the_uncoordinated_evdev_app_companion() {
+        // Browsers on evdev beside IBus would be a second owner. Terminals
+        // (`--terminals`) expand through IBus itself and are not refused.
+        let applications = require_coordinated_ibus_fallback(true)
             .unwrap_err()
             .to_string();
         assert!(applications.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
-        assert!(require_coordinated_ibus_fallback(false, false).is_ok());
+        assert!(applications.contains("--terminals"));
+        assert!(require_coordinated_ibus_fallback(false).is_ok());
+    }
+
+    #[test]
+    fn retiring_the_evdev_companion_moves_terminals_to_ibus_reversibly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-ibus-terminals-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        let write = |source: &str| {
+            fs::write(&path, source).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap());
+        let moved = Config::load(&path).unwrap().settings;
+        assert!(!moved.raw_capture_fallback_enabled);
+        assert!(
+            moved.ibus_terminal_preedit,
+            "terminals keep working through IBus"
+        );
+        journal.rollback().unwrap();
+        let restored = Config::load(&path).unwrap().settings;
+        assert!(restored.raw_capture_fallback_enabled);
+        assert!(!restored.ibus_terminal_preedit);
+
+        // No terminal list: nothing to keep working, so the setting is left alone.
+        write(
+            "[settings]\nraw_capture_fallback_enabled = true\nraw_capture_apps = [\"firefox\"]\n",
+        );
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap());
+        assert!(!Config::load(&path).unwrap().settings.ibus_terminal_preedit);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -197,6 +197,23 @@ impl ExpansionEngine {
             .any(|(filter, glob)| super::app_id_matches_scope(app_id, filter, glob.as_ref()))
     }
 
+    /// Whether the focused application is one of `settings.terminal_apps`,
+    /// whatever the raw-capture settings say. IBus uses it to treat a
+    /// terminal that does not report the terminal input purpose (Konsole,
+    /// for example) as a terminal. Unknown focus never counts.
+    pub fn terminal_app_owns_focus(&self) -> bool {
+        let Some(app_id) = self
+            .normalized_window
+            .as_ref()
+            .and_then(|window| window.app_id.as_deref())
+        else {
+            return false;
+        };
+        self.terminal_app_scope
+            .iter()
+            .any(|(filter, glob)| super::app_id_matches_scope(app_id, filter, glob.as_ref()))
+    }
+
     /// Whether a snippet form is open (capture is suspended meanwhile).
     pub fn is_form_open(&self) -> bool {
         self.form_active

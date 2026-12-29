@@ -816,7 +816,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         usage_bail!("--terminals applies only beside the IBus backend");
     }
     if backend == "ibus" {
-        crate::setup_ibus::require_coordinated_ibus_fallback(terminals, evdev_apps)?;
+        crate::setup_ibus::require_coordinated_ibus_fallback(evdev_apps)?;
     }
     if evdev_apps && !matches!(backend.as_str(), "ibus" | "evdev") {
         usage_bail!("--evdev-apps requires an IBus or evdev backend");

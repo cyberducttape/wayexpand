@@ -4,6 +4,19 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminals now expand beside IBus with one setup command:
+  `wayexpand setup --backend ibus --terminals` turns on
+  `ibus_terminal_preedit` and lists the common terminals in `terminal_apps`
+  when the list is empty, instead of refusing with
+  `WX-IBUS-FALLBACK-OWNERSHIP-001`. IBus stays the only expansion owner: a
+  possible trigger is held at the cursor and committed as the replacement,
+  so nothing is deleted and no second process has to be coordinated.
+  Terminal preedit also covers windows the compositor's tracker identifies
+  as one of `terminal_apps`, so Konsole and other terminals that report a
+  normal input purpose expand too; an unknown app is not treated as a
+  terminal. When setup retires an app-scoped evdev companion that served
+  `terminal_apps`, it turns terminal preedit on in the same reversible step,
+  so terminals keep working. `--evdev-apps` beside IBus is still refused.
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when
