@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Assigning or unassigning application profiles from two places at once
+  (two `wayexpand profile assign-app` runs, or the GUI and the CLI) no
+  longer loses one of the changes: updates to
+  `profiles/applications.toml` now hold the same private write lock as
+  configuration edits, a file replaced by another program during an update
+  is reported as a conflict instead of overwritten, the success message is
+  printed only after the save, and a failed save no longer leaves a
+  temporary file behind (WX-1229-09).
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

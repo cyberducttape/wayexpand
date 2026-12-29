@@ -2106,9 +2106,10 @@ mod validation;
 
 pub use error::ConfigError;
 pub use organization::OrganizationPolicy;
+pub(crate) use storage::ConfigWriteLock;
 use storage::{
     resolve_config_target, root_owned_target_requires_admin, save_atomic_serialized_relative,
-    validate_parent_directories, validate_root_managed_parent_chain, ConfigWriteLock,
+    validate_parent_directories, validate_root_managed_parent_chain,
 };
 pub use validation::relative_output_path;
 
