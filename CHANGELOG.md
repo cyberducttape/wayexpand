@@ -50,6 +50,11 @@ All notable changes to WayExpand are documented here.
   is reported as a conflict instead of overwritten, the success message is
   printed only after the save, and a failed save no longer leaves a
   temporary file behind (WX-1229-09).
+- The GUI's settings no longer show a compatibility mode inherited from
+  `snippets.d`, organization layers or packs while you edit a library the
+  daemon serves alone (an explicit path or `WAYEXPAND_CONFIG`). The
+  inherited value is now resolved for the library being edited, with the
+  daemon's own layering rule (WX-1229-08).
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

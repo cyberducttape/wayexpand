@@ -187,6 +187,7 @@ impl GuiApp {
         };
         let request = runtime::Request::CompatibilitySummary {
             generation: self.settings_compatibility_generation,
+            config_path: self.path.clone(),
             config: Box::new(self.config.clone()),
             source: self.config_document.to_string(),
         };

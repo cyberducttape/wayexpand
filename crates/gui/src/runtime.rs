@@ -14,8 +14,8 @@ use wayexpand_backend_selection::{
     plan_routes, probe_capabilities, recommended_route, Capabilities, RecommendedRoute, RoutePlan,
 };
 use wayexpand_core::{
-    discover_backends, CompatibilityMode, Config, DaemonStatus, FleetConfig,
-    InsertionRouteCapabilities, InsertionStrategy, CONTROL_STATUS_SCHEMA,
+    discover_backends, CompatibilityMode, Config, DaemonStatus, InsertionRouteCapabilities,
+    InsertionStrategy, CONTROL_STATUS_SCHEMA,
 };
 
 const REQUEST_CAPACITY: usize = 8;
@@ -29,6 +29,9 @@ pub(crate) enum Request {
     SupportPreview,
     CompatibilitySummary {
         generation: u64,
+        /// The library being edited: whether the daemon serves it with
+        /// layers depends on this path (WX-1229-08).
+        config_path: PathBuf,
         config: Box<Config>,
         source: String,
     },
@@ -834,11 +837,12 @@ pub(crate) fn start() -> std::io::Result<(
                     Request::SupportPreview => Completion::SupportPreview(run_support_preview()),
                     Request::CompatibilitySummary {
                         generation,
+                        config_path,
                         config,
                         source,
                     } => Completion::CompatibilitySummary {
                         generation,
-                        result: resolve_compatibility_summary(*config, &source),
+                        result: resolve_compatibility_summary(&config_path, *config, &source),
                     },
                     _ => continue,
                 };
@@ -850,7 +854,13 @@ pub(crate) fn start() -> std::io::Result<(
     Ok((control_sender, diagnostics_sender, completion_receiver))
 }
 
-fn resolve_compatibility_summary(
+/// The compatibility mode the edited library inherits when it does not set
+/// one, and where that value comes from, resolved by the same
+/// [`wayexpand_core::EffectiveLibrary`] rule the daemon uses: a library the
+/// daemon serves alone (an explicit or `WAYEXPAND_CONFIG` path) inherits
+/// nothing from `snippets.d`, organization layers or packs.
+pub(crate) fn resolve_compatibility_summary(
+    config_path: &std::path::Path,
     mut config: Config,
     source: &str,
 ) -> Result<(CompatibilityMode, String), String> {
@@ -870,17 +880,14 @@ fn resolve_compatibility_summary(
     }
     config.settings.compatibility_mode = CompatibilityMode::Off;
     let source = document.to_string();
-    let fleet = FleetConfig::load_standard_with_base_source_and_policy(
-        config,
-        &source,
-        &policy,
-        wayexpand_core::LibraryLoadMode::Inspect,
-    )
-    .map_err(|error| error.safe_summary())?;
-    let mode = fleet.config.settings.compatibility_mode;
-    let source = fleet
-        .effective_settings_sources
-        .get("compatibility_mode")
+    let library =
+        wayexpand_core::EffectiveLibrary::with_primary(config_path, &policy, config, &source)
+            .map_err(|error| error.safe_summary())?;
+    let mode = library.config.settings.compatibility_mode;
+    let source = library
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.effective_settings_sources.get("compatibility_mode"))
         .map(|provenance| format!("{} ({})", provenance.file, provenance.layer))
         .unwrap_or_else(|| "default".to_owned());
     Ok((mode, source))
