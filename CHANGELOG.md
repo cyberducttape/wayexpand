@@ -36,6 +36,12 @@ All notable changes to WayExpand are documented here.
   `LibraryLoadMode` (`Inspect`, `ValidateCandidate`, `Activate`); only the
   daemon and the IBus engine activate, and only activation persists IDs
   (WX-1229-03).
+- Importing snippets next to a pack or `snippets.d` layer that overrides
+  one of your snippets by its stable ID and gives it a new trigger now
+  skips an imported snippet with that new trigger as a conflict. Before,
+  the import missed the clash and the whole import was then refused by the
+  final library check. `wayexpand import --add` now uses the same merge as
+  the GUI's import screen (WX-1229-04).
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when
