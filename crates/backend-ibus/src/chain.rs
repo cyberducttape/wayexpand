@@ -1014,7 +1014,7 @@ fn application_profiles_check(live: Option<&IbusStatusReading>) -> IbusCheck {
         return check(
             ID,
             TITLE,
-            IbusCheckState::Warn,
+            IbusCheckState::Fail,
             "the profile files kept changing while the engine loaded them, so no field expands until they settle; the engine retries every second",
             Some("finish saving profile changes; if this persists, check what keeps rewriting files under profiles/".into()),
         );

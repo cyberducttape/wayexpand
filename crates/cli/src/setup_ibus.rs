@@ -1724,6 +1724,24 @@ impl ConfigMutationJournal {
         })
     }
 
+    /// Refuse to edit a configuration that changed since this setup last
+    /// read or wrote it. Rollback restores the whole original source, so an
+    /// edit that folded in the user's own intervening change (saved while
+    /// components were installing, say) would be undone with it; refusing
+    /// keeps the user's change, and rollback then leaves the file alone.
+    fn ensure_no_intervening_edit(&self, loaded: &wayexpand_core::ConfigRevision) -> Result<()> {
+        let expected = self
+            .last_written_revision
+            .as_ref()
+            .unwrap_or(&self.original_revision);
+        if loaded != expected {
+            bail!(
+                "the configuration changed during setup (another program or editor saved it); nothing was overwritten. Rerun setup once the edit is finished"
+            );
+        }
+        Ok(())
+    }
+
     fn note_write(&mut self, revision: wayexpand_core::ConfigRevision) {
         self.last_written_revision = Some(revision);
     }
@@ -1842,6 +1860,7 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         &path,
@@ -1939,6 +1958,7 @@ fn ensure_replacement_consent(
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         &path,
@@ -2940,6 +2960,7 @@ fn prepare_evdev_apps(
                 error.safe_summary()
             ))
         })?;
+        config_journal.ensure_no_intervening_edit(&loaded.revision)?;
         config_journal.write_attempted = true;
         let revision = Config::apply_mutation_if_revision_matches(
             &path,
@@ -3829,6 +3850,7 @@ fn disable_ibus_evdev_fallback_at(
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         path,
@@ -3887,6 +3909,7 @@ fn enable_ibus_terminals_at(
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         &path,
@@ -3990,6 +4013,52 @@ mod tests {
         assert!(applications.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
         assert!(applications.contains("--terminals"));
         assert!(require_coordinated_ibus_fallback(false).is_ok());
+    }
+
+    /// A configuration edit the user saves during setup is never folded
+    /// into a setup write, so rollback (which restores the whole original
+    /// source) cannot undo it.
+    #[test]
+    fn setup_never_overwrites_an_edit_saved_during_setup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-ibus-intervening-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        let write = |source: &str| {
+            fs::write(&path, source).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        // The user saves a snippet while components install.
+        let edited = "[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n\n[[expansion]]\nid = \"3f0c1d9e-2f43-4b55-9a77-1c2d3e4f5a6b\"\ntrigger = \";new\"\nreplacement = \"saved during setup\"\n";
+        write(edited);
+        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        // Rollback leaves the user's file alone.
+        let _ = journal.rollback();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+        // Also after a setup write: an edit between two setup writes.
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap();
+        let mut after_first = fs::read_to_string(&path).unwrap();
+        after_first.push_str("\n[[expansion]]\nid = \"3f0c1d9e-2f43-4b55-9a77-1c2d3e4f5a6b\"\ntrigger = \";new\"\nreplacement = \"saved during setup\"\n");
+        write(&after_first);
+        assert!(enable_ibus_terminals_at(&mut journal, &path, false).is_err());
+        assert!(journal.rollback().is_err(), "rollback reports what it left");
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_first);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

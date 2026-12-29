@@ -1895,7 +1895,23 @@ impl Config {
         expected: &ConfigRevision,
         mutation: ConfigMutation,
     ) -> Result<(ConfigRevision, String, Config), ConfigError> {
-        let (rendered, config) = edit::render_mutation(&expected.0, mutation)?;
+        // A legacy file whose migration could not be written (it would not
+        // load) is served with deterministic IDs. Give the edit the same
+        // IDs, so an operation addressing a snippet by the ID it was loaded
+        // with finds it; the result is validated (size included) as usual.
+        let migrated;
+        let base: &str = if source_has_legacy_expansion_ids(&expected.0)
+            && !matches!(mutation, ConfigMutation::RestoreSource { .. })
+        {
+            let resolved = resolve_config_target(path.as_ref())?;
+            let mut legacy = Self::parse(&expected.0)?;
+            assign_read_only_legacy_ids(&mut legacy, &expected.0, &resolved);
+            migrated = add_missing_expansion_ids(&expected.0, &legacy)?;
+            &migrated
+        } else {
+            &expected.0
+        };
+        let (rendered, config) = edit::render_mutation(base, mutation)?;
         check_layers_still_load(path.as_ref(), &expected.0, &rendered, &config)?;
         let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
         Ok((revision, rendered, config))

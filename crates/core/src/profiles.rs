@@ -381,8 +381,16 @@ impl ProfileAssignments {
         let parent = path
             .parent()
             .ok_or(ProfileAssignmentsError::InsecureDirectory)?;
+        // The assignment writers take the same lock. Classify again under
+        // it: a reset that waited while another reset moved the file and
+        // `assign-app` wrote a valid one must not move that one.
         let _lock = crate::config::ConfigWriteLock::acquire(path)
             .map_err(|error| ProfileAssignmentsError::Lock(error.safe_summary()))?;
+        if !matches!(Self::recovery(path), AssignmentRecovery::SetAside(_)) {
+            return Err(ProfileAssignmentsError::Invalid(
+                "the assignment file changed and no longer needs to be set aside".into(),
+            ));
+        }
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

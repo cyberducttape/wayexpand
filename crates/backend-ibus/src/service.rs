@@ -236,6 +236,9 @@ struct EngineInstance {
     /// The factory's profile routing, so an asynchronous completion is
     /// emitted only under the latest published profile generation.
     profiles: ProfileRouting,
+    /// The authenticated focus snapshot, revalidated before a completion
+    /// is routed exactly as before a key.
+    gnome_focus: Arc<Mutex<Option<WindowContext>>>,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -359,6 +362,7 @@ impl Factory {
                     config_generation: AtomicU64::new(current_generation),
                     owner,
                     profiles: self.profiles.clone(),
+                    gnome_focus: Arc::clone(&self.gnome_focus),
                 },
             );
         }
@@ -963,13 +967,17 @@ fn dispatch_completion(
     connection: &Arc<Mutex<Option<Connection>>>,
 ) -> CompletionDispatch {
     let instance = match instances.lock() {
-        Ok(instances) => instances
-            .get(path)
-            .map(|instance| (Arc::clone(&instance.adapter), instance.profiles.clone())),
+        Ok(instances) => instances.get(path).map(|instance| {
+            (
+                Arc::clone(&instance.adapter),
+                instance.profiles.clone(),
+                Arc::clone(&instance.gnome_focus),
+            )
+        }),
         Err(_) => return CompletionDispatch::Done,
     };
     // A destroyed engine's late completion has nowhere to go.
-    let Some((adapter_slot, profiles)) = instance else {
+    let Some((adapter_slot, profiles, gnome_focus)) = instance else {
         return CompletionDispatch::Done;
     };
     // WX-1229B-04: adopt the latest published profile generation before
@@ -977,7 +985,14 @@ fn dispatch_completion(
     // old library's pending results; a pause makes the engine refuse them.
     // `apply` takes the slots in the documented order (primary, libraries,
     // adapter) and releases them before the adapter is locked below.
-    if !profiles.apply(&adapter_slot, |_| {}) {
+    // Revalidate the application identity first, as before a key: a
+    // tracker that disconnected while the command ran leaves the identity
+    // unknown, which pauses an assigned context instead of routing it by a
+    // stale application ID.
+    let focus = gnome_focus.lock().ok().and_then(|focus| focus.clone());
+    if !profiles.apply(&adapter_slot, |adapter| {
+        adapter.update_gnome_focus(focus.as_ref())
+    }) {
         return CompletionDispatch::Done;
     }
     let connection = connection.lock().ok().and_then(|slot| slot.clone());
@@ -1954,6 +1969,7 @@ mod tests {
                     adapter: Arc::clone(&target),
                     config_generation: AtomicU64::new(1),
                     profiles: ProfileRouting::default(),
+                    gnome_focus: Arc::new(Mutex::new(None)),
                     owner: None,
                 },
             ),
@@ -1963,6 +1979,7 @@ mod tests {
                     adapter: Arc::clone(&unrelated),
                     config_generation: AtomicU64::new(1),
                     profiles: ProfileRouting::default(),
+                    gnome_focus: Arc::new(Mutex::new(None)),
                     owner: None,
                 },
             ),
@@ -1991,6 +2008,7 @@ mod tests {
                 adapter: Arc::clone(&adapter),
                 config_generation: AtomicU64::new(1),
                 profiles: ProfileRouting::default(),
+                gnome_focus: Arc::new(Mutex::new(None)),
                 owner: None,
             },
         )])));
@@ -2117,6 +2135,7 @@ mod tests {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(1),
                     profiles: ProfileRouting::default(),
+                    gnome_focus: Arc::new(Mutex::new(None)),
                     owner: Some(":1.42".to_owned()),
                 },
             );
@@ -2165,6 +2184,7 @@ mod tests {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(1),
                     profiles: ProfileRouting::default(),
+                    gnome_focus: Arc::new(Mutex::new(None)),
                     owner: owner.map(str::to_owned),
                 },
             );
@@ -2193,6 +2213,7 @@ mod tests {
                 ))),
                 config_generation: AtomicU64::new(1),
                 profiles: ProfileRouting::default(),
+                gnome_focus: Arc::new(Mutex::new(None)),
                 owner: None,
             },
         );
@@ -2805,6 +2826,56 @@ replacement = "signature"
         assert_eq!(
             adapter.engine().form_replacement_guarantee(),
             ReplacementGuarantee::VerifiedSurroundingText
+        );
+    }
+
+    /// WX-1229B-04: a completion revalidates the application identity
+    /// before it is routed. A tracker that lost focus while a command ran
+    /// pauses the assigned context instead of leaving its old profile.
+    #[test]
+    fn a_completion_revalidates_application_identity_before_routing() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n",
+        );
+        let work: Config = toml::from_str(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'work'\n",
+        )
+        .unwrap();
+        let work = validate_config_for_policy(&work, &OrganizationPolicy::default()).unwrap();
+        *harness.profiles.libraries.lock().unwrap() =
+            Arc::new(crate::profiles::ProfileLibraries::for_tests(
+                &[("org.example.work", "work")],
+                &[("work", Some(work))],
+            ));
+        *harness.gnome_focus.lock().unwrap() = Some(WindowContext {
+            app_id: Some("org.example.work".into()),
+            title: None,
+            instance_id: Some("w1".into()),
+        });
+        harness.focus_text_field();
+        let profile_of = || {
+            let instances = harness.instances.lock().unwrap();
+            let adapter = instances[&harness.engine].adapter.lock().unwrap();
+            (
+                adapter.active_profile().map(str::to_owned),
+                adapter.profile_pause(),
+            )
+        };
+        assert_eq!(profile_of(), (Some("work".into()), None));
+
+        // The tracker disconnects; no key or FocusOut arrives.
+        *harness.gnome_focus.lock().unwrap() = None;
+        dispatch_completion(
+            &harness.engine,
+            &harness.instances,
+            &Arc::new(Mutex::new(None)),
+        );
+        // Paused: the engine refuses the stale completion.
+        assert_eq!(
+            profile_of().1,
+            Some(crate::ProfilePause::UnknownApplication)
         );
     }
 

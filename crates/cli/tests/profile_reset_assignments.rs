@@ -52,6 +52,11 @@ fn a_broken_assignment_file_can_be_recovered_from_the_cli() {
     assert!(!listed.status.success());
     let stderr = String::from_utf8_lossy(&listed.stderr);
     assert!(stderr.contains("profile reset-assignments"), "{stderr}");
+    // The owner's own terminal gets the parse detail to fix it by hand.
+    assert!(
+        stderr.contains("profile assignments are invalid:"),
+        "{stderr}"
+    );
 
     // Without a terminal, resetting needs --yes; nothing changes meanwhile.
     let refused = run(&["profile", "reset-assignments"]);

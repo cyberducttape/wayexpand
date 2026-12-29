@@ -326,7 +326,16 @@ fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError
             String::new()
         }
     };
-    config_error(format!("{}{hint}", error.safe_summary()))
+    // A local terminal of the file's owner: the parse detail (it can name
+    // applications and profiles, never snippets) says what to fix by hand.
+    // Shared status and readiness output keep `safe_summary()`.
+    let summary = match error {
+        wayexpand_core::ProfileAssignmentsError::Invalid(detail) => {
+            format!("profile assignments are invalid: {detail}")
+        }
+        _ => error.safe_summary(),
+    };
+    config_error(format!("{summary}{hint}"))
 }
 
 /// `profile reset-assignments`: recover from an assignment file that cannot

@@ -2470,3 +2470,63 @@ fn legacy_id_migration_never_writes_an_unloadable_file() {
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A legacy file served with fallback IDs (its migration would not load) can
+/// still be edited by the IDs it was loaded with, and the size limit still
+/// applies to the result.
+#[test]
+fn legacy_fallback_ids_address_source_edits() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-fallback-edit-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let body = format!(
+        "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n\n[[expansion]]\ntrigger = \";b\"\nreplacement = \"{}\"\n",
+        "b".repeat(300)
+    );
+    let padding = crate::limits::MAX_CONFIG_BYTES - body.len() - 12;
+    let original = format!("#{}\n{body}", "x".repeat(padding - 2));
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original,
+        "fallback taken"
+    );
+
+    // Growing the file past the limit is refused as too large, not as an
+    // unknown snippet, and nothing is written.
+    let mut grown = loaded.config.expansion[0].clone();
+    grown.enabled = false;
+    let error = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::UpdateSnippet(grown),
+    )
+    .unwrap_err();
+    assert!(
+        !matches!(error, ConfigError::FormatPreservingEdit),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    // Shrinking a snippet by its loaded ID succeeds and keeps every ID.
+    let mut shrunk = loaded.config.expansion[1].clone();
+    shrunk.replacement = "b".into();
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::UpdateSnippet(shrunk),
+    )
+    .unwrap();
+    let saved = Config::load_versioned(&path).unwrap().config;
+    assert_eq!(saved.expansion[1].replacement, "b");
+    assert_eq!(saved.expansion[0].id, loaded.config.expansion[0].id);
+    assert_eq!(saved.expansion[1].id, loaded.config.expansion[1].id);
+    fs::remove_dir_all(&directory).unwrap();
+}
