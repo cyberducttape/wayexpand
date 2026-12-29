@@ -29,6 +29,15 @@ const CONSISTENCY_ATTEMPTS: usize = 3;
 ///   or any path that resolves to the same file (an explicit argument, a
 ///   relative path from inside the configuration directory, a symlinked
 ///   configuration directory). How the path was given does not matter.
+/// - A profile library of the default library (`profiles/<name>.toml`
+///   beside it) is served the same way: the daemon and the IBus engine
+///   serve a profile with the layers exactly when its primary gets them, so
+///   an edit to a profile must be checked against them too. A custom
+///   primary kept beside the default file shares this `profiles/`
+///   directory, so a path alone cannot tell whose profile it is; it follows
+///   the default library, which the bundled units serve. To serve such a
+///   primary and its profiles alone, use `WAYEXPAND_CONFIG` or keep the
+///   custom primary in its own directory.
 /// - Any other file, even one next to the default, is served alone.
 ///
 /// A default library that does not exist yet matches only by its literal
@@ -38,11 +47,42 @@ pub fn serves_standard_layers(path: &Path) -> bool {
         return false;
     }
     let default = crate::default_config_path();
-    path == default
+    same_file(path, &default) || is_default_profile_library(path, &default)
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
         || matches!(
-            (std::fs::canonicalize(path), std::fs::canonicalize(&default)),
+            (std::fs::canonicalize(left), std::fs::canonicalize(right)),
             (Ok(left), Ok(right)) if left == right
         )
+}
+
+/// `<default directory>/profiles/<name>.toml`, other than the assignment
+/// file, which is not a library.
+fn is_default_profile_library(path: &Path, default: &Path) -> bool {
+    if !(path
+        .extension()
+        .is_some_and(|extension| extension == "toml")
+        && path
+            .file_stem()
+            .is_some_and(|stem| !stem.is_empty() && stem != "applications"))
+    {
+        return false;
+    }
+    // Resolve the containing directory, so `work.toml` or `./work.toml`
+    // given from inside `profiles/` is recognized too.
+    let directory = parent_or_current(path);
+    let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    directory.file_name().is_some_and(|name| name == "profiles")
+        && same_file(parent_or_current(&directory), parent_or_current(default))
+}
+
+/// A path's directory; `.` for a bare file name (whose parent is "").
+fn parent_or_current(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Why the served library could not be loaded. [`Self::safe_summary`] never
