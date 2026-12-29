@@ -526,6 +526,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
     }
     let risks = wayexpand_core::trigger_risks(&config);
     let notes = wayexpand_core::trigger_notes(&config);
+    let hotkey_notes = wayexpand_core::hotkey_notes(&config);
     let command_count = config
         .expansion
         .iter()
@@ -544,6 +545,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
                 "policy_violations": policy_violations,
                 "trigger_risks": risks,
                 "trigger_notes": notes,
+                "hotkey_notes": hotkey_notes,
                 "command_count": command_count,
             })
         );
@@ -559,6 +561,9 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         }
         for note in &notes {
             println!("trigger note: {} {}", note.trigger, note.reason);
+        }
+        for note in &hotkey_notes {
+            println!("hotkey note: {}: {}", note.chord, note.reason);
         }
     }
     if deny_risks && !risks.is_empty() {

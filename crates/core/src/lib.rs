@@ -105,9 +105,9 @@ pub use engine::{
     BrokerOperation, BrokerProtocolFailure, BrokerUnavailableReason, CheckStatus,
     CommandCacheBudget, CommandError, CommandErrorKind, CommandMetrics, CompletionNotifier,
     ExpansionEngine, ExpansionError, ExpansionResult, ExplainCheck, Explanation, HotkeyError,
-    HotkeyResult, InputEvent, InsertError, PendingExpansionDispatch, PendingExpansionResult,
-    ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit, SensitiveText,
-    TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
+    HotkeyResult, InputEvent, InsertError, KeyBinding, KeyResolution, PendingExpansionDispatch,
+    PendingExpansionResult, ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit,
+    SensitiveText, TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
 };
 pub use espanso_hub::{
@@ -176,8 +176,8 @@ pub use template::{
     FormValueError, FormValues, SnippetLibrary, TemplateContext, TemplateError,
 };
 pub use usage::{
-    latest_usage_event_sequence, trigger_notes, trigger_risks, usage_stats_path, SnippetUsage,
-    TriggerRisk, UsageEvent, UsageLine, UsageReport, UsageStats,
+    hotkey_notes, latest_usage_event_sequence, trigger_notes, trigger_risks, usage_stats_path,
+    HotkeyNote, SnippetUsage, TriggerRisk, UsageEvent, UsageLine, UsageReport, UsageStats,
 };
 pub use wayexpand_broker_client::ActionError;
 pub use wayland_seat::{select_wayland_seat, WaylandSeatCandidate, WaylandSeatSelectionError};
