@@ -521,10 +521,10 @@ impl IbusEngineAdapter {
     /// Record whether the field is a terminal and whether terminal preedit
     /// is on, so diagnostics can tell a terminal's limit from a fault.
     fn note_terminal_state(&self) {
-        let Some((purpose, _)) = self.content_type else {
+        if self.content_type.is_none() {
             return;
-        };
-        let terminal = purpose == IBUS_INPUT_PURPOSE_TERMINAL;
+        }
+        let terminal = self.is_terminal_field();
         let preedit = self.engine.ibus_terminal_preedit();
         self.note(|telemetry, field| telemetry.terminal_purpose(field, terminal, preedit));
     }
@@ -913,6 +913,9 @@ impl IbusEngineAdapter {
                 instance_id: Some(identity.clone()),
             });
         self.engine.process(InputEvent::WindowChanged(context));
+        // A `terminal_apps` window counts as a terminal; the app ID usually
+        // arrives after the content type, so record it again here.
+        self.note_terminal_state();
     }
 
     /// Apply IBus `Enable` without treating it as proof that focus changed.
@@ -935,12 +938,20 @@ impl IbusEngineAdapter {
     }
 
     /// Whether this field uses terminal preedit: the user enabled
-    /// `ibus_terminal_preedit` and the client reported a terminal.
+    /// `ibus_terminal_preedit` and the field is a terminal.
     fn terminal_preedit_active(&self) -> bool {
-        self.engine.ibus_terminal_preedit()
-            && self
-                .content_type
-                .is_some_and(|(purpose, _)| purpose == IBUS_INPUT_PURPOSE_TERMINAL)
+        self.engine.ibus_terminal_preedit() && self.is_terminal_field()
+    }
+
+    /// Whether the field is a terminal: it reported the terminal input
+    /// purpose, or the window tracker identifies its app as one of
+    /// `terminal_apps` (Konsole and other terminals report a normal purpose).
+    /// Holding text as preedit is safe in any field, so a lagging tracker
+    /// costs at most a missed expansion, never a second one.
+    fn is_terminal_field(&self) -> bool {
+        self.content_type
+            .is_some_and(|(purpose, _)| purpose == IBUS_INPUT_PURPOSE_TERMINAL)
+            || self.engine.terminal_app_owns_focus()
     }
 
     fn forget_held(&mut self) {
@@ -3815,6 +3826,88 @@ replacement = "Hello there"
             "{:?}",
             terminal.sent
         );
+    }
+
+    /// A terminal that reports a normal input purpose, as Konsole does, in a
+    /// window the tracker identifies as `app_id`.
+    fn konsole_like_adapter(
+        toml: &str,
+        capabilities: u32,
+        app_id: Option<&str>,
+    ) -> IbusEngineAdapter {
+        let config = Config::parse(toml).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        adapter.set_telemetry(Arc::new(IbusTelemetry::new()));
+        adapter.focus_in_for_context(Some("/org/freedesktop/IBus/Engine/WayExpand/7"));
+        adapter.set_capabilities(capabilities);
+        if let Some(app_id) = app_id {
+            adapter.bind_gnome_focus(Some(&WindowContext {
+                app_id: Some(app_id.into()),
+                title: None,
+                instance_id: Some("kwin:terminal-window".into()),
+            }));
+        }
+        adapter.set_content_type(0, 0);
+        adapter
+    }
+
+    const KONSOLE_LISTED: &str = r#"[settings]
+ibus_terminal_preedit = true
+terminal_apps = ["org.kde.konsole"]
+
+[[expansion]]
+trigger = ":sig"
+replacement = "Best, Sam!"
+"#;
+
+    #[test]
+    fn a_listed_terminal_app_with_a_normal_purpose_expands_through_preedit() {
+        for capabilities in [GNOME_TERMINAL_CAPS, GTK_TERMINAL_CAPS] {
+            let mut adapter =
+                konsole_like_adapter(KONSOLE_LISTED, capabilities, Some("org.kde.konsole"));
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, "a:sig ");
+            assert_eq!(terminal.sent, "aBest, Sam! ", "capabilities {capabilities}");
+            assert!(terminal.preedit.is_empty());
+            let field = adapter
+                .telemetry
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .recent_fields
+                .last()
+                .cloned()
+                .unwrap();
+            assert!(field.terminal_purpose);
+            assert_eq!(field.terminal_preedit_active, Some(true));
+        }
+    }
+
+    #[test]
+    fn an_unlisted_or_unknown_app_with_a_normal_purpose_is_not_treated_as_a_terminal() {
+        for app_id in [Some("org.kde.kate"), None] {
+            let mut adapter = konsole_like_adapter(KONSOLE_LISTED, GNOME_TERMINAL_CAPS, app_id);
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, ":sig ");
+            assert_eq!(terminal.sent, ":sig ", "{app_id:?}");
+            assert!(terminal.preedit.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_listed_terminal_app_gets_the_trigger_unchanged_while_preedit_is_off() {
+        let mut adapter = konsole_like_adapter(
+            &KONSOLE_LISTED.replace("ibus_terminal_preedit = true\n", ""),
+            GNOME_TERMINAL_CAPS,
+            Some("org.kde.konsole"),
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig ");
+        assert_eq!(terminal.sent, ":sig ");
+        assert!(terminal.preedit.is_empty());
     }
 
     #[test]
