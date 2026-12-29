@@ -1065,7 +1065,7 @@ fn unchanged_since_read(path: &Path, expected: Option<&str>) -> Result<()> {
 /// Held for the whole of a shortcut edit, so two WayExpand processes never
 /// edit the configuration at once. The kernel releases it if the process
 /// exits.
-struct EditLock(#[allow(dead_code)] fs::File);
+struct EditLock(fs::File);
 
 impl EditLock {
     fn acquire(path: &Path) -> Result<Self> {
@@ -1095,6 +1095,18 @@ impl EditLock {
             return Err(error).context("cannot lock the shortcut configuration");
         }
         Ok(EditLock(file))
+    }
+}
+
+impl Drop for EditLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // An flock belongs to the open file description. A process spawned
+        // by any thread while the lock is held keeps a copy of it until it
+        // execs, so closing our descriptor alone could leave the lock held
+        // and refuse the next edit. LOCK_UN releases it for every copy.
+        // SAFETY: flock on a descriptor this lock owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -1750,6 +1762,22 @@ mod tests {
         assert!(format!("{error:#}").contains("in progress"));
         drop(held);
         EditLock::acquire(&lock).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_edit_lock_releases_it_while_a_copy_of_its_descriptor_is_open() {
+        // A process spawned while the lock is held shares its open file
+        // description until it execs. Model that copy with dup.
+        let directory = scratch(line!());
+        let lock = directory.join("edit.lock");
+        let held = EditLock::acquire(&lock).unwrap();
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        let again = EditLock::acquire(&lock)
+            .expect("the lock is released although a copy of its descriptor is still open");
+        drop(again);
+        drop(inherited);
         fs::remove_dir_all(&directory).unwrap();
     }
 

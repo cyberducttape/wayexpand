@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand shortcut` releases its edit lock explicitly. A process
+  started while the lock was held could keep it until that process ran
+  its program, so the next shortcut change was briefly refused as "in
+  progress". This also failed a Launchpad build.
 - `wayexpand stats` reports on the library the daemon serves. Snippets
   from `snippets.d`, installed packs and organization layers were counted
   but never shown among the most used or unused snippets, and trigger
