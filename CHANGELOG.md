@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand profile switch` and `profile assign-app` refuse a profile
+  whose triggers clash with an installed pack or organization snippet. The
+  daemon merges those layers on top of a profile too, so such a profile
+  left it unable to load the library (or, for an assigned application,
+  paused matching whenever that application had focus). `assign-app` and
+  `profile create` no longer print a clashing trigger in their errors.
 - Security: with `require_signed_packs`, a pack is loaded only from the
   directory named after its signed manifest `id`. `allowed_packs` matched
   the directory name, which the signature does not cover, so any pack a
