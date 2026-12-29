@@ -49,7 +49,7 @@ impl ProfileAssignmentsError {
     pub fn safe_summary(&self) -> String {
         match self {
             Self::Invalid(_) => {
-                "profile assignments are invalid; run `wayexpand profile list` for details".into()
+                "profile assignments are invalid; run `wayexpand profile reset-assignments` (it shows the problem, and keeps the file it moves aside)".into()
             }
             other => other.to_string(),
         }
@@ -441,7 +441,14 @@ pub fn is_profile_library_path(active: &Path, primary: &Path, profile: Option<&s
             == Some(primary.parent().unwrap_or_else(|| Path::new(".")))
 }
 
-fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
+/// Names a profile can never have, because `profiles/<name>.toml` is
+/// internal metadata: `applications.toml` holds the application
+/// assignments (WX-1229C-02).
+pub const RESERVED_PROFILE_NAMES: &[&str] = &["applications"];
+
+/// Why `name` cannot name a profile, if it cannot. The one rule for every
+/// component: profile names are path components of `profiles/<name>.toml`.
+pub fn profile_name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty()
         || name.len() > 32
         || !name.as_bytes()[0].is_ascii_lowercase()
@@ -449,11 +456,30 @@ fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        return Err(ProfileAssignmentsError::Invalid(
-            "profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)".into(),
-        ));
+        return Some("profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)");
     }
-    Ok(())
+    if RESERVED_PROFILE_NAMES.contains(&name) {
+        return Some("this profile name is reserved: profiles/applications.toml holds the application assignments");
+    }
+    None
+}
+
+/// Whether `path` is a profile library inside a profiles directory, by
+/// file name: `<valid name>.toml`, never internal metadata.
+pub fn is_profile_library_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "toml")
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| profile_name_problem(stem).is_none())
+}
+
+fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
+    match profile_name_problem(name) {
+        Some(problem) => Err(ProfileAssignmentsError::Invalid(problem.into())),
+        None => Ok(()),
+    }
 }
 
 fn validate_profile_directory(path: &Path) -> Result<(), ProfileAssignmentsError> {

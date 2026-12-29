@@ -152,8 +152,9 @@ pub use policy::{
     ORGANIZATION_POLICY_PATH,
 };
 pub use profiles::{
-    is_profile_library_path, profile_assignments_path, profile_library_path, profile_root,
-    AssignmentRecovery, ProfileAssignments, ProfileAssignmentsError, ProfileSelection,
+    is_profile_library_file, is_profile_library_path, profile_assignments_path,
+    profile_library_path, profile_name_problem, profile_root, AssignmentRecovery,
+    ProfileAssignments, ProfileAssignmentsError, ProfileSelection, RESERVED_PROFILE_NAMES,
 };
 pub use session_context::SessionContextReport;
 pub use setup_resume::{

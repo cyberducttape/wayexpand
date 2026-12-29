@@ -83,10 +83,9 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     config_error(format!("could not read profile entry: {error}"))
                 })?;
                 let path = entry.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "toml")
-                {
+                // Profiles only: never applications.toml (the assignment
+                // map) or a file whose name no profile can have.
+                if wayexpand_core::is_profile_library_file(&path) {
                     let Some(profile) = path.file_stem().and_then(|value| value.to_str()) else {
                         continue;
                     };
@@ -360,6 +359,14 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
             bail!("the profile assignment file was not moved: {repair}")
         }
         AssignmentRecovery::SetAside(reason) => {
+            // The owner's own terminal: the parse detail says what is wrong
+            // (the shareable summary only points back to this command).
+            let reason = match wayexpand_core::ProfileAssignments::load(&path) {
+                Err(wayexpand_core::ProfileAssignmentsError::Invalid(detail)) => {
+                    format!("it is invalid: {detail}")
+                }
+                _ => reason,
+            };
             println!("The profile assignment file cannot be used: {reason}.");
             println!("Resetting moves it aside (it is kept beside the original) and leaves no application assigned to a profile.");
             if !assume_yes {
@@ -373,6 +380,15 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
             let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
                 .map_err(|error| config_error(error.safe_summary()))?;
             println!("Moved the assignment file to {}.", backup.display());
+            // An older version let `profile create applications` write a
+            // snippet library here; its snippets are kept in the backup.
+            if std::fs::read_to_string(&backup)
+                .ok()
+                .and_then(|text| wayexpand_core::Config::parse(&text).ok())
+                .is_some_and(|config| !config.expansion.is_empty())
+            {
+                println!("It holds snippets: it was a profile named `applications`, a name now reserved. To keep using it, copy it to {} and assign applications to that profile.", path.with_file_name("<new-name>.toml").display());
+            }
             let using_default_config = std::fs::canonicalize(config_path)
                 .ok()
                 .zip(std::fs::canonicalize(default_config_path()).ok())
@@ -501,15 +517,12 @@ fn ensure_profile_loads_with_layers(
     }
 }
 
+/// The core's one profile-name rule (reserved names included), so the CLI,
+/// the GUI (which runs these commands), the daemon and the IBus engine
+/// agree on what a profile is.
 fn validate_profile_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 32
-        || !name.as_bytes()[0].is_ascii_lowercase()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        bail!("profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)");
+    if let Some(problem) = wayexpand_core::profile_name_problem(name) {
+        bail!("{problem}");
     }
     Ok(())
 }
@@ -633,6 +646,10 @@ mod profile_tests {
             assert!(validate_profile_name(name).is_ok());
         }
         for name in ["", "../work", "Work", "-work", "work.name", "work/name"] {
+            assert!(validate_profile_name(name).is_err(), "{name:?}");
+        }
+        // WX-1229C-02: the assignment map's file name is reserved.
+        for name in wayexpand_core::RESERVED_PROFILE_NAMES {
             assert!(validate_profile_name(name).is_err(), "{name:?}");
         }
     }
