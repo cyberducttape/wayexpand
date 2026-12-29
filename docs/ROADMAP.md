@@ -234,12 +234,6 @@ supported end state before broad adoption:
       document their supported fallback behavior.
 - [ ] Keep the limitation prominent in docs/SUPPORT_MATRIX.md until evidence
       exists.
-- [ ] When `wayexpand setup --backend ibus` retires a running terminal-scoped
-      evdev companion, it turns on `ibus_terminal_preedit` in the same
-      journaled write that clears the fallback flag, before
-      `stop_global_capture`. Until the companion stops, a trigger typed in a
-      terminal can be handled by both. Enable preedit in a second journaled
-      write after the companion has stopped (#530 review).
 
 ### 7. Crash, restart, and lifecycle soak testing
 

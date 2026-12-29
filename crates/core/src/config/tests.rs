@@ -2433,3 +2433,40 @@ fn legacy_id_migration_persists_the_read_only_ids() {
     assert_eq!(ids(&migrated.config), read_only);
     fs::remove_dir_all(&directory).unwrap();
 }
+
+/// WX-1229B-02: a legacy file that is valid but would exceed the size limit
+/// once its IDs are added is left byte-for-byte unchanged, still loads, and
+/// gets the IDs a later migration would write.
+#[test]
+fn legacy_id_migration_never_writes_an_unloadable_file() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-too-large-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let body = "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n";
+    // A comment pads the file to just below the limit; the added `id` line
+    // (44 bytes) pushes it over.
+    let padding = crate::limits::MAX_CONFIG_BYTES - body.len() - 12;
+    let original = format!("#{}\n{body}", "x".repeat(padding - 2));
+    assert!(original.len() <= crate::limits::MAX_CONFIG_BYTES);
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let read_only = Config::load_read_only(&path).unwrap().config.expansion[0]
+        .id
+        .clone();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(loaded.config.expansion[0].id, read_only);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    // Loading again behaves the same way.
+    assert_eq!(
+        Config::load_versioned(&path).unwrap().config.expansion[0].id,
+        read_only
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::remove_dir_all(&directory).unwrap();
+}

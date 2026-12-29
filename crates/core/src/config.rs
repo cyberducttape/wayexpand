@@ -1604,9 +1604,8 @@ impl Config {
         // An editor that saves while the migration commits makes it fail
         // with a plain revision conflict (the editor's save wins and nothing
         // was kept aside). Retry on the newer file a few times; if editors
-        // keep racing it, return the conflict: falling back to the read-only
-        // in-memory IDs would record usage under IDs the eventual migration
-        // does not write. A conflict that kept a displaced version aside is
+        // keep racing it, return the conflict rather than hide the race. A
+        // conflict that kept a displaced version aside is
         // returned at once, so its file is reported, never buried.
         let mut result = Self::persist_legacy_id_migration(path);
         for _ in 0..3 {
@@ -1658,6 +1657,25 @@ impl Config {
             let mut config = current.config.clone();
             assign_read_only_legacy_ids(&mut config, &current.source, &resolved);
             let migrated = add_missing_expansion_ids(&current.source, &config)?;
+            // Never replace a readable file with one WayExpand cannot load:
+            // the migrated text must itself load (the added IDs can push a
+            // file past MAX_CONFIG_BYTES) and carry exactly these IDs. If it
+            // does not, the file is left as it is and served with the same
+            // IDs in memory, which is what a later successful migration
+            // writes.
+            let migrated_is_loadable = Self::parse(&migrated).is_ok_and(|parsed| {
+                parsed
+                    .expansion
+                    .iter()
+                    .map(|expansion| &expansion.id)
+                    .eq(config.expansion.iter().map(|expansion| &expansion.id))
+            });
+            if !migrated_is_loadable {
+                config.validate()?;
+                let mut unchanged = current;
+                unchanged.config = config;
+                return Ok(unchanged);
+            }
             Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {

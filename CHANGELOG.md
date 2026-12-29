@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --backend ibus` hands expansion to IBus with one owner at
+  every point: it stops and verifies competing WayExpand capture services
+  before it selects IBus or turns on terminal preedit (previously the evdev
+  service kept running, and could expand beside IBus, until its stop prompt
+  was answered). The fallback, its terminal scope and terminal preedit are
+  changed only after that, so a setup paused for a GNOME logout changes none
+  of them. Rollback deactivates IBus and restores those settings before it
+  restarts a stopped service, and leaves a capture service stopped (and says
+  so) if the previous input method could not be selected again.
+- A legacy configuration whose snippet IDs would push it past the size limit
+  is no longer rewritten into a file WayExpand cannot load; it is left
+  unchanged and served with the same IDs a later migration would write.
 - The legacy snippet ID migration writes the same IDs that read-only loads
   already use, so a picker or editor opened before the daemon activates a
   library keeps finding its snippets afterwards.
