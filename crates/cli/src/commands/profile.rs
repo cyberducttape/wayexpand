@@ -9,8 +9,22 @@ use std::os::unix::fs::PermissionsExt;
 /// Switching atomically replaces the active primary config; shared fleet
 /// layers remain attached to the config directory and are validated normally.
 pub(crate) fn profile_command(mut args: Args) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]";
+    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
+    if action == "reset-assignments" {
+        let mut assume_yes = false;
+        let mut config_path = None;
+        for argument in args.by_ref() {
+            if argument == "--yes" {
+                assume_yes = true;
+            } else if config_path.is_none() {
+                config_path = Some(crate::args::config_path_arg(argument)?);
+            } else {
+                usage_bail!("{USAGE}");
+            }
+        }
+        return reset_assignments(&config_path.unwrap_or_else(default_config_path), assume_yes);
+    }
     if matches!(action.as_str(), "assign-app" | "unassign-app") {
         let app_id = args.next().ok_or_else(|| usage_error(USAGE))?;
         let profile = (action == "assign-app").then(|| args.next()).flatten();
@@ -54,7 +68,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         wayexpand_core::ProfileAssignments::default()
     } else {
         wayexpand_core::ProfileAssignments::load(&assignments_path)
-            .map_err(|error| config_error(error.to_string()))?
+            .map_err(|error| assignment_error(&assignments_path, &error))?
     };
     match action.as_str() {
         "list" => {
@@ -266,7 +280,7 @@ fn update_app_profile_assignment(
             None => assignments.applications.remove(&normalized_app).is_some(),
         })
     })
-    .map_err(|error| config_error(error.to_string()))?;
+    .map_err(|error| assignment_error(&assignments_path, &error))?;
     match profile {
         Some(name) => println!(
             "assigned application {} to profile {name}",
@@ -299,6 +313,71 @@ fn update_app_profile_assignment(
         }
     }
     Ok(())
+}
+
+/// An assignment error with a way out that does not need the file to load
+/// (WX-1229B-06).
+fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError) -> anyhow::Error {
+    let hint = match wayexpand_core::ProfileAssignments::recovery(path) {
+        wayexpand_core::AssignmentRecovery::RepairDirectory(repair)
+        | wayexpand_core::AssignmentRecovery::RepairPermissions(repair) => format!("; to repair it, {repair}"),
+        wayexpand_core::AssignmentRecovery::SetAside(_) => "; fix the file by hand, or run `wayexpand profile reset-assignments` to move it aside (it is kept) and start with no assignments".to_owned(),
+        wayexpand_core::AssignmentRecovery::Missing | wayexpand_core::AssignmentRecovery::Valid => {
+            String::new()
+        }
+    };
+    config_error(format!("{}{hint}", error.safe_summary()))
+}
+
+/// `profile reset-assignments`: recover from an assignment file that cannot
+/// be loaded, without loading it. A valid file is left alone; a file with
+/// the wrong owner or mode, or an insecure directory, gets the exact repair
+/// instead of being moved; an unusable file is moved aside (never deleted)
+/// after confirmation.
+fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
+    use wayexpand_core::AssignmentRecovery;
+    let path = wayexpand_core::profile_assignments_path(config_path);
+    match wayexpand_core::ProfileAssignments::recovery(&path) {
+        AssignmentRecovery::Missing => {
+            println!("There is no profile assignment file; nothing to reset.");
+            Ok(())
+        }
+        AssignmentRecovery::Valid => {
+            println!("The profile assignment file is valid; change it with `wayexpand profile assign-app` or `unassign-app`.");
+            Ok(())
+        }
+        AssignmentRecovery::RepairDirectory(repair)
+        | AssignmentRecovery::RepairPermissions(repair) => {
+            bail!("the profile assignment file was not moved: {repair}")
+        }
+        AssignmentRecovery::SetAside(reason) => {
+            println!("The profile assignment file cannot be used: {reason}.");
+            println!("Resetting moves it aside (it is kept beside the original) and leaves no application assigned to a profile.");
+            if !assume_yes {
+                if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    bail!("rerun with --yes to move the assignment file aside");
+                }
+                if !prompt_yes_no("Move it aside? [y/N] ", false)? {
+                    bail!("reset cancelled; nothing was changed");
+                }
+            }
+            let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
+                .map_err(|error| config_error(error.safe_summary()))?;
+            println!("Moved the assignment file to {}.", backup.display());
+            let using_default_config = std::fs::canonicalize(config_path)
+                .ok()
+                .zip(std::fs::canonicalize(default_config_path()).ok())
+                .is_some_and(|(selected, default)| selected == default);
+            if using_default_config {
+                if let Err(error) = wayexpand_core::DaemonClient::from_environment()
+                    .and_then(|client| client.execute(wayexpand_core::DaemonOperation::Reload))
+                {
+                    eprintln!("warning: the daemon did not confirm a reload: {error}");
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// What to tell the user when the running daemon cannot pick profiles by

@@ -307,6 +307,105 @@ pub fn profile_assignments_path(primary: &Path) -> PathBuf {
     profile_root(primary).join("applications.toml")
 }
 
+/// How to recover from an assignment file that cannot be loaded, decided
+/// without loading it (WX-1229B-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignmentRecovery {
+    /// No assignment file: nothing to recover.
+    Missing,
+    /// The file loads: change it with `assign-app` / `unassign-app`.
+    Valid,
+    /// The profiles directory is not a private user-owned directory; this
+    /// command names the repair (no file is moved).
+    RepairDirectory(String),
+    /// The file is a regular file with the wrong owner or mode; this
+    /// command names the repair (no file is moved).
+    RepairPermissions(String),
+    /// The content cannot be used (invalid, too large, or not a regular
+    /// file): set it aside to start from no assignments.
+    SetAside(String),
+}
+
+impl ProfileAssignments {
+    /// Classify why `path` cannot be loaded, reading nothing but metadata
+    /// and the bounded loader's own verdict.
+    pub fn recovery(path: &Path) -> AssignmentRecovery {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return AssignmentRecovery::Missing;
+            }
+            Err(error) => {
+                return AssignmentRecovery::RepairPermissions(format!(
+                    "{} cannot be inspected ({}); check its permissions",
+                    path.display(),
+                    error.kind()
+                ));
+            }
+        };
+        if validate_profile_directory(parent).is_err() {
+            return AssignmentRecovery::RepairDirectory(format!(
+                "make {} a private directory you own: `chmod 700 {}` (and `chown \"$USER\" {}` if another user owns it)",
+                parent.display(),
+                parent.display(),
+                parent.display()
+            ));
+        }
+        if metadata.file_type().is_file()
+            && (metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.mode() & 0o777 != 0o600)
+        {
+            return AssignmentRecovery::RepairPermissions(format!(
+                "make {} private: `chmod 600 {}` (and `chown \"$USER\" {}` if another user owns it)",
+                path.display(),
+                path.display(),
+                path.display()
+            ));
+        }
+        match Self::load(path) {
+            Ok(_) => AssignmentRecovery::Valid,
+            Err(error) => AssignmentRecovery::SetAside(error.safe_summary()),
+        }
+    }
+
+    /// Move an unusable assignment file aside to `applications.toml.broken-
+    /// <seconds>` beside it (nothing is deleted), leaving no assignments.
+    /// Refuses unless [`Self::recovery`] says the file must be set aside.
+    pub fn set_aside(path: &Path) -> Result<PathBuf, ProfileAssignmentsError> {
+        if !matches!(Self::recovery(path), AssignmentRecovery::SetAside(_)) {
+            return Err(ProfileAssignmentsError::Invalid(
+                "the assignment file does not need to be set aside".into(),
+            ));
+        }
+        let parent = path
+            .parent()
+            .ok_or(ProfileAssignmentsError::InsecureDirectory)?;
+        let _lock = crate::config::ConfigWriteLock::acquire(path)
+            .map_err(|error| ProfileAssignmentsError::Lock(error.safe_summary()))?;
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "applications.toml".into());
+        let mut backup = parent.join(format!("{name}.broken-{seconds}"));
+        let mut suffix = 1;
+        while fs::symlink_metadata(&backup).is_ok() {
+            backup = parent.join(format!("{name}.broken-{seconds}-{suffix}"));
+            suffix += 1;
+        }
+        // rename moves a symlink itself, never its target.
+        fs::rename(path, &backup).map_err(ProfileAssignmentsError::Write)?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(ProfileAssignmentsError::Write)?;
+        Ok(backup)
+    }
+}
+
 /// The library a profile is served from: the primary library itself, or
 /// `profiles/<name>.toml` beside it.
 pub fn profile_library_path(primary: &Path, profile: Option<&str>) -> PathBuf {
@@ -607,5 +706,75 @@ mod tests {
             super::ProfileAssignmentsError::Invalid("org.secret.app is assigned twice".into());
         assert!(error.to_string().contains("org.secret.app"));
         assert!(!error.safe_summary().contains("org.secret.app"));
+    }
+
+    /// WX-1229B-06: recovery never depends on the broken file loading.
+    #[test]
+    fn an_unloadable_assignment_file_has_a_recovery_that_does_not_load_it() {
+        use super::AssignmentRecovery;
+        let directory = private_directory();
+        let path = directory.join("applications.toml");
+        assert_eq!(
+            ProfileAssignments::recovery(&path),
+            AssignmentRecovery::Missing
+        );
+
+        std::fs::write(&path, "[applications]\n\"org.example.app\" = \"work\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            ProfileAssignments::recovery(&path),
+            AssignmentRecovery::Valid
+        );
+        // A valid file is never moved.
+        assert!(ProfileAssignments::set_aside(&path).is_err());
+        assert!(path.exists());
+
+        // Wrong mode: a permission repair, not a move.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            ProfileAssignments::recovery(&path),
+            AssignmentRecovery::RepairPermissions(_)
+        ));
+        assert!(ProfileAssignments::set_aside(&path).is_err());
+
+        // Invalid content: set aside, kept byte for byte, assignments empty.
+        let broken = "[applications\nnot toml";
+        std::fs::write(&path, broken).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            ProfileAssignments::recovery(&path),
+            AssignmentRecovery::SetAside(_)
+        ));
+        let backup = ProfileAssignments::set_aside(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+        assert!(!path.exists());
+        assert!(ProfileAssignments::load(&path)
+            .unwrap()
+            .applications
+            .is_empty());
+
+        // A symlink in its place is moved itself; its target is untouched.
+        let target = directory.join("elsewhere");
+        std::fs::write(&target, "kept").unwrap();
+        symlink(&target, &path).unwrap();
+        let backup = ProfileAssignments::set_aside(&path).unwrap();
+        assert!(std::fs::symlink_metadata(&backup)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+
+        // An insecure directory is named, nothing is moved.
+        std::fs::write(&path, broken).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            ProfileAssignments::recovery(&path),
+            AssignmentRecovery::RepairDirectory(_)
+        ));
+        assert!(ProfileAssignments::set_aside(&path).is_err());
+        assert!(path.exists());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

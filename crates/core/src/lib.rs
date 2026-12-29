@@ -153,7 +153,7 @@ pub use policy::{
 };
 pub use profiles::{
     is_profile_library_path, profile_assignments_path, profile_library_path, profile_root,
-    ProfileAssignments, ProfileAssignmentsError, ProfileSelection,
+    AssignmentRecovery, ProfileAssignments, ProfileAssignmentsError, ProfileSelection,
 };
 pub use session_context::SessionContextReport;
 pub use setup_resume::{

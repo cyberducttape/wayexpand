@@ -1004,9 +1004,9 @@ fn application_profiles_check(live: Option<&IbusStatusReading>) -> IbusCheck {
                 format!("the profile assignment file was rejected ({error}); no field expands until it is fixed")
             },
             Some(if broken {
-                "fix the assignment file with `wayexpand profile assign-app` / `unassign-app` (or remove profiles/applications.toml), then run `wayexpand profile list` and fix or reassign the broken profile".into()
+                "run `wayexpand profile reset-assignments` (it names the permission repair, or moves an unusable file aside and keeps it), then run `wayexpand profile list` and fix or reassign the broken profile".into()
             } else {
-                "fix it with `wayexpand profile assign-app` / `unassign-app`, or remove profiles/applications.toml".into()
+                "run `wayexpand profile reset-assignments`: it names the permission repair, or moves an unusable file aside (it is kept) and starts with no assignments".into()
             }),
         );
     }

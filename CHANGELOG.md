@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand profile reset-assignments` recovers from a profile assignment
+  file the other profile commands cannot load: it names the permission
+  repair, or moves an unusable file aside (kept, never deleted) after
+  confirmation. Errors about that file and `WX-IBUS-PROFILES-001` now point
+  to it instead of to commands that fail for the same reason.
 - The IBus engine publishes application profiles only from a build whose
   sources (the assignment file, each profile, the snippet layers) did not
   change while it ran; if they keep changing, every field pauses and the

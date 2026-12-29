@@ -191,6 +191,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "profile create|switch|remove <name> [config]",
         "profile assign-app <app-id> <name> [config]",
         "profile unassign-app <app-id> [config]",
+        "profile reset-assignments [--yes] [config]",
     ]).advanced(),
     command("pack", Snippets, "Lint, test, sign, install and roll back snippet packs", &[
         "pack search <query>",

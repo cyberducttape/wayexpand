@@ -40,6 +40,15 @@ When focus changes to an assigned application, matching pauses while its
 profile is loaded and validated. If loading fails, matching remains paused
 rather than silently using another application's snippets. Correct the profile
 or assignment, then run `wayexpand reload` (or restart the daemon) to retry.
+
+If `profiles/applications.toml` itself is rejected, the commands that change
+it cannot load it either. `wayexpand profile reset-assignments` recovers
+without loading it: for a file or directory with the wrong owner or
+permissions it prints the exact `chmod`/`chown` to run and moves nothing; a
+file that is invalid, too large or not a regular file is moved aside to
+`applications.toml.broken-<time>` beside it (after confirmation, or with
+`--yes`), leaving no assignments. Nothing is deleted, so the old assignments
+can be copied back by hand.
 The GUI shows the runtime-selected profile and distinguishes an in-progress
 load from a completed validation failure.
 
