@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand validate` notes triggers containing letters with combining
+  signs in Arabic, Hebrew, Armenian, Indic, Thai, Lao, Tibetan, Myanmar,
+  Khmer or Hangul jamo. Pango (GTK) deletes those one code point per
+  Backspace while WayExpand erases one whole letter, so part of such a
+  trigger can stay in front of the expansion. Documented in
+  `SUPPORT_MATRIX.md`.
 - `wayexpand profile switch` and `profile assign-app` refuse a profile
   whose triggers clash with an installed pack or organization snippet. The
   daemon merges those layers on top of a profile too, so such a profile
