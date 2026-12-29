@@ -108,6 +108,27 @@ using the base library. If expansion stops in a window after upgrading, run
 no assignments nothing changes. Refresh the IBus engine after upgrading
 (`wayexpand setup --backend ibus`) so it runs the new build.
 
+### Which libraries get the shared snippet layers (next release)
+
+The daemon and the IBus engine now decide like every other component whether
+a library is served with the standard layers (`snippets.d`, organization
+snippets, installed packs): exactly when it is the default library and
+`WAYEXPAND_CONFIG` is unset. A daemon or engine started with an explicit
+path to the default library (for example a custom unit that passes
+`~/.config/wayexpand/expansions.toml`) now serves those layers too, as
+`doctor` already reported. The bundled units pass no path, so they are
+unaffected. To serve a library alone, set `WAYEXPAND_CONFIG` or use a file
+other than the default. `wayexpand metrics` no longer counts layer snippets
+for a custom library.
+
+### IBus setup with a running evdev service (next release)
+
+`wayexpand setup --backend ibus` now stops and checks any other WayExpand
+capture service before it selects IBus (it used to ask after IBus was
+already selected). If you answer no, setup is rolled back and IBus is never
+selected. Settings that move terminals to IBus (`ibus_terminal_preedit`)
+are written only after that service has stopped.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable
