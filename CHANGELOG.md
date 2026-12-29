@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A hotkey naming its key `Return`, `KP_Enter`, `Escape`, `Page_Up` or
+  `Page_Down` (or `PageUp`, `PgUp`, `PageDown`, `PgDn`) now fires, and an
+  `undo_chord` written that way is now recognized. Captured keys report
+  those as `Enter`, `Esc`, `Prior` and `Next`, so such a chord passed
+  validation but never matched. A configuration with two hotkeys on one such
+  pair (say `Ctrl+Return` and `Ctrl+Enter`) is now rejected as a duplicate;
+  see `UPGRADING.md`.
 - `wayexpand validate` notes triggers containing letters with combining
   signs in Arabic, Hebrew, Armenian, Indic, Thai, Lao, Tibetan, Myanmar,
   Khmer or Hangul jamo. Pango (GTK) deletes those one code point per
