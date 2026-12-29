@@ -1030,8 +1030,6 @@ mod tests {
         );
     }
 
-    /// WE-1225-05: a buffer exactly one longer than a word-boundary trigger
-    /// gets a note (not a risk) about apostrophes.
     #[test]
     fn triggers_with_per_code_point_backspace_clusters_get_a_note() {
         let config = |trigger: &str| {
@@ -1064,6 +1062,8 @@ mod tests {
             .all(|risk| !risk.reason.contains("one code point")));
     }
 
+    /// WE-1225-05: a buffer exactly one longer than a word-boundary trigger
+    /// gets a note (not a risk) about apostrophes.
     #[test]
     fn apostrophe_context_is_an_informational_note() {
         let config = |buffer: usize, mode: &str| {
