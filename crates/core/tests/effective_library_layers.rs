@@ -5,7 +5,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use wayexpand_core::{Config, EffectiveLibrary, OrganizationPolicy};
+use wayexpand_core::{
+    merge_imported_expansions_beside_layers, Config, EffectiveLibrary, OrganizationPolicy,
+};
 
 fn private_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
@@ -80,6 +82,45 @@ fn the_served_library_matches_the_daemon() {
     assert!(!alone.layered);
     assert!(!alone.config.expansion.iter().any(|e| e.trigger == ";team"));
     std::env::remove_var("WAYEXPAND_CONFIG");
+
+    // WX-1229-04: a layer overriding a primary snippet by stable ID with a
+    // new trigger. The served library reserves the layer's trigger, so an
+    // import of it is a conflict while unrelated snippets are added; an
+    // override that keeps the primary entry exactly is not reported.
+    let id = "a6211c93-198e-4726-9785-4a82e419c465";
+    let unchanged = "b7311c93-198e-4726-9785-4a82e419c466";
+    let primary = format!(
+        "[[expansion]]\nid = \"{id}\"\ntrigger = \";old\"\nreplacement = \"old\"\n\n\
+         [[expansion]]\nid = \"{unchanged}\"\ntrigger = \";same\"\nreplacement = \"same\"\n"
+    );
+    private_file(&path, &primary);
+    private_file(
+        &config_home.join("wayexpand/snippets.d/team.toml"),
+        &format!(
+            "[[expansion]]\nid = \"{id}\"\ntrigger = \";new\"\nreplacement = \"from the layer\"\n\n\
+             [[expansion]]\nid = \"{unchanged}\"\ntrigger = \";same\"\nreplacement = \"same\"\n"
+        ),
+    );
+    let loaded = Config::load_read_only(&path).unwrap();
+    let served = EffectiveLibrary::load_with_policy(&path, &policy).unwrap();
+    assert!(served.config.expansion.iter().any(|e| e.trigger == ";new"));
+    assert!(!served.config.expansion.iter().any(|e| e.trigger == ";old"));
+    let reserved = served.layer_expansions(&loaded.config);
+    let reserved_triggers: Vec<_> = reserved.iter().map(|e| e.trigger.as_str()).collect();
+    assert_eq!(reserved_triggers, [";new"], "{reserved_triggers:?}");
+
+    let imported = Config::parse(
+        "[[expansion]]\ntrigger = \";new\"\nreplacement = \"imported\"\n\n\
+         [[expansion]]\ntrigger = \";other\"\nreplacement = \"other\"\n",
+    )
+    .unwrap();
+    let (merged, stats, added) =
+        merge_imported_expansions_beside_layers(&loaded.config, &reserved, &imported);
+    assert_eq!((stats.added, stats.conflicts_kept), (1, 1));
+    assert_eq!(added[0].trigger, ";other");
+    // The merged primary, served with its layers, still loads.
+    let source = toml::to_string_pretty(&merged).unwrap();
+    EffectiveLibrary::with_primary(&path, &policy, merged, &source).unwrap();
 
     std::fs::remove_dir_all(&root).unwrap();
 }

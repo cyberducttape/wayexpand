@@ -158,21 +158,25 @@ impl EffectiveLibrary {
         Self::with_primary(path, policy, config, revision.source())
     }
 
-    /// The served snippets that come from layers other than `primary`
-    /// (`snippets.d`, organization snippets, installed packs). An import
-    /// treats them as existing snippets, so a trigger another layer already
-    /// defines is skipped as a conflict instead of breaking the library.
-    /// Empty when the library is not layered.
+    /// The served snippets that do not come from `primary` as written:
+    /// entries of other layers (`snippets.d`, organization snippets,
+    /// installed packs), including a layer entry that overrides a primary
+    /// snippet by stable ID. An import treats them as existing snippets, so
+    /// a trigger the served library reserves is skipped as a conflict
+    /// instead of breaking the library. An override keeps the primary's ID
+    /// (it replaces that snippet in place) but can change its trigger, so
+    /// it is returned too: the served library reserves the override's
+    /// trigger, not the primary's (WX-1229-04). Callers that combine these
+    /// with the primary for validation must skip entries whose ID the
+    /// primary already has. Empty when the library is not layered.
     pub fn layer_expansions(&self, primary: &Config) -> Vec<crate::ExpansionConfig> {
         let Some(fleet) = self.fleet.as_ref() else {
             return Vec::new();
         };
-        // A layer entry sharing a primary entry's ID replaces it in place;
-        // that is the primary snippet's slot, not an extra one.
-        let primary_ids: std::collections::HashSet<&str> = primary
+        let primary_by_id: std::collections::HashMap<&str, &crate::ExpansionConfig> = primary
             .expansion
             .iter()
-            .map(|expansion| expansion.id.as_str())
+            .map(|expansion| (expansion.id.as_str(), expansion))
             .collect();
         fleet
             .config
@@ -180,7 +184,7 @@ impl EffectiveLibrary {
             .iter()
             .filter(|expansion| {
                 fleet.expansions_source.contains_key(&expansion.trigger)
-                    && !primary_ids.contains(expansion.id.as_str())
+                    && primary_by_id.get(expansion.id.as_str()) != Some(expansion)
             })
             .cloned()
             .collect()

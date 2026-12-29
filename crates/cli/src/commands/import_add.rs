@@ -5,8 +5,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use wayexpand_core::{
-    merge_imported_expansions as merge_imported, Config, ExpansionConfig, ExpansionEngine,
-    InputEvent,
+    merge_imported_expansions_beside_layers, Config, ExpansionConfig, ExpansionEngine, InputEvent,
 };
 
 #[derive(Debug, Default)]
@@ -45,9 +44,24 @@ fn add_to_library_with_layers(
     // defined twice across them stops it loading. Treat other layers'
     // snippets as existing ones, so a clashing import is skipped like any
     // other conflict instead of breaking the next daemon start.
-    let mut combined = current.config.clone();
-    combined.expansion.extend(layer_expansions);
-    let (checked, stats, added_expansions) = merge_imported(&combined, imported);
+    // The same merge as the GUI's import screen.
+    let (merged, stats, added_expansions) =
+        merge_imported_expansions_beside_layers(&current.config, &layer_expansions, imported);
+    // Check the result beside the other layers. A layer entry that
+    // overrides a primary snippet by ID takes that snippet's slot, so it is
+    // not added a second time; it only reserved its trigger for the merge.
+    let merged_ids: std::collections::HashSet<&str> = merged
+        .expansion
+        .iter()
+        .map(|expansion| expansion.id.as_str())
+        .collect();
+    let mut checked = merged.clone();
+    checked.expansion.extend(
+        layer_expansions
+            .iter()
+            .filter(|expansion| !merged_ids.contains(expansion.id.as_str()))
+            .cloned(),
+    );
     checked.validate().map_err(|error| {
         crate::config_error(format!(
             "merged import failed configuration validation: {}",
@@ -56,8 +70,6 @@ fn add_to_library_with_layers(
     })?;
 
     let smoke = smoke_test_imported(&checked, &added_expansions)?;
-    let mut merged = current.config.clone();
-    merged.expansion.extend(added_expansions.iter().cloned());
     let mut report = ImportAddReport {
         added: stats.added,
         identical_duplicates: stats.identical_duplicates,
@@ -229,6 +241,7 @@ fn smoke_test_imported(merged: &Config, imported: &[ExpansionConfig]) -> Result<
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use wayexpand_core::merge_imported_expansions as merge_imported;
     use wayexpand_core::ImportMergeStats as MergeStats;
 
     fn config(text: &str) -> Config {
@@ -429,5 +442,50 @@ mod tests {
         assert_eq!((report.added, report.conflicts_kept), (1, 1));
         let triggers: Vec<_> = saved.expansion.iter().map(|e| e.trigger.as_str()).collect();
         assert_eq!(triggers, [";old", ";new"]);
+    }
+
+    /// WX-1229-04: a layer that overrides a primary snippet by stable ID
+    /// and changes its trigger reserves the new trigger. An import of that
+    /// trigger is skipped as a conflict, unrelated snippets are still
+    /// imported, and the override is not added a second time.
+    #[test]
+    fn an_id_override_that_changes_the_trigger_reserves_it() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-import-override-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("expansions.toml");
+        let id = "a6211c93-198e-4726-9785-4a82e419c465";
+        let current = config(&format!(
+            "[[expansion]]\nid='{id}'\ntrigger=';old'\nreplacement='old text'\n"
+        ));
+        Config::save_atomic_text(&path, &toml::to_string_pretty(&current).unwrap()).unwrap();
+        let layer = config(&format!(
+            "[[expansion]]\nid='{id}'\ntrigger=';new'\nreplacement='pack text'\n"
+        ));
+        let imported = config(
+            "[[expansion]]\ntrigger=';new'\nreplacement='imported'\n\n\
+             [[expansion]]\ntrigger=';other'\nreplacement='other'\n\n\
+             [[expansion]]\ntrigger=';uses'\nreplacement='{{snippet:;new}}'\n",
+        );
+
+        let loaded = Config::load_versioned(&path).unwrap();
+        let report =
+            add_to_library_with_layers(&path, &imported, loaded, layer.expansion.clone()).unwrap();
+        let saved = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        // `;new` conflicts; `;uses` includes the conflicting trigger, so it
+        // would expand the pack's text and is left out too.
+        assert_eq!((report.added, report.conflicts_kept), (1, 2));
+        let triggers: Vec<_> = saved.expansion.iter().map(|e| e.trigger.as_str()).collect();
+        assert_eq!(triggers, [";old", ";other"]);
     }
 }
