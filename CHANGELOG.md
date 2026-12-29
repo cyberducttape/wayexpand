@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A hotkey that adds Shift to a digit or punctuation key, such as
+  `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
+  `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when
+  the keymap also has a Latin layout. An `undo_chord` written that way is
+  now recognized. Captured keys arrived as their shifted or non-Latin
+  symbol (`exclam`, `ISO_Left_Tab`, `Cyrillic_es`), so such a chord passed
+  validation but never matched; the old spellings keep working.
 - A hotkey naming its key `Return`, `KP_Enter`, `Escape`, `Page_Up` or
   `Page_Down` (or `PageUp`, `PgUp`, `PageDown`, `PgDn`) now fires, and an
   `undo_chord` written that way is now recognized. Captured keys report
