@@ -2212,8 +2212,9 @@ impl SetupTransaction {
             .as_ref()
             .map(SessionSnapshot::rollback_route)
             .unwrap_or_default();
-        let route_deactivated = route_failures.is_empty();
+        let route_restored = route_failures.is_empty();
         report.remaining.extend(route_failures);
+        // Restoring "WayExpand" as the previous engine leaves IBus live.
         if let Some(prepared_file) = &self.prepared_file {
             match prepared_file.restore() {
                 Ok(true) => report.restored.push(format!(
@@ -2227,10 +2228,22 @@ impl SetupTransaction {
                 )),
             }
         }
-        match self.config.rollback() {
-            Ok(restored) => report.restored.extend(restored),
-            Err(error) => report.remaining.push(error.to_string()),
-        }
+        let config_restored = match self.config.rollback() {
+            Ok(restored) => {
+                report.restored.extend(restored);
+                true
+            }
+            Err(error) => {
+                report.remaining.push(error.to_string());
+                false
+            }
+        };
+        let ibus_still_selected = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.global_engine.as_deref() == Some("wayexpand"));
+        let route_deactivated =
+            capture_may_restart(route_restored, ibus_still_selected, config_restored);
         if let Some(session) = &self.session {
             let failures = session.restore_services(route_deactivated);
             if failures.is_empty() && route_deactivated {
@@ -2474,7 +2487,8 @@ impl SessionSnapshot {
     }
 
     /// A capture service that was running is not restarted while the IBus
-    /// route may still be live.
+    /// route may still be live (`route_deactivated` false, see
+    /// [`capture_may_restart`]).
     fn held_back(&self, original: &OriginalServiceState, route_deactivated: bool) -> bool {
         !route_deactivated
             && (original.active || original.enabled)
@@ -2595,7 +2609,7 @@ impl SessionSnapshot {
             let unit = original.service.unit();
             if self.held_back(original, route_deactivated) {
                 failures.push(format!(
-                    "{unit} was left stopped: the IBus route could not be deactivated, and starting it again would give the same fields two expansion owners"
+                    "{unit} was left stopped: the IBus route is still live (it could not be deactivated, or WayExpand was already the selected engine and the settings could not be restored), and starting it again would give the same fields two expansion owners"
                 ));
                 continue;
             }
@@ -3363,6 +3377,21 @@ fn stop_global_capture(options: IbusSetupOptions, companion: CompanionService) -
     Ok(())
 }
 
+/// Whether rollback may restart a capture service that setup stopped. Only
+/// when the IBus route was rolled back without failures, and either IBus is
+/// no longer selected or the configuration (terminal preedit included) was
+/// restored: an empty failure list after "restoring" WayExpand as the
+/// previous engine proves nothing, and with preedit still on, evdev and IBus
+/// would both expand terminal triggers. Restoring the pre-setup state of
+/// both, with the pre-setup configuration, is still allowed.
+fn capture_may_restart(
+    route_restored: bool,
+    ibus_still_selected: bool,
+    config_restored: bool,
+) -> bool {
+    route_restored && (!ibus_still_selected || config_restored)
+}
+
 /// WX-1229B-01: move expansion ownership to IBus with one owner at every
 /// point. Competing capture services are stopped, and verified inactive and
 /// disabled, before any setting gives IBus more fields (terminal preedit)
@@ -4013,6 +4042,18 @@ mod tests {
         assert!(applications.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
         assert!(applications.contains("--terminals"));
         assert!(require_coordinated_ibus_fallback(false).is_ok());
+    }
+
+    #[test]
+    fn capture_stays_stopped_while_ibus_remains_selected_with_changed_settings() {
+        // A non-WayExpand engine restored: capture may return.
+        assert!(capture_may_restart(true, false, false));
+        // WayExpand was the previous engine, so IBus stays live; capture
+        // returns only with the pre-setup configuration back.
+        assert!(capture_may_restart(true, true, true));
+        assert!(!capture_may_restart(true, true, false));
+        // A failed route rollback always holds capture back.
+        assert!(!capture_may_restart(false, false, true));
     }
 
     /// A configuration edit the user saves during setup is never folded
