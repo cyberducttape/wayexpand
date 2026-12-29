@@ -15,6 +15,15 @@ All notable changes to WayExpand are documented here.
 - A failed IBus setup no longer restarts a terminal-scoped evdev service
   without its scope while IBus stays selected, when the scope file could
   not be restored.
+- The profile name `applications` is reserved: `profiles/applications.toml`
+  holds the application assignments, and `profile create applications`
+  could overwrite it with a snippet library. `profile list` no longer shows
+  the assignment file, and `profile reset-assignments` keeps a library an
+  older version wrote there and says how to restore it as a profile.
+- Profile operations (create, switch, remove, assign-app, unassign-app,
+  reset-assignments, from the CLI or the GUI) run one at a time, so an
+  application can no longer be assigned to a profile that another command
+  is removing, and two creates or switches can no longer interleave.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after

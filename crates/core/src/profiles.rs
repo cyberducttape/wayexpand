@@ -307,6 +307,32 @@ pub fn profile_assignments_path(primary: &Path) -> PathBuf {
     profile_root(primary).join("applications.toml")
 }
 
+/// Exclusive hold on a profiles directory for one whole profile operation
+/// (WX-1229C-03): creating, switching or removing a profile, assigning or
+/// unassigning an application, or resetting the assignments. The checks an
+/// operation makes (a profile exists, is not assigned, is not active) and
+/// its writes happen under one hold, so another operation cannot change
+/// what was checked in between.
+///
+/// Lock order: this lock first, then the assignment file's and the
+/// library's write locks, which operations take inside it. Nothing takes
+/// it while holding those, so the order cannot invert.
+pub struct ProfileDirectoryLock {
+    _lock: crate::config::ConfigWriteLock,
+}
+
+impl ProfileDirectoryLock {
+    /// Take the lock on `profile_root` (which must exist), waiting a
+    /// bounded time for another operation to finish.
+    pub fn acquire(profile_root: &Path) -> Result<Self, ProfileAssignmentsError> {
+        validate_profile_directory(profile_root)
+            .map_err(|_| ProfileAssignmentsError::InsecureDirectory)?;
+        crate::config::ConfigWriteLock::acquire(&profile_root.join("profiles-directory"))
+            .map(|lock| Self { _lock: lock })
+            .map_err(|error| ProfileAssignmentsError::Lock(error.safe_summary()))
+    }
+}
+
 /// How to recover from an assignment file that cannot be loaded, decided
 /// without loading it (WX-1229B-06).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -61,6 +61,13 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
     if action != "list" || root.exists() {
         prepare_profile_root(&root)?;
     }
+    // WX-1229C-03: create, switch and remove check and write under one
+    // hold on the profiles directory; the state below is read under it.
+    let _profiles_lock = if action == "list" {
+        None
+    } else {
+        Some(lock_profiles(&root)?)
+    };
     let active_path = root.join("active");
     let active = read_profile_active(&active_path)?;
     let assignments_path = root.join("applications.toml");
@@ -243,6 +250,9 @@ fn update_app_profile_assignment(
         .unwrap_or_else(|| Path::new("."))
         .join("profiles");
     prepare_profile_root(&root)?;
+    // WX-1229C-03: the profile must still exist when the assignment is
+    // committed; `profile remove` takes the same hold.
+    let _profiles_lock = lock_profiles(&root)?;
     let assignments_path = root.join("applications.toml");
     let normalized_app = wayexpand_core::ProfileAssignments::normalize_application_id(app_id)
         .map_err(|error| config_error(error.to_string()))?;
@@ -377,6 +387,7 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
                     bail!("reset cancelled; nothing was changed");
                 }
             }
+            let _profiles_lock = lock_profiles(path.parent().unwrap_or_else(|| Path::new(".")))?;
             let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
                 .map_err(|error| config_error(error.safe_summary()))?;
             println!("Moved the assignment file to {}.", backup.display());
@@ -525,6 +536,17 @@ fn validate_profile_name(name: &str) -> Result<()> {
         bail!("{problem}");
     }
     Ok(())
+}
+
+/// Hold the profiles directory for one whole operation (see
+/// `ProfileDirectoryLock`); taken before any assignment or library lock.
+fn lock_profiles(root: &Path) -> Result<wayexpand_core::ProfileDirectoryLock> {
+    wayexpand_core::ProfileDirectoryLock::acquire(root).map_err(|error| {
+        config_error(format!(
+            "another profile operation is in progress or the profiles directory is unusable: {}",
+            error.safe_summary()
+        ))
+    })
 }
 
 fn prepare_profile_root(root: &Path) -> Result<()> {
