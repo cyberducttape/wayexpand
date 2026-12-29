@@ -123,27 +123,7 @@ fn other_layer_expansions(
     ) else {
         return Vec::new();
     };
-    let Some(fleet) = library.fleet else {
-        return Vec::new();
-    };
-    // A layer entry sharing a base entry's ID replaces it in place; that is
-    // the base snippet's slot, not an extra one.
-    let base_ids: std::collections::HashSet<&str> = current
-        .config
-        .expansion
-        .iter()
-        .map(|expansion| expansion.id.as_str())
-        .collect();
-    fleet
-        .config
-        .expansion
-        .iter()
-        .filter(|expansion| {
-            fleet.expansions_source.contains_key(&expansion.trigger)
-                && !base_ids.contains(expansion.id.as_str())
-        })
-        .cloned()
-        .collect()
+    library.layer_expansions(&current.config)
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {

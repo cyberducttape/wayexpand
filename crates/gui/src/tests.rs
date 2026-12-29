@@ -301,7 +301,7 @@ fn import_merge_deduplicates_and_keeps_existing_trigger_conflicts() {
         organization: wayexpand_core::OrganizationPolicy::default(),
     };
 
-    let (merged, stats) = import::merge_imported_expansions(&current, &imported);
+    let (merged, stats) = import::merge_imported_expansions(&current, &[], &imported);
     assert_eq!(stats.added, 1);
     assert_eq!(stats.identical_duplicates, 1);
     assert_eq!(stats.conflicts_kept, 2);
@@ -329,7 +329,7 @@ fn import_merge_skips_snippets_that_include_a_conflicting_trigger() {
         organization: wayexpand_core::OrganizationPolicy::default(),
     };
 
-    let (merged, stats) = import::merge_imported_expansions(&current, &imported);
+    let (merged, stats) = import::merge_imported_expansions(&current, &[], &imported);
     assert_eq!(stats.added, 1);
     assert_eq!(stats.conflicts_kept, 2);
     let triggers: Vec<&str> = merged
@@ -338,6 +338,35 @@ fn import_merge_skips_snippets_that_include_a_conflicting_trigger() {
         .map(|expansion| expansion.trigger.as_str())
         .collect();
     assert_eq!(triggers, [";addr", ";ok"]);
+}
+
+/// A trigger another layer (a pack, `snippets.d`) already serves is a
+/// conflict, not an addition: the daemon cannot load a library that defines
+/// a trigger twice. Only the primary file's snippets and the additions are
+/// returned.
+#[test]
+fn import_merge_skips_triggers_another_layer_serves() {
+    let current = Config::parse("[[expansion]]\ntrigger=';mine'\nreplacement='mine'\n").unwrap();
+    let layers = vec![import_expansion(";team", "from the pack")];
+    let imported = Config {
+        expansion: vec![
+            import_expansion(";team", "imported"),
+            import_expansion(";new", "added"),
+        ],
+        hotkey: Vec::new(),
+        settings: wayexpand_core::Settings::default(),
+        organization: wayexpand_core::OrganizationPolicy::default(),
+    };
+
+    let (merged, stats) = import::merge_imported_expansions(&current, &layers, &imported);
+    assert_eq!(stats.added, 1);
+    assert_eq!(stats.conflicts_kept, 1);
+    let triggers: Vec<&str> = merged
+        .expansion
+        .iter()
+        .map(|expansion| expansion.trigger.as_str())
+        .collect();
+    assert_eq!(triggers, [";mine", ";new"]);
 }
 
 /// Replacing the library replaces snippets only; the import's default
