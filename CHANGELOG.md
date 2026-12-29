@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: with `require_signed_packs`, a pack is loaded only from the
+  directory named after its signed manifest `id`. `allowed_packs` matched
+  the directory name, which the signature does not cover, so any pack a
+  trusted signer had signed could be copied under an allowed pack's name.
 - The GUI's Espanso import merge skips a snippet whose trigger a pack,
   `snippets.d` or an organization layer already defines, as
   `wayexpand import --add` does. Before, one such clash made the save
