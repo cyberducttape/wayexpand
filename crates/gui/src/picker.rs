@@ -4458,6 +4458,12 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             // daemon serves this file alone, so the picker must not offer
             // whatever the standard layers on this machine hold.
             let directory = tempfile::tempdir().unwrap();
+            // The loader refuses a group-writable parent (umask 002).
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
             let path = directory.path().join("explicit.toml");
             std::fs::write(
                 &path,
