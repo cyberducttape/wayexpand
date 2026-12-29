@@ -65,10 +65,14 @@ fn is_default_profile_library(path: &Path, default: &Path) -> bool {
             .file_stem()
             .is_some_and(|stem| !stem.is_empty() && stem != "applications")
         && directory.file_name().is_some_and(|name| name == "profiles")
-        && same_file(
-            directory.parent().unwrap_or_else(|| Path::new(".")),
-            default.parent().unwrap_or_else(|| Path::new(".")),
-        )
+        && same_file(parent_or_current(directory), parent_or_current(default))
+}
+
+/// A path's directory; `.` for a bare file name (whose parent is "").
+fn parent_or_current(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Why the served library could not be loaded. [`Self::safe_summary`] never

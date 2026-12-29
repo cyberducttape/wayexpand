@@ -282,10 +282,12 @@ pub(crate) fn finish_paused_setup_without_review(
     registration_needed: bool,
     blocking_failure: bool,
 ) -> bool {
-    // The finishing run passes neither `--terminals` nor `--evdev-apps`. A
-    // build without an exact identity never matches a recorded plan.
+    // The finishing run passes neither `--terminals` nor `--evdev-apps`;
+    // the CLI replays the paused `--terminals` choice, so the plan that runs
+    // keeps it. A build without an exact identity never matches.
+    let terminals = paused_plan.is_some_and(wayexpand_core::gnome_setup_plan_terminals);
     let current_plan = build
-        .map(|build| wayexpand_core::gnome_setup_plan(compatibility_mode, false, false, build));
+        .map(|build| wayexpand_core::gnome_setup_plan(compatibility_mode, terminals, false, build));
     finishing_paused_setup
         && compatibility_mode != wayexpand_core::CompatibilityMode::Off
         && paused_plan.is_some()
@@ -4183,8 +4185,19 @@ mod tests {
         assert!(!finish(true, TrackedFocus, paused, None, false, false));
         // A pause started from the terminal with extra evdev coverage would
         // finish without it: review instead.
-        let terminals = wayexpand_core::gnome_setup_plan(TrackedFocus, true, false, build);
+        let evdev_apps = wayexpand_core::gnome_setup_plan(TrackedFocus, false, true, build);
         assert!(!finish(
+            true,
+            TrackedFocus,
+            Some(&evdev_apps),
+            Some(build),
+            false,
+            false
+        ));
+        // The terminals choice is replayed by the finishing run, so the
+        // plan approved before the logout is the plan that runs.
+        let terminals = wayexpand_core::gnome_setup_plan(TrackedFocus, true, false, build);
+        assert!(finish(
             true,
             TrackedFocus,
             Some(&terminals),
