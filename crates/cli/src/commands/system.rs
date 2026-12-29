@@ -955,7 +955,15 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             accept_non_atomic_replacement,
             // Beside IBus, terminals expand through IBus itself (terminal
             // preedit); no second capture route is set up.
-            terminals: backend == "ibus" && terminals,
+            // A run finishing a GNOME setup paused for logout passes no
+            // flags; it keeps the `--terminals` choice the pause recorded.
+            terminals: backend == "ibus"
+                && (terminals
+                    || (resume_pending
+                        && wayexpand_core::gnome_ibus_setup_resume_plan(&config_path)
+                            .is_some_and(|plan| {
+                                wayexpand_core::gnome_setup_plan_terminals(&plan)
+                            }))),
             evdev_apps: backend == "evdev" && evdev_apps_requested,
             real_insertion_verified: false,
             verify_insertion,

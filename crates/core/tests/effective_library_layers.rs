@@ -181,6 +181,35 @@ fn the_served_library_matches_the_daemon() {
     let alone = EffectiveLibrary::load_with_policy(&custom, &policy).unwrap();
     assert!(!alone.layered && alone.fleet.is_none());
     assert!(!alone.config.expansion.iter().any(|e| e.trigger == ";team"));
+    // The default library's profiles are served with the layers, like
+    // their primary, so a profile edit is checked against them: a profile
+    // that redefines a layer's trigger does not load.
+    let profiles = config_home.join("wayexpand/profiles");
+    private_dir(&profiles);
+    let work = profiles.join("work.toml");
+    private_file(
+        &work,
+        "[[expansion]]\ntrigger = \";w\"\nreplacement = \"w\"\n",
+    );
+    assert!(wayexpand_core::serves_standard_layers(&work));
+    let served = EffectiveLibrary::load_with_policy(&work, &policy).unwrap();
+    assert!(served.layered);
+    assert!(served.config.expansion.iter().any(|e| e.trigger == ";same"));
+    private_file(
+        &work,
+        "[[expansion]]\ntrigger = \";same\"\nreplacement = \"mine\"\n",
+    );
+    assert!(EffectiveLibrary::load_with_policy(&work, &policy).is_err());
+    // The assignment file is not a library, and a custom library's
+    // profiles are served alone like it.
+    assert!(!wayexpand_core::serves_standard_layers(
+        &profiles.join("applications.toml")
+    ));
+    let other_profiles = root.join("elsewhere/profiles");
+    std::fs::create_dir_all(&other_profiles).unwrap();
+    assert!(!wayexpand_core::serves_standard_layers(
+        &other_profiles.join("work.toml")
+    ));
     // WAYEXPAND_CONFIG selects a library to serve alone, even when it names
     // the default file.
     std::env::set_var("WAYEXPAND_CONFIG", &path);

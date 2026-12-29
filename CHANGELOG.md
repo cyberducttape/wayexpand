@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- An edit to an application profile of the default library is checked
+  against the shared snippet layers, as the default library is; it was
+  checked alone although the daemon and the IBus engine serve profiles with
+  those layers, so a save could make the profile fail to load and pause its
+  applications.
+- Finishing a GNOME IBus setup after the required logout keeps the
+  `--terminals` choice made before it; the finishing run (the GUI's Finish
+  setup or a bare `wayexpand setup`) used to drop it.
+- A failed IBus setup no longer restarts a terminal-scoped evdev service
+  without its scope while IBus stays selected, when the scope file could
+  not be restored.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after

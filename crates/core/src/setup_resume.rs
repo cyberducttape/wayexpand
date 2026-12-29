@@ -434,6 +434,16 @@ pub fn gnome_setup_plan(
     )
 }
 
+/// Whether a recorded plan asked IBus to serve terminals (`--terminals`).
+/// The finishing run (the GUI's Finish setup, or a bare `wayexpand setup`)
+/// passes no flags, so it replays this choice instead of dropping it.
+pub fn gnome_setup_plan_terminals(plan: &str) -> bool {
+    let mut parts = plan.split(';');
+    parts.next() == Some(PLAN_FORMAT)
+        && parts.next() == Some("ibus")
+        && parts.any(|part| part == "terminals=true")
+}
+
 /// The plan recorded with the pending continuation for `config_path`, if
 /// the continuation is current and recorded one.
 pub fn gnome_ibus_setup_resume_plan(config_path: &Path) -> Option<String> {
@@ -1129,6 +1139,28 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_paused_plan_replays_the_terminals_choice() {
+        assert!(super::gnome_setup_plan_terminals(&super::gnome_setup_plan(
+            crate::CompatibilityMode::TrackedFocus,
+            true,
+            false,
+            "1.0+abc"
+        )));
+        assert!(!super::gnome_setup_plan_terminals(
+            &super::gnome_setup_plan(
+                crate::CompatibilityMode::TrackedFocus,
+                false,
+                false,
+                "1.0+abc"
+            )
+        ));
+        assert!(!super::gnome_setup_plan_terminals(
+            "plan-v0;ibus;terminals=true"
+        ));
+        assert!(!super::gnome_setup_plan_terminals("garbage"));
+    }
+
     use super::*;
 
     fn scratch_dir(label: &str) -> PathBuf {

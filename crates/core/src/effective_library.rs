@@ -29,6 +29,10 @@ const CONSISTENCY_ATTEMPTS: usize = 3;
 ///   or any path that resolves to the same file (an explicit argument, a
 ///   relative path from inside the configuration directory, a symlinked
 ///   configuration directory). How the path was given does not matter.
+/// - A profile library of the default library (`profiles/<name>.toml`
+///   beside it) is served the same way: the daemon and the IBus engine
+///   serve a profile with the layers exactly when its primary gets them, so
+///   an edit to a profile must be checked against them too.
 /// - Any other file, even one next to the default, is served alone.
 ///
 /// A default library that does not exist yet matches only by its literal
@@ -38,10 +42,32 @@ pub fn serves_standard_layers(path: &Path) -> bool {
         return false;
     }
     let default = crate::default_config_path();
-    path == default
+    same_file(path, &default) || is_default_profile_library(path, &default)
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
         || matches!(
-            (std::fs::canonicalize(path), std::fs::canonicalize(&default)),
+            (std::fs::canonicalize(left), std::fs::canonicalize(right)),
             (Ok(left), Ok(right)) if left == right
+        )
+}
+
+/// `<default directory>/profiles/<name>.toml`, other than the assignment
+/// file, which is not a library.
+fn is_default_profile_library(path: &Path, default: &Path) -> bool {
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    path.extension()
+        .is_some_and(|extension| extension == "toml")
+        && path
+            .file_stem()
+            .is_some_and(|stem| !stem.is_empty() && stem != "applications")
+        && directory.file_name().is_some_and(|name| name == "profiles")
+        && same_file(
+            directory.parent().unwrap_or_else(|| Path::new(".")),
+            default.parent().unwrap_or_else(|| Path::new(".")),
         )
 }
 

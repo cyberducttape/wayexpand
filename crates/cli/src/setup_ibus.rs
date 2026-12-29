@@ -2215,6 +2215,9 @@ impl SetupTransaction {
         let route_restored = route_failures.is_empty();
         report.remaining.extend(route_failures);
         // Restoring "WayExpand" as the previous engine leaves IBus live.
+        // Without its terminal-scope drop-in, a restarted evdev service
+        // would capture in every application.
+        let mut drop_in_restored = true;
         if let Some(prepared_file) = &self.prepared_file {
             match prepared_file.restore() {
                 Ok(true) => report.restored.push(format!(
@@ -2222,10 +2225,13 @@ impl SetupTransaction {
                     prepared_file.target.display()
                 )),
                 Ok(false) => {}
-                Err(error) => report.remaining.push(format!(
-                    "prepared service drop-in {}: {error}",
-                    prepared_file.target.display()
-                )),
+                Err(error) => {
+                    drop_in_restored = false;
+                    report.remaining.push(format!(
+                        "prepared service drop-in {}: {error}",
+                        prepared_file.target.display()
+                    ));
+                }
             }
         }
         let config_restored = match self.config.rollback() {
@@ -2242,8 +2248,11 @@ impl SetupTransaction {
             .session
             .as_ref()
             .is_some_and(|session| session.global_engine.as_deref() == Some("wayexpand"));
-        let route_deactivated =
-            capture_may_restart(route_restored, ibus_still_selected, config_restored);
+        let route_deactivated = capture_may_restart(
+            route_restored,
+            ibus_still_selected,
+            config_restored && drop_in_restored,
+        );
         if let Some(session) = &self.session {
             let failures = session.restore_services(route_deactivated);
             if failures.is_empty() && route_deactivated {
@@ -3384,12 +3393,15 @@ fn stop_global_capture(options: IbusSetupOptions, companion: CompanionService) -
 /// previous engine proves nothing, and with preedit still on, evdev and IBus
 /// would both expand terminal triggers. Restoring the pre-setup state of
 /// both, with the pre-setup configuration, is still allowed.
+/// `settings_restored` covers the configuration and the evdev terminal-scope
+/// drop-in: without the drop-in, a restarted evdev service would capture in
+/// every application beside IBus.
 fn capture_may_restart(
     route_restored: bool,
     ibus_still_selected: bool,
-    config_restored: bool,
+    settings_restored: bool,
 ) -> bool {
-    route_restored && (!ibus_still_selected || config_restored)
+    route_restored && (!ibus_still_selected || settings_restored)
 }
 
 /// WX-1229B-01: move expansion ownership to IBus with one owner at every
