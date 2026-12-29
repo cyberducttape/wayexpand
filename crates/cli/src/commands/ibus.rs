@@ -238,6 +238,9 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,
+            // WX-1229B-07: the profile state the engine is actually serving
+            // (counts, generation, why every field pauses); no app IDs.
+            "application_profiles": reading.status.application_profiles,
             "recent_fields": reading.status.recent_fields.iter().map(field_json).collect::<Vec<_>>(),
         })
     });
@@ -272,8 +275,19 @@ fn print_check(state: IbusCheckState, title: &str, detail: &str, fix: Option<&st
 
 fn describe_field(field: &IbusFieldActivity) -> String {
     let verdict = IbusFieldVerdict::of(field);
+    // WX-1229B-07: which library the field's matcher served, or why
+    // application-profile selection paused it.
+    let profile = match (field.profile_pause.as_deref(), field.profile.as_deref()) {
+        (Some("paused-unknown-application"), _) => {
+            ", paused: application not identified".to_owned()
+        }
+        (Some("paused-profile-unavailable"), _) => ", paused: profile unavailable".to_owned(),
+        (Some(other), _) => format!(", paused: {other}"),
+        (None, Some(name)) => format!(", profile {name}"),
+        (None, None) => String::new(),
+    };
     format!(
-        "field #{}{}: {} keys, {} output emission(s), unverified — {}: {}",
+        "field #{}{}{profile}: {} keys, {} output emission(s), unverified — {}: {}",
         field.sequence,
         if field.focused { " (focused)" } else { "" },
         field.keys,
@@ -536,6 +550,21 @@ mod tests {
         assert!(fix.unwrap().contains("reinstall"));
         // Without IBus there is nothing to report about a companion service.
         assert!(none.finding(false, true).is_none());
+    }
+
+    #[test]
+    fn field_lines_name_the_served_profile_or_the_pause() {
+        let mut field = IbusFieldActivity {
+            sequence: 3,
+            ..IbusFieldActivity::default()
+        };
+        assert!(!describe_field(&field).contains("profile"));
+        field.profile = Some("work".into());
+        assert!(describe_field(&field).contains(", profile work:"));
+        field.profile_pause = Some("paused-unknown-application".into());
+        assert!(describe_field(&field).contains("paused: application not identified"));
+        field.profile_pause = Some("paused-profile-unavailable".into());
+        assert!(describe_field(&field).contains("paused: profile unavailable"));
     }
 
     #[test]

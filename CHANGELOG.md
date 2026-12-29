@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand ibus status` names the application profile each recent field
+  served, or why profile selection paused it, and `--json` (also in doctor
+  and the support bundle) includes the engine's profile state: counts,
+  publication generation, and whether every field pauses because the
+  assignment file is unavailable or the profile files keep changing.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after
