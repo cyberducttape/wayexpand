@@ -536,6 +536,39 @@ if all(isinstance(value, int) for value in values):
 PY
 }
 
+# The D-Bus address an ibus-daemon listens on, from its own listening Unix
+# socket (/proc/<pid>/fd matched against /proc/net/unix), so its registry can
+# be read without trusting the bus address file (WX-1229B-05).
+daemon_listen_address() {
+    python3 -I - "$1" <<'PY' 2>/dev/null
+import os, sys
+pid = sys.argv[1]
+inodes = set()
+try:
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    lines = open("/proc/net/unix").read().splitlines()[1:]
+except OSError:
+    sys.exit(0)
+for line in lines:
+    fields = line.split()
+    # Num RefCount Protocol Flags Type St Inode Path; listening: St 01 and
+    # the accept flag (0x10000) set.
+    if len(fields) < 8 or fields[6] not in inodes or fields[5] != "01":
+        continue
+    if not int(fields[3], 16) & 0x10000:
+        continue
+    path = fields[7]
+    print(f"unix:abstract={path[1:]}" if path.startswith("@") else f"unix:path={path}")
+    break
+PY
+}
+
 # Proof that the session's ibus-daemon registered the private components
 # and runs the expected WayExpand engine binary, checked against the daemon
 # the engine's connection actually reaches rather than the bus address file.
@@ -567,6 +600,11 @@ assert_engine_is_build_under_test() {
             # address file happens to name (WX-1229B-05).
             engine_address=$(tr '\0' '\n' <"/proc/$engine_pid/environ" 2>/dev/null |
                 sed -n 's/^IBUS_ADDRESS=//p' | head -n 1)
+        fi
+        if [ -z "$engine_address" ] && [ -n "$daemon_pid" ]; then
+            # Started from the address file: read the address the engine's
+            # daemon listens on from its own sockets instead.
+            engine_address=$(daemon_listen_address "$daemon_pid")
         fi
         if [ -n "$engine_address" ]; then
             registry="the engine's daemon ($engine_address)"
