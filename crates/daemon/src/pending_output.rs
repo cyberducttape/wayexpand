@@ -2621,4 +2621,53 @@ mod tests {
         assert!(error.to_string().contains("unknown output backend"));
         assert!(harness.daemon.output_connect.is_none());
     }
+
+    /// WX-1229-02: with assignments, an unknown focused application pauses
+    /// matching instead of serving the primary library; a known unassigned
+    /// application resumes on the primary library.
+    #[test]
+    fn an_unknown_application_pauses_matching_while_profiles_are_assigned() {
+        let mut harness = Harness::new(false);
+        harness.daemon.profile_assignments = wayexpand_core::ProfileAssignments {
+            applications: std::collections::BTreeMap::from([(
+                "org.example.work".into(),
+                "work".into(),
+            )]),
+        };
+        harness
+            .daemon
+            .config
+            .engine
+            .process(InputEvent::WindowChanged(None));
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(harness.daemon.profile_switch_pending);
+        assert!(harness.daemon.config.engine.is_user_paused());
+        assert_eq!(harness.daemon.config.path(), harness.daemon.path.as_path());
+
+        harness
+            .daemon
+            .config
+            .engine
+            .process(InputEvent::WindowChanged(Some(WindowContext {
+                app_id: Some("org.example.personal".into()),
+                title: None,
+                instance_id: Some("w2".into()),
+            })));
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(!harness.daemon.profile_switch_pending);
+        assert!(!harness.daemon.config.engine.is_user_paused());
+        assert_eq!(harness.daemon.config.path(), harness.daemon.path.as_path());
+
+        // Without assignments an unknown application keeps the primary
+        // library, as before.
+        harness.daemon.profile_assignments = wayexpand_core::ProfileAssignments::default();
+        harness
+            .daemon
+            .config
+            .engine
+            .process(InputEvent::WindowChanged(None));
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(!harness.daemon.profile_switch_pending);
+        assert!(!harness.daemon.config.engine.is_user_paused());
+    }
 }

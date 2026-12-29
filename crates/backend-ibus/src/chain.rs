@@ -76,6 +76,8 @@ pub const GNOME_SETUP_CHECKS: &[(&str, GnomeSetupCheckRule)] = &[
     ("selected", GnomeSetupCheckRule::SetupResolves),
     ("consent", GnomeSetupCheckRule::SetupResolves),
     ("engine", GnomeSetupCheckRule::SetupResolves),
+    ("daemon-identity", GnomeSetupCheckRule::SetupResolves),
+    ("application-profiles", GnomeSetupCheckRule::SetupResolves),
     ("field-input", GnomeSetupCheckRule::SetupResolves),
     ("surrounding-text", GnomeSetupCheckRule::SetupResolves),
     ("config-generation", GnomeSetupCheckRule::MustNotFail),
@@ -298,6 +300,7 @@ impl IbusChainReport {
             "selected",
             "engine",
             "config-generation",
+            "application-profiles",
             "gnome-source-active",
             "field-input",
             "surrounding-text",
@@ -816,6 +819,13 @@ fn check(
             })
             .or_else(|| (state == IbusCheckState::Fail && id == "daemon").then_some("WX-IBUS-004"))
             .or_else(|| {
+                // A failure pauses matching for whole applications (or every
+                // field), so doctor must count it; a field whose application
+                // was not identified is a warning about that field only.
+                (state == IbusCheckState::Fail && id == "application-profiles")
+                    .then_some("WX-IBUS-PROFILES-001")
+            })
+            .or_else(|| {
                 (state != IbusCheckState::Pass && id == "field-input").then_some("WX-IBUS-003")
             })
             .or_else(|| {
@@ -951,6 +961,296 @@ pub fn ibus_package_install_for(check: &IbusCheck) -> Option<IbusPackageInstall>
     check
         .remediation
         .map(|IbusRemediation::InstallPackage(install)| install)
+}
+
+/// WX-1229-02: whether each application gets the profile assigned to it.
+/// Profile names and application IDs are not reported.
+fn application_profiles_check(live: Option<&IbusStatusReading>) -> IbusCheck {
+    const ID: &str = "application-profiles";
+    const TITLE: &str = "Applications get their assigned snippet profiles";
+    let Some(reading) = live else {
+        return skipped(ID, TITLE, "the engine is not running");
+    };
+    let Some(profiles) = reading.status.application_profiles.as_ref() else {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Unknown,
+            "this engine build does not apply application profiles; assigned applications get the primary library",
+            Some("refresh the engine with `wayexpand setup --backend ibus`".into()),
+        );
+    };
+    if let Some(error) = &profiles.assignments_error {
+        let kept = !profiles.assignments_unavailable;
+        // A kept assignment can still name a profile that no longer loads;
+        // that is a failure of its own and is not hidden by the warning.
+        let broken = kept && profiles.profiles_failed > 0;
+        return check(
+            ID,
+            TITLE,
+            if kept && !broken {
+                IbusCheckState::Warn
+            } else {
+                IbusCheckState::Fail
+            },
+            if broken {
+                format!(
+                    "the profile assignment file was rejected ({error}); the last valid assignments stay in use, but {} assigned profile(s) could not be loaded and their applications do not expand until fixed",
+                    profiles.profiles_failed
+                )
+            } else if kept {
+                format!("the profile assignment file was rejected ({error}); the last valid assignments stay in use")
+            } else {
+                format!("the profile assignment file was rejected ({error}); no field expands until it is fixed")
+            },
+            Some(if broken {
+                "run `wayexpand profile reset-assignments` (it names the permission repair, or moves an unusable file aside and keeps it), then run `wayexpand profile list` and fix or reassign the broken profile".into()
+            } else {
+                "run `wayexpand profile reset-assignments`: it names the permission repair, or moves an unusable file aside (it is kept) and starts with no assignments".into()
+            }),
+        );
+    }
+    if profiles.sources_unsettled {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Fail,
+            "the profile files kept changing while the engine loaded them, so no field expands until they settle; the engine retries every second",
+            Some("finish saving profile changes; if this persists, check what keeps rewriting files under profiles/".into()),
+        );
+    }
+    if profiles.assigned_applications == 0 {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Pass,
+            "no application has an assigned profile; every field uses the primary library",
+            None,
+        );
+    }
+    if profiles.profiles_failed > 0 {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Fail,
+            format!(
+                "{} assigned profile(s) could not be loaded; their applications do not expand until fixed",
+                profiles.profiles_failed
+            ),
+            Some("run `wayexpand profile list`, then fix or reassign the broken profile".into()),
+        );
+    }
+    let unknown =
+        reading.status.recent_fields.last().is_some_and(|field| {
+            field.profile_pause.as_deref() == Some("paused-unknown-application")
+        });
+    if unknown {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            "profiles are assigned, but the latest field's application could not be identified, so matching paused there; automatic application-profile selection needs this desktop's window tracking",
+            Some("run `wayexpand doctor` to check window tracking".into()),
+        );
+    }
+    check(
+        ID,
+        TITLE,
+        IbusCheckState::Pass,
+        format!(
+            "{} application(s) assigned; {} profile(s) loaded and served to their applications",
+            profiles.assigned_applications, profiles.profiles_loaded
+        ),
+        None,
+    )
+}
+
+/// Live ibus-daemon processes owned by this user.
+fn user_ibus_daemon_pids() -> Vec<u32> {
+    let uid = unsafe { libc::geteuid() };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let proc_dir = entry.path();
+            (fs::metadata(&proc_dir).ok()?.uid() == uid
+                && fs::read_to_string(proc_dir.join("comm")).ok()?.trim() == "ibus-daemon")
+                .then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// The daemon PIDs named by this session's IBus bus address files: the ones
+/// for `WAYLAND_DISPLAY` and for the X display number, which is where IBus
+/// clients and the `ibus` command look. Address files of other displays
+/// (old test sessions, for example) are ignored.
+fn bus_address_daemon_pids() -> Vec<u32> {
+    let Some(config_home) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    else {
+        return Vec::new();
+    };
+    let mut suffixes = Vec::new();
+    if let Some(wayland) = env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        suffixes.push(format!("-unix-{wayland}"));
+    }
+    if let Some(number) = env::var("DISPLAY").ok().and_then(|display| {
+        let number = display.rsplit(':').next()?.split('.').next()?.to_owned();
+        (!number.is_empty()).then_some(number)
+    }) {
+        suffixes.push(format!("-unix-{number}"));
+    }
+    let Ok(entries) = fs::read_dir(config_home.join("ibus/bus")) else {
+        return Vec::new();
+    };
+    // IBus names the file `<machine-id>-unix-<display>`; a file copied from
+    // another machine (a synced home directory) is not this session's.
+    let machine_id = local_machine_id();
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                address_file_is_this_sessions(name, machine_id.as_deref(), &suffixes)
+            })
+        })
+        .filter_map(|entry| {
+            let text = fs::read_to_string(entry.path()).ok()?;
+            text.lines()
+                .find_map(|line| line.strip_prefix("IBUS_DAEMON_PID="))
+                .and_then(|pid| pid.trim().parse().ok())
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The D-Bus machine ID, read where IBus reads it.
+fn local_machine_id() -> Option<String> {
+    ["/var/lib/dbus/machine-id", "/etc/machine-id"]
+        .iter()
+        .find_map(|path| {
+            let id = fs::read_to_string(path).ok()?.trim().to_owned();
+            (!id.is_empty()).then_some(id)
+        })
+}
+
+/// Whether a bus address file name belongs to this machine and one of this
+/// session's displays. Without a readable machine ID only the display is
+/// checked.
+fn address_file_is_this_sessions(
+    name: &str,
+    machine_id: Option<&str>,
+    suffixes: &[String],
+) -> bool {
+    suffixes.iter().any(|suffix| match machine_id {
+        Some(id) => name
+            .strip_prefix(id)
+            .is_some_and(|rest| rest == suffix.as_str()),
+        None => name.ends_with(suffix.as_str()),
+    })
+}
+
+/// WX-1229-01: whether the daemon the engine's connection reaches is the
+/// one this session's bus address names. GNOME can leave two daemons
+/// running (its --xim replacement starts before the first has published an
+/// address, and neither replaces the other); the desktop's input method and
+/// the engine then use one while the address file, which X11 clients and
+/// the `ibus` command read, names the other. `engine` is the live engine's
+/// (connected daemon, launcher), if it is running.
+fn daemon_identity_check(
+    engine: Option<(Option<u32>, Option<u32>)>,
+    address_pids: &[u32],
+    running_pids: &[u32],
+) -> IbusCheck {
+    const ID: &str = "daemon-identity";
+    const TITLE: &str = "The engine is connected to this session's IBus daemon";
+    const NO_KILL: &str = "log out and back in so the desktop starts a single ibus-daemon; WayExpand never stops IBus processes itself";
+    let Some((connected, launcher)) = engine else {
+        return skipped(ID, TITLE, "the engine is not running");
+    };
+    let Some(connected) = connected else {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Unknown,
+            "this engine build does not report which ibus-daemon it is connected to",
+            Some("refresh the engine with `wayexpand setup --backend ibus`".into()),
+        );
+    };
+    let others = running_pids.iter().filter(|pid| **pid != connected).count();
+    // Only a live ibus-daemon of this user counts as the launcher: an engine
+    // started by hand from a shell has the shell as its parent, which says
+    // nothing about the daemons, and the address checks below still apply.
+    let launcher = launcher.filter(|launcher| running_pids.contains(launcher));
+    if launcher.is_some_and(|launcher| launcher != connected) {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "the engine is connected to ibus-daemon pid {connected}, but pid {} launched it; the daemon that started it may be waiting for an engine that never registered there",
+                launcher.unwrap_or_default()
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    let live_address: Vec<u32> = address_pids
+        .iter()
+        .copied()
+        .filter(|pid| running_pids.contains(pid))
+        .collect();
+    // Each display has its own address file, so a stale one (the X display's,
+    // say) misleads its clients even when another file is current.
+    if let Some(stale) = address_pids.iter().find(|pid| !running_pids.contains(pid)) {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "a bus address file names ibus-daemon pid {stale}, which is not running (a stale address); the engine is connected to pid {connected}, and clients that read that address cannot reach it"
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    if let Some(named) = live_address.iter().find(|pid| **pid != connected) {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "{} ibus-daemons are running: the bus address file names pid {named}, but the engine is connected to pid {connected}, which the desktop's input method uses; X11 applications and the `ibus` command reach pid {named} instead",
+                running_pids.len().max(2)
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    let detail = if live_address.is_empty() {
+        format!("the engine is connected to ibus-daemon pid {connected}; no bus address file for this display was found")
+    } else {
+        format!("the engine is connected to ibus-daemon pid {connected}, which this session's bus address names")
+    };
+    check(
+        ID,
+        TITLE,
+        IbusCheckState::Pass,
+        if others > 0 {
+            format!("{detail}; {others} other ibus-daemon(s) of this user are running")
+        } else {
+            detail
+        },
+        None,
+    )
 }
 
 fn skipped(id: &'static str, title: &'static str, because: &str) -> IbusCheck {
@@ -1276,6 +1576,17 @@ pub fn diagnose() -> IbusChainReport {
         ),
     });
 
+    checks.push(daemon_identity_check(
+        activity
+            .as_ref()
+            .filter(|reading| reading.live)
+            .map(|reading| (reading.status.ibus_daemon_pid, reading.status.parent_pid)),
+        &bus_address_daemon_pids(),
+        &user_ibus_daemon_pids(),
+    ));
+    checks.push(application_profiles_check(
+        activity.as_ref().filter(|reading| reading.live),
+    ));
     checks.push(field_input_check(activity.as_ref()));
     checks.push(surrounding_text_check(activity.as_ref()));
     checks.push(config_generation_check(activity.as_ref()));
@@ -2353,6 +2664,107 @@ fn target_insertion_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
 mod tests {
     use super::*;
 
+    /// WX-1229-01: the engine's own connection decides which daemon serves
+    /// keys; a stale or competing bus address is reported, never passed.
+    #[test]
+    fn daemon_identity_tells_competing_and_stale_daemons_from_a_healthy_one() {
+        // The GNOME 48 race: the address names the --xim replacement, the
+        // engine and the Shell's input method stay on the startup daemon.
+        let competing =
+            daemon_identity_check(Some((Some(13118), Some(13118))), &[13140], &[13118, 13140]);
+        assert_eq!(competing.state, IbusCheckState::Warn);
+        assert!(
+            competing.detail.contains("names pid 13140"),
+            "{}",
+            competing.detail
+        );
+        assert!(competing.detail.contains("connected to pid 13118"));
+        assert!(competing
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("never stops IBus"));
+
+        let healthy = daemon_identity_check(Some((Some(2733), Some(2733))), &[2733], &[2733]);
+        assert_eq!(healthy.state, IbusCheckState::Pass, "{}", healthy.detail);
+
+        let stale = daemon_identity_check(Some((Some(2733), Some(2733))), &[759943], &[2733]);
+        assert_eq!(stale.state, IbusCheckState::Warn);
+        assert!(stale.detail.contains("stale address"), "{}", stale.detail);
+
+        let foreign_launcher =
+            daemon_identity_check(Some((Some(13140), Some(13118))), &[13140], &[13118, 13140]);
+        assert_eq!(foreign_launcher.state, IbusCheckState::Warn);
+        assert!(foreign_launcher.detail.contains("pid 13118 launched it"));
+
+        // A stale address is reported even when another display's is live.
+        let one_stale =
+            daemon_identity_check(Some((Some(2733), Some(2733))), &[2733, 759943], &[2733]);
+        assert_eq!(one_stale.state, IbusCheckState::Warn);
+        assert!(
+            one_stale.detail.contains("pid 759943"),
+            "{}",
+            one_stale.detail
+        );
+
+        // An engine started by hand has a shell as its parent: that is not
+        // a foreign daemon, and a healthy address passes.
+        let by_hand = daemon_identity_check(Some((Some(2733), Some(5555))), &[2733], &[2733]);
+        assert_eq!(by_hand.state, IbusCheckState::Pass, "{}", by_hand.detail);
+        // ...and a competing address is still found.
+        let by_hand_competing =
+            daemon_identity_check(Some((Some(2733), Some(5555))), &[4000], &[2733, 4000]);
+        assert!(by_hand_competing.detail.contains("names pid 4000"));
+
+        let older_engine = daemon_identity_check(Some((None, None)), &[2733], &[2733]);
+        assert_eq!(older_engine.state, IbusCheckState::Unknown);
+
+        let not_running = daemon_identity_check(None, &[2733], &[2733]);
+        assert_eq!(not_running.state, IbusCheckState::Skip);
+
+        // A second daemon the address does not name is mentioned, not a fault.
+        let extra = daemon_identity_check(Some((Some(2733), Some(2733))), &[2733], &[2733, 4000]);
+        assert_eq!(extra.state, IbusCheckState::Pass);
+        assert!(extra.detail.contains("1 other ibus-daemon"));
+    }
+
+    #[test]
+    fn bus_address_files_of_other_machines_are_ignored() {
+        let suffixes = vec!["-unix-wayland-0".to_owned(), "-unix-0".to_owned()];
+        let id = Some("abc123");
+        assert!(address_file_is_this_sessions(
+            "abc123-unix-wayland-0",
+            id,
+            &suffixes
+        ));
+        assert!(address_file_is_this_sessions(
+            "abc123-unix-0",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "fff999-unix-wayland-0",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "abc123-unix-wayland-1",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "abc123-unix-10",
+            id,
+            &suffixes
+        ));
+        // Without a machine ID only the display decides.
+        assert!(address_file_is_this_sessions(
+            "fff999-unix-0",
+            None,
+            &suffixes
+        ));
+    }
+
     #[test]
     fn missing_ibus_package_command_matches_supported_distribution_families() {
         for (release, expected) in [
@@ -2809,6 +3221,72 @@ mod tests {
             Some(("xkb", "de")),
         );
         assert_eq!(active.state, IbusCheckState::Warn);
+    }
+
+    /// WX-1229-02: the profile check reports what the matcher actually
+    /// serves, without profile names or application IDs.
+    #[test]
+    fn application_profile_check_reports_served_profiles_and_pauses() {
+        use crate::telemetry::IbusProfileStatus;
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let reading = |profiles: Option<IbusProfileStatus>| {
+            let mut status = telemetry.snapshot();
+            status.application_profiles = profiles;
+            IbusStatusReading { status, live: true }
+        };
+        let profiles = |assigned, loaded, failed| IbusProfileStatus {
+            assigned_applications: assigned,
+            profiles_loaded: loaded,
+            profiles_failed: failed,
+            ..IbusProfileStatus::default()
+        };
+        let state = |reading: &IbusStatusReading| application_profiles_check(Some(reading)).state;
+
+        assert_eq!(state(&reading(None)), IbusCheckState::Unknown);
+        assert_eq!(
+            state(&reading(Some(profiles(0, 0, 0)))),
+            IbusCheckState::Pass
+        );
+        assert_eq!(
+            state(&reading(Some(profiles(2, 1, 0)))),
+            IbusCheckState::Pass
+        );
+        let broken = application_profiles_check(Some(&reading(Some(profiles(2, 1, 1)))));
+        assert_eq!(broken.state, IbusCheckState::Fail);
+        // Doctor counts only checks with a problem ID.
+        assert_eq!(broken.problem_id, Some("WX-IBUS-PROFILES-001"));
+        assert!(broken.detail.contains("1 assigned profile"));
+        let mut rejected = profiles(0, 0, 0);
+        rejected.assignments_error = Some("profile assignments are invalid".into());
+        rejected.assignments_unavailable = true;
+        assert_eq!(
+            state(&reading(Some(rejected.clone()))),
+            IbusCheckState::Fail
+        );
+        rejected.assignments_unavailable = false;
+        assert_eq!(
+            state(&reading(Some(rejected.clone()))),
+            IbusCheckState::Warn
+        );
+        // A kept assignment naming a profile that no longer loads still
+        // fails, behind the rejected file.
+        rejected.assigned_applications = 1;
+        rejected.profiles_failed = 1;
+        let kept_broken = application_profiles_check(Some(&reading(Some(rejected))));
+        assert_eq!(kept_broken.state, IbusCheckState::Fail);
+        assert!(kept_broken
+            .detail
+            .contains("1 assigned profile(s) could not be loaded"));
+
+        // The latest field paused because its application was unknown.
+        let field = telemetry.focus_in(None);
+        telemetry.field_profile(Some(field), None, Some("paused-unknown-application"));
+        let unknown = application_profiles_check(Some(&reading(Some(profiles(1, 1, 0)))));
+        assert_eq!(unknown.state, IbusCheckState::Warn);
+        assert!(unknown.detail.contains("could not be identified"));
+        assert_eq!(unknown.problem_id, None);
+
+        assert_eq!(application_profiles_check(None).state, IbusCheckState::Skip);
     }
 
     #[test]

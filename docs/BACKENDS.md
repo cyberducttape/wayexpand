@@ -79,8 +79,12 @@ ibus_terminal_preedit = true
 ```
 
 (or "Expand in terminals through IBus (experimental)" in the GUI's
-settings) the engine expands in fields that report the terminal input
-purpose. While it is off, `wayexpand why` reports a terminal that refused
+settings, or `wayexpand setup --backend ibus --terminals`) the engine expands
+in fields that report the terminal input purpose, and in windows the
+compositor's tracker identifies as one of `settings.terminal_apps`, for
+terminals such as Konsole that report a normal purpose. An unknown app is not
+treated as a terminal; holding text is safe in any field, so a lagging tracker
+costs at most a missed expansion. While it is off, `wayexpand why` reports a terminal that refused
 replacement as `terminal_preedit_off` (the terminal's limit, not a broken
 installation), the GUI's next step offers the setting, and
 `wayexpand setup --backend ibus` mentions this optional step when it

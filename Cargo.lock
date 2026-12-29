@@ -4686,6 +4686,7 @@ dependencies = [
  "unicode-segmentation",
  "wayexpand-broker-client",
  "wayexpand-process-supervisor",
+ "xkeysym",
  "zeroize",
 ]
 

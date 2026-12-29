@@ -3542,3 +3542,183 @@ fn non_latin_layout_chord_matches_its_latin_name() {
     assert_eq!(latin.key, "C");
     assert_eq!(latin.alternate_key, None);
 }
+
+/// WX-1229-06/07: chords captured from real keymaps, dispatched by a real
+/// engine. Literal punctuation in the configuration matches; when a key's
+/// symbol and its alternate name are bound to different actions, exactly
+/// one runs (the one naming the symbol) and the other is reported; the
+/// undo chord takes part in the same resolution.
+#[test]
+fn captured_chords_resolve_to_one_binding_on_every_layout() {
+    use wayexpand_core::{ExpansionEngine, KeyBinding};
+    fn engine(bindings: &[&str], undo: Option<&str>) -> ExpansionEngine {
+        let mut text = String::new();
+        if let Some(undo) = undo {
+            text.push_str(&format!("[settings]\nundo_chord = {undo:?}\n"));
+        }
+        for chord in bindings {
+            text.push_str(&format!(
+                "[[hotkey]]\nchord = {chord:?}\ndescription = {chord:?}\n\
+                 [hotkey.command]\nprogram = \"/bin/true\"\ntimeout_ms = 100\n"
+            ));
+        }
+        ExpansionEngine::new(wayexpand_core::Config::parse(&text).unwrap()).unwrap()
+    }
+    fn ran(engine: &ExpansionEngine, captured: &KeyChord) -> Vec<String> {
+        engine
+            .process_key(captured)
+            .into_iter()
+            .map(|action| action.description)
+            .collect()
+    }
+    // Press `key` (named by its level-one keysym) with modifiers held.
+    fn press(state: &mut State, modifiers: &[&str], key: &str) -> KeyChord {
+        let code = evdev_key_for_keysym(state, key).unwrap_or_else(|| panic!("{key}"));
+        let held: Vec<u32> = modifiers
+            .iter()
+            .map(|name| evdev_key_for_keysym(state, name).unwrap_or_else(|| panic!("{name}")))
+            .collect();
+        for modifier in &held {
+            state.update_key(modifier + 8, KeyDirection::Down);
+        }
+        let captured = key_chord(state, code).unwrap();
+        for modifier in &held {
+            state.update_key(modifier + 8, KeyDirection::Up);
+        }
+        captured
+    }
+    let ctrl_shift = ["Control_L", "Shift_L"];
+
+    // US: Ctrl+Shift+1 types exclam.
+    let mut us = default_state();
+    let captured = press(&mut us, &ctrl_shift, "1");
+    assert_eq!(
+        (captured.key.as_str(), captured.alternate_key.as_deref()),
+        ("EXCLAM", Some("1"))
+    );
+    let mut both = engine(&["Ctrl+Shift+1", "Ctrl+Shift+!"], None);
+    assert_eq!(ran(&both, &captured), ["Ctrl+Shift+!"]);
+    assert_eq!(
+        both.take_new_key_ambiguity(&captured),
+        Some(("Ctrl+Shift+!".into(), "Ctrl+Shift+1".into()))
+    );
+    assert_eq!(
+        both.take_new_key_ambiguity(&captured),
+        None,
+        "reported once"
+    );
+    assert_eq!(
+        ran(&engine(&["Ctrl+Shift+1"], None), &captured),
+        ["Ctrl+Shift+1"]
+    );
+    assert_eq!(
+        ran(&engine(&["Ctrl+Shift+exclam"], None), &captured),
+        ["Ctrl+Shift+exclam"]
+    );
+    // Undo chord and a hotkey naming the same key: one action, never both.
+    let mixed = engine(&["Ctrl+Shift+exclam"], Some("Ctrl+Shift+1"));
+    assert_eq!(ran(&mixed, &captured), ["Ctrl+Shift+exclam"]);
+    assert!(!mixed.is_undo_chord(&captured));
+    let mixed = engine(&["Ctrl+Shift+1"], Some("Ctrl+Shift+!"));
+    assert!(ran(&mixed, &captured).is_empty());
+    assert_eq!(mixed.key_binding(&captured).binding, Some(KeyBinding::Undo));
+    assert!(mixed.is_undo_chord(&captured));
+    // Literal punctuation names the keysym the key types.
+    for (configured, keys) in [
+        ("Ctrl+Shift+?", ["Control_L", "Shift_L", "slash"]),
+        ("Ctrl+/", ["Control_L", "Control_L", "slash"]),
+        ("Ctrl+\\", ["Control_L", "Control_L", "backslash"]),
+        ("Ctrl+;", ["Control_L", "Control_L", "semicolon"]),
+        ("Ctrl+Shift+:", ["Control_L", "Shift_L", "semicolon"]),
+        ("Ctrl+=", ["Control_L", "Control_L", "equal"]),
+        ("Ctrl+Shift+plus", ["Control_L", "Shift_L", "equal"]),
+        ("Ctrl+-", ["Control_L", "Control_L", "minus"]),
+        ("Ctrl+Shift+_", ["Control_L", "Shift_L", "minus"]),
+    ] {
+        let captured = press(&mut us, &keys[..2], keys[2]);
+        assert_eq!(
+            ran(&engine(&[configured], None), &captured),
+            [configured],
+            "{captured:?}"
+        );
+    }
+    // Shift+Tab arrives as ISO_Left_Tab; either spelling runs, the exact one wins.
+    let captured = press(&mut us, &["Shift_L"], "Tab");
+    assert_eq!(ran(&engine(&["Shift+Tab"], None), &captured), ["Shift+Tab"]);
+    assert_eq!(
+        ran(
+            &engine(&["Shift+Tab", "Shift+ISO_Left_Tab"], None),
+            &captured
+        ),
+        ["Shift+ISO_Left_Tab"]
+    );
+
+    // German: Shift+7 types slash, AltGr+Q types at, and the umlaut keys.
+    if let Some(mut de) = keymap_state("de", "") {
+        let captured = press(&mut de, &ctrl_shift, "7");
+        assert_eq!(captured.key, "SLASH");
+        assert_eq!(
+            ran(&engine(&["Ctrl+Shift+7", "Ctrl+Shift+/"], None), &captured),
+            ["Ctrl+Shift+/"]
+        );
+        assert_eq!(
+            ran(&engine(&["Ctrl+Shift+7"], None), &captured),
+            ["Ctrl+Shift+7"]
+        );
+        let captured = press(&mut de, &["ISO_Level3_Shift"], "q");
+        assert_eq!(captured.key, "AT");
+        assert_eq!(ran(&engine(&["@"], None), &captured), ["@"]);
+        let captured = press(&mut de, &["Control_L"], "adiaeresis");
+        assert_eq!(ran(&engine(&["Ctrl+ä"], None), &captured), ["Ctrl+ä"]);
+        assert_eq!(ran(&engine(&["Ctrl+Ä"], None), &captured), ["Ctrl+Ä"]);
+    }
+    // French AZERTY: the number row types symbols; Shift gives the digit.
+    if let Some(mut fr) = keymap_state("fr", "") {
+        let captured = press(&mut fr, &ctrl_shift, "ampersand");
+        assert_eq!(
+            (captured.key.as_str(), captured.alternate_key.as_deref()),
+            ("1", Some("AMPERSAND"))
+        );
+        assert_eq!(
+            ran(&engine(&["Ctrl+Shift+&", "Ctrl+Shift+1"], None), &captured),
+            ["Ctrl+Shift+1"]
+        );
+        assert_eq!(
+            ran(&engine(&["Ctrl+Shift+&"], None), &captured),
+            ["Ctrl+Shift+&"]
+        );
+        let captured = press(&mut fr, &["Control_L"], "eacute");
+        assert_eq!(ran(&engine(&["Ctrl+é"], None), &captured), ["Ctrl+é"]);
+    }
+    // Russian and Greek with a Latin layout, switched after startup: the
+    // same engine follows the active group key by key.
+    for layouts in ["us,ru", "us,gr"] {
+        let Some(mut state) = keymap_state(layouts, "") else {
+            continue;
+        };
+        let bindings = engine(&["Ctrl+C"], None);
+        let latin = press(&mut state, &["Control_L"], "c");
+        assert_eq!(ran(&bindings, &latin), ["Ctrl+C"]);
+        let c = evdev_key_for_keysym(&state, "c").unwrap();
+        let ctrl = evdev_key_for_keysym(&state, "Control_L").unwrap();
+        state.update_mask(0, 0, 0, 0, 0, 1);
+        state.update_key(ctrl + 8, KeyDirection::Down);
+        let other = key_chord(&state, c).unwrap();
+        state.update_key(ctrl + 8, KeyDirection::Up);
+        assert_ne!(other.key, "C", "{layouts}");
+        assert_eq!(ran(&bindings, &other), ["Ctrl+C"], "{layouts}");
+        let native = format!("Ctrl+{}", other.key);
+        assert_eq!(
+            ran(&engine(&["Ctrl+C", &native], None), &other),
+            std::slice::from_ref(&native)
+        );
+        state.update_mask(0, 0, 0, 0, 0, 0);
+        assert_eq!(
+            ran(
+                &engine(&["Ctrl+C", &native], None),
+                &press(&mut state, &["Control_L"], "c")
+            ),
+            ["Ctrl+C"]
+        );
+    }
+}

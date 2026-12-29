@@ -594,10 +594,14 @@ fn read_snippet_configs(path: &Path) -> Result<(Vec<PackConfigSource>, usize), P
             });
         }
         let source = read_bounded_text(&file, MAX_SNIPPET_FILE_BYTES)?;
-        let config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
+        let mut config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
             path: file.clone(),
             source,
         })?;
+        // A pack is never rewritten, so a snippet without an `id` gets the
+        // same deterministic ID on every load (usage statistics are keyed by
+        // it), not a new random one.
+        crate::config::assign_read_only_legacy_ids(&mut config, &source, &file);
         configs.push((file, source, config));
     }
     Ok((configs, aggregate_bytes))
@@ -955,10 +959,14 @@ fn parse_pack_snapshot(
             path: file.clone(),
             source,
         })?;
-        let config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
+        let mut config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
             path: file.clone(),
             source,
         })?;
+        // A pack is never rewritten, so a snippet without an `id` gets the
+        // same deterministic ID on every load (usage statistics are keyed by
+        // it), not a new random one.
+        crate::config::assign_read_only_legacy_ids(&mut config, &source, &file);
         configs.push((file, source, config));
     }
     if snapshot.manifest.len().saturating_add(snippet_bytes) > MAX_PACK_BYTES {
@@ -1780,6 +1788,40 @@ mod tests {
             format!("[[expansion]]\ntrigger=\";review\"\nreplacement={replacement:?}\n"),
         )
         .unwrap();
+    }
+
+    /// Pack files are never rewritten, so a snippet without an `id` must
+    /// get the same ID on every load: usage statistics are keyed by it.
+    #[test]
+    fn pack_snippets_without_ids_keep_the_same_id_across_loads() {
+        let path = test_pack_path();
+        write_review_pack(&path, "\"text\"");
+        let id = || {
+            let (_, configs) = load_pack(&path).unwrap();
+            configs[0].2.expansion[0].id.clone()
+        };
+        let first = id();
+        assert_eq!(first, id());
+        // The signed path parses the same bytes through its snapshot.
+        let snapshot = PackSnapshot {
+            manifest: fs::read(path.join(MANIFEST_FILE)).unwrap(),
+            snippets: vec![(
+                "main.toml".into(),
+                fs::read(path.join(SNIPPETS_DIR).join("main.toml")).unwrap(),
+            )],
+            review_files: Vec::new(),
+            signature: None,
+        };
+        let snapshot_id = || {
+            parse_pack_snapshot(&path, &snapshot).unwrap().1[0]
+                .2
+                .expansion[0]
+                .id
+                .clone()
+        };
+        assert_eq!(snapshot_id(), snapshot_id());
+        assert_eq!(snapshot_id(), first);
+        let _ = fs::remove_dir_all(path);
     }
 
     #[test]

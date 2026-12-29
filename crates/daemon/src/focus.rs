@@ -1,6 +1,9 @@
 //! Focused-window tracking: window events into the engine and focus snapshots for the control socket.
 
 use crate::*;
+use wayexpand_core::{
+    is_profile_library_path, profile_assignments_path, profile_library_path, ProfileSelection,
+};
 
 // The shared core limit leaves room in the 1 KiB control frame for the hex
 // token, a u64 generation, and the longest valid UTF-8 trigger (128 scalars).
@@ -180,17 +183,36 @@ fn sanitize_diagnostic_app_id(app_id: &str) -> Option<String> {
 impl Daemon {
     /// Route exact application IDs to private local profiles. A transition
     /// pauses matching until the requested library has loaded successfully.
+    /// While assignments exist and the focused application is unknown,
+    /// matching stays paused: an assigned application must never be served
+    /// the primary library (WX-1229-02).
     pub(crate) fn update_profile_for_focus(&mut self) -> Result<()> {
         let app_id = self
             .config
             .engine
             .current_window()
             .and_then(|window| window.app_id.as_deref());
-        let profile = self.profile_assignments.profile_for_app(app_id);
+        let profile = match self.profile_assignments.select(app_id) {
+            ProfileSelection::UnknownApplication => {
+                if !self.profile_switch_pending {
+                    process_event(
+                        &mut self.config.engine,
+                        InputEvent::PauseChanged(true),
+                        None,
+                        &self.policy,
+                        self.active_backend,
+                    )?;
+                    self.profile_switch_pending = true;
+                }
+                return Ok(());
+            }
+            ProfileSelection::Base => None,
+            ProfileSelection::Assigned(name) => Some(name),
+        };
         // Runs on every input event: compare without building a path, and
         // allocate the target only when a switch is actually needed.
-        if !is_profile_path(self.config.path(), &self.path, profile) {
-            let target = profile_path(&self.path, profile);
+        if !is_profile_library_path(self.config.path(), &self.path, profile) {
+            let target = profile_library_path(&self.path, profile);
             if !self.profile_switch_pending {
                 process_event(
                     &mut self.config.engine,
@@ -216,7 +238,7 @@ impl Daemon {
     }
 
     pub(crate) fn reload_profile_assignments(&mut self) {
-        let path = profile_root(&self.path).join("applications.toml");
+        let path = profile_assignments_path(&self.path);
         match wayexpand_core::ProfileAssignments::load(&path) {
             Ok(assignments) => self.profile_assignments = assignments,
             Err(error) => {
@@ -323,43 +345,6 @@ fn apply_focus_change_before_advancing_guard(
     // output as "focused window changed" until the next focus change.
     guard.set_stamp(stamp);
     result
-}
-
-/// The configuration a focused application should use: the base library,
-/// or `profiles/<name>.toml` beside it.
-fn profile_path(base: &std::path::Path, profile: Option<&str>) -> std::path::PathBuf {
-    match profile {
-        None => base.to_path_buf(),
-        Some(name) => profile_root(base).join(format!("{name}.toml")),
-    }
-}
-
-fn profile_root(base: &std::path::Path) -> std::path::PathBuf {
-    base.parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("profiles")
-}
-
-/// Whether `active` already equals `profile_path(base, profile)`, decided
-/// component by component so the per-event check never allocates.
-fn is_profile_path(
-    active: &std::path::Path,
-    base: &std::path::Path,
-    profile: Option<&str>,
-) -> bool {
-    let Some(name) = profile else {
-        return active == base;
-    };
-    let directory = active.parent();
-    active
-        .extension()
-        .is_some_and(|extension| extension == "toml")
-        && active.file_stem().is_some_and(|stem| stem == name)
-        && directory
-            .and_then(std::path::Path::file_name)
-            .is_some_and(|directory| directory == "profiles")
-        && directory.and_then(std::path::Path::parent)
-            == Some(base.parent().unwrap_or_else(|| std::path::Path::new(".")))
 }
 
 #[cfg(test)]
@@ -502,9 +487,12 @@ command = { program = "/usr/bin/true" }
     }
     use super::{
         apply_focus_change_before_advancing_guard, exact_target_identity, focus_token,
-        is_profile_path, profile_path, sanitize_diagnostic_app_id,
+        sanitize_diagnostic_app_id,
     };
     use std::path::Path;
+    use wayexpand_core::{
+        is_profile_library_path as is_profile_path, profile_library_path as profile_path,
+    };
     use wayexpand_core::{window_update_channel, FocusCheck, WindowContext, WindowIdentitySource};
 
     #[test]

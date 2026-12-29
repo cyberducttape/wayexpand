@@ -125,6 +125,7 @@ enabled = true
         reloaded.config.clone(),
         reloaded.source(),
         &OrganizationPolicy::default(),
+        crate::LibraryLoadMode::Inspect,
     )
     .unwrap();
     assert_eq!(
@@ -2389,4 +2390,143 @@ fn edits_that_break_loading_with_other_layers_are_refused() {
     // An unreadable policy fails the same way before and after.
     let no_policy = |_: Config, _: &str| Err(EffectiveLibraryError::Policy("unreadable".into()));
     assert!(layers_still_load_with(old, new, &new_config, no_policy).is_ok());
+}
+
+/// WX-1229-07: `Ctrl++` explains how to write the plus key in validation
+/// errors and their summaries, for hotkeys and the undo chord alike.
+#[test]
+fn a_literal_plus_chord_tells_how_to_write_the_plus_key() {
+    let hotkey =
+        Config::parse("[[hotkey]]\nchord = \"Ctrl++\"\ncommand = { program = \"/bin/true\" }\n")
+            .unwrap_err();
+    assert!(hotkey.to_string().contains("Ctrl+plus"), "{hotkey}");
+    assert!(hotkey.safe_summary().contains("Ctrl+plus"));
+    let undo = Config::parse("[settings]\nundo_chord = \"Ctrl++\"\n").unwrap_err();
+    assert!(undo.to_string().contains("Ctrl+plus"), "{undo}");
+    assert!(undo.safe_summary().contains("Ctrl+plus"));
+}
+
+/// The legacy ID migration persists the IDs read-only loads already use,
+/// so an editor or picker opened before activation keeps its snippets.
+#[test]
+fn legacy_id_migration_persists_the_read_only_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-same-ids-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    fs::write(
+        &path,
+        "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\nenabled = false\n\n[[expansion]]\ntrigger = \";c\"\nreplacement = \"c\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ids = |config: &Config| -> Vec<String> {
+        config.expansion.iter().map(|e| e.id.clone()).collect()
+    };
+    let read_only = ids(&Config::load_read_only(&path).unwrap().config);
+    let migrated = Config::load_versioned(&path).unwrap();
+    assert!(migrated.source().contains("id = "));
+    assert_eq!(ids(&migrated.config), read_only);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// WX-1229B-02: a legacy file that is valid but would exceed the size limit
+/// once its IDs are added is left byte-for-byte unchanged, still loads, and
+/// gets the IDs a later migration would write.
+#[test]
+fn legacy_id_migration_never_writes_an_unloadable_file() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-too-large-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let body = "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n";
+    // A comment pads the file to just below the limit; the added `id` line
+    // (44 bytes) pushes it over.
+    let padding = crate::limits::MAX_CONFIG_BYTES - body.len() - 12;
+    let original = format!("#{}\n{body}", "x".repeat(padding - 2));
+    assert!(original.len() <= crate::limits::MAX_CONFIG_BYTES);
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let read_only = Config::load_read_only(&path).unwrap().config.expansion[0]
+        .id
+        .clone();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(loaded.config.expansion[0].id, read_only);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    // Loading again behaves the same way.
+    assert_eq!(
+        Config::load_versioned(&path).unwrap().config.expansion[0].id,
+        read_only
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A legacy file served with fallback IDs (its migration would not load) can
+/// still be edited by the IDs it was loaded with, and the size limit still
+/// applies to the result.
+#[test]
+fn legacy_fallback_ids_address_source_edits() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-fallback-edit-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let body = format!(
+        "[[expansion]]\ntrigger = \";a\"\nreplacement = \"a\"\n\n[[expansion]]\ntrigger = \";b\"\nreplacement = \"{}\"\n",
+        "b".repeat(300)
+    );
+    let padding = crate::limits::MAX_CONFIG_BYTES - body.len() - 12;
+    let original = format!("#{}\n{body}", "x".repeat(padding - 2));
+    fs::write(&path, &original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original,
+        "fallback taken"
+    );
+
+    // Growing the file past the limit is refused as too large, not as an
+    // unknown snippet, and nothing is written.
+    let mut grown = loaded.config.expansion[0].clone();
+    grown.enabled = false;
+    let error = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::UpdateSnippet(grown),
+    )
+    .unwrap_err();
+    assert!(
+        !matches!(error, ConfigError::FormatPreservingEdit),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    // Shrinking a snippet by its loaded ID succeeds and keeps every ID.
+    let mut shrunk = loaded.config.expansion[1].clone();
+    shrunk.replacement = "b".into();
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::UpdateSnippet(shrunk),
+    )
+    .unwrap();
+    let saved = Config::load_versioned(&path).unwrap().config;
+    assert_eq!(saved.expansion[1].replacement, "b");
+    assert_eq!(saved.expansion[0].id, loaded.config.expansion[0].id);
+    assert_eq!(saved.expansion[1].id, loaded.config.expansion[1].id);
+    fs::remove_dir_all(&directory).unwrap();
 }

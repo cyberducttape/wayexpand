@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+xkeysym = "0.2.1"
 wayexpand-broker-client = { path = "../broker-client" }
 wayexpand-process-supervisor = { path = "../process-supervisor" }
 serde.workspace = true

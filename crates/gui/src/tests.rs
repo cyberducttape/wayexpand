@@ -2074,9 +2074,14 @@ fn inherited_compatibility_summary_retries_when_diagnostics_queue_is_full() {
     assert!(!app.settings_compatibility_request_pending);
     assert!(matches!(
         receiver.try_recv(),
-        Ok(runtime::Request::CompatibilitySummary { generation, .. })
-            if generation == app.settings_compatibility_generation
+        Ok(runtime::Request::CompatibilitySummary { generation, config_path, .. })
+            if generation == app.settings_compatibility_generation && config_path == path
     ));
+    // A library the daemon serves alone inherits nothing from layers.
+    let (mode, source) =
+        runtime::resolve_compatibility_summary(&path, app.config.clone(), "").unwrap();
+    assert_eq!(mode, wayexpand_core::CompatibilityMode::Off);
+    assert_eq!(source, "default");
     fs::remove_file(path).unwrap();
 }
 
@@ -5040,6 +5045,9 @@ fn live_ibus_reading(
             version: "test".into(),
             build_commit: None,
             build_version: None,
+            ibus_daemon_pid: None,
+            parent_pid: None,
+            application_profiles: None,
             started_unix,
             updated_unix: started_unix,
             config_active_path: None,
@@ -5340,6 +5348,9 @@ fn gnome_route_readiness_follows_the_engine_not_the_companion_daemon() {
                 version: "test".into(),
                 build_commit: None,
                 build_version: None,
+                ibus_daemon_pid: None,
+                parent_pid: None,
+                application_profiles: None,
                 started_unix: engine_started,
                 updated_unix: engine_started,
                 config_active_path: None,

@@ -77,6 +77,58 @@ to load although only one of them could ever fire; it is now rejected with
 `duplicate hotkey in entries N and M`. Run `wayexpand validate` before
 upgrading and remove the binding you do not use.
 
+A literal punctuation or accented key in a chord now names the keysym that
+types it, which is what the keyboard reports: `Ctrl+Shift+!` is
+`Ctrl+Shift+exclam`, `Ctrl+/` is `Ctrl+slash`, `Ctrl+ä` is
+`Ctrl+adiaeresis`. Such chords used to load but never fire; they work now,
+and a configuration that also binds the keysym spelling is rejected as a
+duplicate in the same way. The plus key is written `plus` (`Ctrl+plus`),
+since `+` separates the parts of a chord; `Ctrl++` is rejected with that
+hint.
+
+A key carries two names when Shift changes its symbol (Shift+1 types `!`
+on a US layout and is reported as `exclam` with `1` as its other name) or
+when a non-Latin layout is active (C on a Russian layout is `Cyrillic_es`
+with `C`). A hotkey or the undo chord may use either name. When both names
+of one key are bound to different actions, only the binding naming the
+symbol the key types runs, the undo chord included, so one key press never
+runs two actions; the daemon logs the shadowed binding once.
+`wayexpand validate` prints a `hotkey note` for a chord naming a key no
+keyboard reports (`Ctrl+PrintScreen`; XKB calls it `Print`) and for Shift
+bindings on a digit and a symbol, which share one key on some layouts.
+
+### Application profile assignments (next release)
+
+If you use `wayexpand profile assign-app`, the IBus engine now applies those
+assignments too, so fields in an assigned application expand from that
+profile instead of the base library. Both the daemon and IBus now pause
+matching while the focused application cannot be identified, instead of
+using the base library. If expansion stops in a window after upgrading, run
+`wayexpand ibus status` (IBus) or `wayexpand doctor` (window tracking); with
+no assignments nothing changes. Refresh the IBus engine after upgrading
+(`wayexpand setup --backend ibus`) so it runs the new build.
+
+### Which libraries get the shared snippet layers (next release)
+
+The daemon and the IBus engine now decide like every other component whether
+a library is served with the standard layers (`snippets.d`, organization
+snippets, installed packs): exactly when it is the default library and
+`WAYEXPAND_CONFIG` is unset. A daemon or engine started with an explicit
+path to the default library (for example a custom unit that passes
+`~/.config/wayexpand/expansions.toml`) now serves those layers too, as
+`doctor` already reported. The bundled units pass no path, so they are
+unaffected. To serve a library alone, set `WAYEXPAND_CONFIG` or use a file
+other than the default. `wayexpand metrics` no longer counts layer snippets
+for a custom library.
+
+### IBus setup with a running evdev service (next release)
+
+`wayexpand setup --backend ibus` now stops and checks any other WayExpand
+capture service before it selects IBus (it used to ask after IBus was
+already selected). If you answer no, setup is rolled back and IBus is never
+selected. Settings that move terminals to IBus (`ibus_terminal_preedit`)
+are written only after that service has stopped.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable

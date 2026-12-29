@@ -57,6 +57,8 @@ pub enum KeyChordError {
     MultipleKeys,
     #[error("key name is too long")]
     KeyTooLong,
+    #[error("write the + key as plus, for example Ctrl+plus")]
+    LiteralPlus,
 }
 
 impl KeyChord {
@@ -66,6 +68,11 @@ impl KeyChord {
     pub fn parse(value: &str) -> Result<Self, KeyChordError> {
         if value.trim().is_empty() {
             return Err(KeyChordError::Empty);
+        }
+        // `+` separates the parts of a chord, so the plus key itself is
+        // spelled by its keysym name, `plus`.
+        if value.trim() == "+" || value.trim_end().ends_with("++") {
+            return Err(KeyChordError::LiteralPlus);
         }
         let mut modifiers = Modifiers::default();
         let mut key = None;
@@ -98,6 +105,14 @@ impl KeyChord {
         })
     }
 
+    /// Whether the key name is one a backend can report: an XKB keysym name
+    /// (in any case), one of the spellings [`KeyChord::parse`] accepts for
+    /// them, or a `U`+hex Unicode keysym. A chord naming any other key can
+    /// never match.
+    pub fn key_is_known(&self) -> bool {
+        is_known_key_name(&self.key)
+    }
+
     /// Whether this configured chord matches the `captured` key event, by
     /// its symbol or by its alternate name.
     pub fn matches(&self, captured: &Self) -> bool {
@@ -122,8 +137,26 @@ impl KeyChord {
 /// ENTER and Escape as ESC; a configured chord naming them by keysym must
 /// still match. XKB names the page keys by their older synonyms Prior and
 /// Next, so Page_Up and the common PageUp and PgUp spellings map there.
+/// A single character other than a letter or digit (`!`, `/`, `ä`) is
+/// written as the keysym that types it (EXCLAM, SLASH, ADIAERESIS), which
+/// is the name the backends report for that key (WX-1229-07).
 fn canonical_key_name(name: &str) -> String {
+    let mut characters = name.chars();
+    if let (Some(character), None) = (characters.next(), characters.next()) {
+        if !character.is_ascii_alphanumeric() {
+            if let Some(keysym) = character_keysym_name(character) {
+                return keysym;
+            }
+        }
+    }
     let upper = name.to_ascii_uppercase();
+    if let Some(code_point) = unicode_key_name_code_point(&upper) {
+        // `U1F600` and `U0001F600` name the same Unicode keysym; capture
+        // reports xkbcommon's spelling. A `U` name stays a Unicode keysym
+        // name: a keymap that uses the Unicode keysym (`U03C8`) is reported
+        // by that name, not as the legacy keysym (GREEK_PSI).
+        return unicode_key_name(code_point);
+    }
     match upper.as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_owned(),
         "ESCAPE" => "ESC".to_owned(),
@@ -133,6 +166,84 @@ fn canonical_key_name(name: &str) -> String {
         "KP_PAGE_DOWN" => "KP_NEXT".to_owned(),
         _ => upper,
     }
+}
+
+/// The upper-cased keysym name XKB reports for the key that types
+/// `character`, or `U`+hex for an unnamed Unicode keysym.
+fn character_keysym_name(character: char) -> Option<String> {
+    let keysym = xkeysym::Keysym::from_char(character);
+    if keysym == xkeysym::Keysym::NoSymbol {
+        return None;
+    }
+    Some(keysym_name(keysym).unwrap_or_else(|| unicode_key_name(u32::from(character))))
+}
+
+/// The name xkbcommon gives an unnamed Unicode keysym: `U` and four hex
+/// digits in the Basic Multilingual Plane, eight above it (`U0001F600`).
+/// Capture reports exactly this spelling, and chords are compared by name.
+fn unicode_key_name(code_point: u32) -> String {
+    if code_point > 0xffff {
+        format!("U{code_point:08X}")
+    } else {
+        format!("U{code_point:04X}")
+    }
+}
+
+/// The code point of an upper-cased `U`+hex key name (4 to 8 digits) that
+/// names a Unicode scalar value.
+fn unicode_key_name_code_point(name: &str) -> Option<u32> {
+    let hex = name.strip_prefix('U')?;
+    if !(4..=8).contains(&hex.len()) || !hex.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code_point = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(code_point).map(u32::from)
+}
+
+/// The upper-cased name xkbcommon gives `keysym`. The xkeysym crate spells
+/// names as C constants (`XK_exclam`, `XF86XK_AudioPlay`); xkbcommon drops
+/// the `XK_` (`exclam`, `XF86AudioPlay`).
+fn keysym_name(keysym: xkeysym::Keysym) -> Option<String> {
+    let constant = keysym.name()?;
+    let (vendor, name) = constant.split_once("XK_")?;
+    Some(format!("{vendor}{name}").to_ascii_uppercase())
+}
+
+/// Upper-cased names of the keysyms XKB defines, by the ranges they occupy.
+fn known_keysym_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        const RANGES: [std::ops::RangeInclusive<u32>; 9] = [
+            0x0000..=0x2fff,
+            0xf000..=0xffff,
+            0x00ff_ffff..=0x00ff_ffff,
+            0x0100_0000..=0x0100_2fff,
+            0x1000_0000..=0x1000_00ff,
+            0x1000_f000..=0x1000_ffff,
+            0x1004_f000..=0x1005_ffff,
+            0x1008_1000..=0x1008_1fff,
+            0x1008_f000..=0x1008_ffff,
+        ];
+        RANGES
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| keysym_name(xkeysym::Keysym::new(raw)))
+            .collect()
+    })
+}
+
+fn is_known_key_name(key: &str) -> bool {
+    if matches!(
+        key,
+        "ENTER" | "ESC" | "PRIOR" | "NEXT" | "KP_PRIOR" | "KP_NEXT"
+    ) {
+        return true;
+    }
+    if unicode_key_name_code_point(key).is_some() {
+        return true;
+    }
+    known_keysym_names().contains(key)
 }
 
 impl fmt::Display for KeyChord {
@@ -224,5 +335,104 @@ mod tests {
         let left = KeyChord::parse("Super+K").unwrap();
         let right = KeyChord::parse("logo+k").unwrap();
         assert!(left.matches(&right));
+    }
+
+    /// WX-1229-07: literal punctuation is written as the keysym the key
+    /// types, which is the name the backends report.
+    #[test]
+    fn literal_punctuation_names_the_keysym_it_types() {
+        for (literal, keysym) in [
+            ("!", "EXCLAM"),
+            ("?", "QUESTION"),
+            ("/", "SLASH"),
+            ("\\", "BACKSLASH"),
+            (";", "SEMICOLON"),
+            (":", "COLON"),
+            ("=", "EQUAL"),
+            ("-", "MINUS"),
+            ("_", "UNDERSCORE"),
+            ("@", "AT"),
+            ("&", "AMPERSAND"),
+            ("ä", "ADIAERESIS"),
+            ("Ä", "ADIAERESIS"),
+            ("ß", "SSHARP"),
+            ("é", "EACUTE"),
+            ("§", "SECTION"),
+            ("€", "EUROSIGN"),
+            ("с", "CYRILLIC_ES"),
+            ("ψ", "GREEK_PSI"),
+        ] {
+            let chord = KeyChord::parse(&format!("Ctrl+Shift+{literal}")).unwrap();
+            assert_eq!(chord.key, keysym, "{literal}");
+            assert!(chord.key_is_known(), "{literal}");
+            // The keysym spelling is the same chord.
+            assert_eq!(
+                chord,
+                KeyChord::parse(&format!("ctrl+shift+{keysym}")).unwrap()
+            );
+        }
+        // Letters and digits keep their names.
+        assert_eq!(KeyChord::parse("Ctrl+a").unwrap().key, "A");
+        assert_eq!(KeyChord::parse("Ctrl+1").unwrap().key, "1");
+    }
+
+    #[test]
+    fn the_plus_key_is_spelled_plus() {
+        assert_eq!(KeyChord::parse("Ctrl+plus").unwrap().key, "PLUS");
+        for value in ["Ctrl++", "+", "Ctrl+Shift++ "] {
+            assert_eq!(
+                KeyChord::parse(value).unwrap_err(),
+                KeyChordError::LiteralPlus,
+                "{value}"
+            );
+        }
+    }
+
+    /// Capture reports an unnamed supplementary character as `U` and eight
+    /// hex digits (xkbcommon's spelling); every way of writing that key
+    /// matches it.
+    #[test]
+    fn unicode_key_names_use_the_spelling_capture_reports() {
+        for written in ["Ctrl+😀", "Ctrl+U1F600", "Ctrl+u0001f600", "Ctrl+U01F600"] {
+            let chord = KeyChord::parse(written).unwrap();
+            assert_eq!(chord.key, "U0001F600", "{written}");
+            assert!(chord.key_is_known(), "{written}");
+        }
+        // A `U` name stays the Unicode keysym capture reports for it.
+        assert_eq!(KeyChord::parse("Ctrl+u03c8").unwrap().key, "U03C8");
+        // Not a Unicode scalar value: left as written, and unknown.
+        let surrogate = KeyChord::parse("Ctrl+UD800").unwrap();
+        assert_eq!(surrogate.key, "UD800");
+        assert!(!surrogate.key_is_known());
+        // Key names that merely start with U are untouched.
+        assert_eq!(KeyChord::parse("Ctrl+Up").unwrap().key, "UP");
+    }
+
+    #[test]
+    fn unknown_key_names_are_recognized() {
+        for known in [
+            "Ctrl+F5",
+            "Super+Return",
+            "Ctrl+PgUp",
+            "Ctrl+KP_Enter",
+            "Shift+ISO_Left_Tab",
+            "Ctrl+Cyrillic_es",
+            "XF86AudioPlay",
+            "Ctrl+U1F600",
+            "Ctrl+Delete",
+        ] {
+            assert!(KeyChord::parse(known).unwrap().key_is_known(), "{known}");
+        }
+        for unknown in [
+            "Ctrl+PrintScreen",
+            "Ctrl+Exclamation",
+            "Ctrl+UZZZZ",
+            "Ctrl+Foo",
+        ] {
+            assert!(
+                !KeyChord::parse(unknown).unwrap().key_is_known(),
+                "{unknown}"
+            );
+        }
     }
 }

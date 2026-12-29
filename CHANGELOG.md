@@ -4,6 +4,153 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand profile reset-assignments` recovers from a profile assignment
+  file the other profile commands cannot load: it names the permission
+  repair, or moves an unusable file aside (kept, never deleted) after
+  confirmation. Errors about that file and `WX-IBUS-PROFILES-001` now point
+  to it instead of to commands that fail for the same reason.
+- The IBus engine publishes application profiles only from a build whose
+  sources (the assignment file, each profile, the snippet layers) did not
+  change while it ran; if they keep changing, every field pauses and the
+  `application-profiles` check says so, instead of serving a possibly
+  mismatched profile. Each publication has a generation, and an asynchronous
+  expansion is emitted only after its context has adopted the latest one,
+  so a command snippet that finishes after its application was moved to
+  another profile is discarded.
+- `wayexpand setup --backend ibus` hands expansion to IBus with one owner at
+  every point: it stops and verifies competing WayExpand capture services
+  before it selects IBus or turns on terminal preedit (previously the evdev
+  service kept running, and could expand beside IBus, until its stop prompt
+  was answered). The fallback, its terminal scope and terminal preedit are
+  changed only after that, so a setup paused for a GNOME logout changes none
+  of them. Rollback deactivates IBus and restores those settings before it
+  restarts a stopped service, and leaves a capture service stopped (and says
+  so) if the previous input method could not be selected again.
+- A legacy configuration whose snippet IDs would push it past the size limit
+  is no longer rewritten into a file WayExpand cannot load; it is left
+  unchanged and served with the same IDs a later migration would write.
+- The legacy snippet ID migration writes the same IDs that read-only loads
+  already use, so a picker or editor opened before the daemon activates a
+  library keeps finding its snippets afterwards.
+- The IBus engine clears a cached profile-assignment failure after a repair
+  that changes no file, such as `chmod 700` on the profiles directory.
+- A failed `application-profiles` check reports `WX-IBUS-PROFILES-001`, so
+  `wayexpand doctor` no longer calls an IBus route working while assigned
+  applications cannot expand.
+- `wayexpand setup --backend ibus --terminals` now does what it says: it turns
+  on terminal expansion through IBus (`ibus_terminal_preedit`) and fills an
+  empty `terminal_apps`. The option reached setup as off, so it changed
+  nothing.
+- IBus no longer treats a `raw_capture_apps` application (a browser, say) as
+  a terminal when the raw-capture fallback is on, which moved it to terminal
+  preedit and lost its surrounding-text matching.
+- The IBus engine reloads an application profile after a permission repair
+  (`chmod 600`) or an edit to a symlinked profile's target, picks up an
+  assignment edit made while it was loading, and retries a build whose files
+  kept changing instead of keeping it as current.
+- The `application-profiles` check reports failed profiles even when the
+  assignment file was also rejected, and never repeats application IDs from
+  an invalid assignment file.
+- The `daemon-identity` check ignores IBus address files of other machines
+  (a synced home directory), reports a stale address even when another
+  display's address is current, and no longer warns about an engine started
+  by hand.
+- `wayexpand profile assign-app` names an insecure lock file as the problem
+  instead of blaming the assignment file.
+- Pack snippets without an `id` get the same ID on every load, so their usage
+  statistics survive daemon reloads.
+- Opening the snippet picker no longer writes migrated snippet IDs into the
+  library.
+- A hotkey or `undo_chord` written as `Ctrl++` reports how to write the plus
+  key (`Ctrl+plus`) instead of a generic error.
+- Hotkeys on unnamed characters outside the Basic Multilingual Plane (`😀`,
+  `U1F600`) use the name capture reports (`U0001F600`), so they fire.
+- `wayexpand profile assign-app` warns when the running daemon has no window
+  tracking: while any assignment exists, an application that cannot be
+  identified pauses matching, so such a route would stop expanding in every
+  window. On the IBus route it points to `wayexpand ibus status`.
+- Every component decides the same way whether a library is served with
+  the standard snippet layers (`snippets.d`, organization snippets and
+  installed packs): exactly when it is the default library and
+  `WAYEXPAND_CONFIG` is unset. The daemon and the IBus engine used to serve
+  an explicitly passed path to the default library without its layers,
+  while `doctor`, `health` and the GUI inspected it with them, and
+  `wayexpand metrics` merged the standard layers into any library, a custom
+  path included.
+- The IBus engine now applies application profile assignments
+  (`wayexpand profile assign-app`): each input field serves the profile
+  assigned to its application, using the desktop's authenticated window
+  identity, with the same snippet layers and organization policy as the
+  base library. Previously an assignment was saved but IBus kept expanding
+  from the base library. While assignments exist, a field (or, for the
+  daemon, a focus) whose application cannot be identified pauses matching
+  instead of using the base library, and a profile that cannot be loaded
+  pauses only its applications. `wayexpand ibus status` reports the new
+  `application-profiles` check (WX-1229-02).
+- The IBus engine now records which ibus-daemon its connection actually
+  reaches (`ibus_daemon_pid`, from the socket's peer credentials) and
+  which process launched it (`parent_pid`) in its status file, and
+  `wayexpand ibus status` reports a new `daemon-identity` check that tells
+  competing daemons, stale bus addresses, and an engine connected to a
+  daemon other than its launcher apart. GNOME 48 can leave two
+  ibus-daemons running after a Shell restart with the address file naming
+  the one that does not serve the desktop's input method; the GNOME
+  acceptance harness now verifies the engine against the daemon it is
+  actually connected to instead of the address file, and logs competing
+  daemons explicitly (WX-1229-01). WayExpand never stops IBus processes
+  itself.
+- Inspecting a library no longer writes to it. `doctor`, `validate`,
+  `list`, `search`, `fleet status`, `metrics`, the GUI's compatibility
+  summary and fleet status, the picker, and editor/import validation used
+  to migrate legacy snippet IDs into `snippets.d` layer files and writable
+  installed packs (and `validate`, `list`, `search`, `fleet status` and
+  `metrics` also into the primary file), changing their bytes and
+  modification times. Layered loads now take an explicit
+  `LibraryLoadMode` (`Inspect`, `ValidateCandidate`, `Activate`); only the
+  daemon and the IBus engine activate, and only activation persists IDs
+  (WX-1229-03).
+- Importing snippets next to a pack or `snippets.d` layer that overrides
+  one of your snippets by its stable ID and gives it a new trigger now
+  skips an imported snippet with that new trigger as a conflict. Before,
+  the import missed the clash and the whole import was then refused by the
+  final library check. `wayexpand import --add` now uses the same merge as
+  the GUI's import screen (WX-1229-04).
+- Assigning or unassigning application profiles from two places at once
+  (two `wayexpand profile assign-app` runs, or the GUI and the CLI) no
+  longer loses one of the changes: updates to
+  `profiles/applications.toml` now hold the same private write lock as
+  configuration edits, a file replaced by another program during an update
+  is reported as a conflict instead of overwritten, the success message is
+  printed only after the save, and a failed save no longer leaves a
+  temporary file behind (WX-1229-09).
+- The GUI's settings no longer show a compatibility mode inherited from
+  `snippets.d`, organization layers or packs while you edit a library the
+  daemon serves alone (an explicit path or `WAYEXPAND_CONFIG`). The
+  inherited value is now resolved for the library being edited, with the
+  daemon's own layering rule (WX-1229-08).
+- Hotkeys written with literal punctuation or accented keys
+  (`Ctrl+Shift+!`, `Ctrl+/`, `Ctrl+ä`) now fire: the key is read as the
+  keysym that types it, which is what the keyboard reports. The plus key is
+  written `plus`. When a key's two names (its symbol and its unshifted or
+  Latin name) are bound to different actions, only the one naming the
+  symbol runs, the undo chord included, so one key press can no longer run
+  both a hotkey and undo; the daemon logs the shadowed binding.
+  `wayexpand validate` notes chords naming unknown keys and Shift
+  digit/symbol pairs that share a key on some layouts (`hotkey_notes` in
+  `--json`) (WX-1229-06, WX-1229-07).
+- Terminals now expand beside IBus with one setup command:
+  `wayexpand setup --backend ibus --terminals` turns on
+  `ibus_terminal_preedit` and lists the common terminals in `terminal_apps`
+  when the list is empty, instead of refusing with
+  `WX-IBUS-FALLBACK-OWNERSHIP-001`. IBus stays the only expansion owner: a
+  possible trigger is held at the cursor and committed as the replacement,
+  so nothing is deleted and no second process has to be coordinated.
+  Terminal preedit also covers windows the compositor's tracker identifies
+  as one of `terminal_apps`, so Konsole and other terminals that report a
+  normal input purpose expand too; an unknown app is not treated as a
+  terminal. When setup retires an app-scoped evdev companion that served
+  `terminal_apps`, it turns terminal preedit on in the same reversible step,
+  so terminals keep working. `--evdev-apps` beside IBus is still refused.
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

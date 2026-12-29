@@ -40,9 +40,45 @@ When focus changes to an assigned application, matching pauses while its
 profile is loaded and validated. If loading fails, matching remains paused
 rather than silently using another application's snippets. Correct the profile
 or assignment, then run `wayexpand reload` (or restart the daemon) to retry.
+
+If `profiles/applications.toml` itself is rejected, the commands that change
+it cannot load it either. `wayexpand profile reset-assignments` recovers
+without loading it: for a file or directory with the wrong owner or
+permissions it prints the exact `chmod`/`chown` to run and moves nothing; a
+file that is invalid, too large or not a regular file is moved aside to
+`applications.toml.broken-<time>` beside it (after confirmation, or with
+`--yes`), leaving no assignments. Nothing is deleted, so the old assignments
+can be copied back by hand.
 The GUI shows the runtime-selected profile and distinguishes an in-progress
 load from a completed validation failure.
 
 Application IDs vary by compositor and application packaging. The assignment
-matches the ID reported by the active window tracker; if the tracker cannot
-provide an ID, no application assignment is selected.
+matches the ID reported by the active window tracker. While any assignment
+exists and the focused application cannot be identified (no window tracker,
+or a window the tracker does not name), matching pauses: an assigned
+application must never be served the base library by mistake. With no
+assignments, an unidentified application uses the base library as before.
+
+## IBus
+
+The IBus engine applies the same assignments, per input field. Each field
+serves the profile assigned to the application that owns it, identified by
+the desktop's authenticated window tracking at focus and rechecked on every
+key; two applications open side by side each keep their own library. An
+assigned profile is loaded with the same shared `snippets.d` layers and
+organization policy as the base library, off the typing path, and is
+reloaded when its file, the assignment file or a layer changes. A profile
+that fails to load pauses matching only in its applications' fields. A
+rejected assignment file keeps the last valid assignments; if none was ever
+valid, every field pauses until it is fixed.
+
+`wayexpand ibus status` reports this as the `application-profiles` check
+(`WX-IBUS-PROFILES-001` when it fails, which `wayexpand doctor` counts as a
+route problem), and
+the engine's status file records, per recent field, the profile it served or
+why matching paused (`paused-unknown-application`,
+`paused-profile-unavailable`). Application IDs are not recorded there. The
+profile name of each recent field is also shown by `wayexpand ibus status
+--json` and `wayexpand doctor --json`; to share diagnostics, use the redacted
+support report (`wayexpand support-bundle`, or **Diagnostics → Export
+support report**), which leaves profile names out.

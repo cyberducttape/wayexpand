@@ -1137,9 +1137,13 @@ fn load_for_mode(
         if fleet {
             let before = standard_fleet_content_signature(policy);
             // Kept typed so `safe_reload_error` can report what went wrong.
-            let merged =
-                FleetConfig::load_standard_with_base_source_and_policy(base, &base_source, policy)
-                    .map_err(anyhow::Error::new)?;
+            let merged = FleetConfig::load_standard_with_base_source_and_policy(
+                base,
+                &base_source,
+                policy,
+                wayexpand_core::LibraryLoadMode::Activate,
+            )
+            .map_err(anyhow::Error::new)?;
             let after = standard_fleet_content_signature(policy);
             if before != after {
                 if attempt + 1 == MAX_CONSISTENCY_ATTEMPTS {

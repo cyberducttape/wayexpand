@@ -68,7 +68,7 @@ fn new_expansion_id() -> String {
 /// the trigger is the stable per-entry key available before migration.
 /// Writable adoption still replaces these compatibility IDs with persisted
 /// random UUIDs through the normal migration path.
-fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
+pub(crate) fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
@@ -1604,9 +1604,8 @@ impl Config {
         // An editor that saves while the migration commits makes it fail
         // with a plain revision conflict (the editor's save wins and nothing
         // was kept aside). Retry on the newer file a few times; if editors
-        // keep racing it, return the conflict: falling back to the read-only
-        // in-memory IDs would record usage under IDs the eventual migration
-        // does not write. A conflict that kept a displaced version aside is
+        // keep racing it, return the conflict rather than hide the race. A
+        // conflict that kept a displaced version aside is
         // returned at once, so its file is reported, never buried.
         let mut result = Self::persist_legacy_id_migration(path);
         for _ in 0..3 {
@@ -1652,8 +1651,31 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let (migrated, _) =
-                edit::render_mutation(&current.source, ConfigMutation::AssignMissingIds)?;
+            // Persist the IDs read-only loads already use for this file, so
+            // an editor or picker that opened it before the migration keeps
+            // finding the same snippets afterwards.
+            let mut config = current.config.clone();
+            assign_read_only_legacy_ids(&mut config, &current.source, &resolved);
+            let migrated = add_missing_expansion_ids(&current.source, &config)?;
+            // Never replace a readable file with one WayExpand cannot load:
+            // the migrated text must itself load (the added IDs can push a
+            // file past MAX_CONFIG_BYTES) and carry exactly these IDs. If it
+            // does not, the file is left as it is and served with the same
+            // IDs in memory, which is what a later successful migration
+            // writes.
+            let migrated_is_loadable = Self::parse(&migrated).is_ok_and(|parsed| {
+                parsed
+                    .expansion
+                    .iter()
+                    .map(|expansion| &expansion.id)
+                    .eq(config.expansion.iter().map(|expansion| &expansion.id))
+            });
+            if !migrated_is_loadable {
+                config.validate()?;
+                let mut unchanged = current;
+                unchanged.config = config;
+                return Ok(unchanged);
+            }
             Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {
@@ -1873,7 +1895,23 @@ impl Config {
         expected: &ConfigRevision,
         mutation: ConfigMutation,
     ) -> Result<(ConfigRevision, String, Config), ConfigError> {
-        let (rendered, config) = edit::render_mutation(&expected.0, mutation)?;
+        // A legacy file whose migration could not be written (it would not
+        // load) is served with deterministic IDs. Give the edit the same
+        // IDs, so an operation addressing a snippet by the ID it was loaded
+        // with finds it; the result is validated (size included) as usual.
+        let migrated;
+        let base: &str = if source_has_legacy_expansion_ids(&expected.0)
+            && !matches!(mutation, ConfigMutation::RestoreSource { .. })
+        {
+            let resolved = resolve_config_target(path.as_ref())?;
+            let mut legacy = Self::parse(&expected.0)?;
+            assign_read_only_legacy_ids(&mut legacy, &expected.0, &resolved);
+            migrated = add_missing_expansion_ids(&expected.0, &legacy)?;
+            &migrated
+        } else {
+            &expected.0
+        };
+        let (rendered, config) = edit::render_mutation(base, mutation)?;
         check_layers_still_load(path.as_ref(), &expected.0, &rendered, &config)?;
         let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
         Ok((revision, rendered, config))
@@ -2106,9 +2144,10 @@ mod validation;
 
 pub use error::ConfigError;
 pub use organization::OrganizationPolicy;
+pub(crate) use storage::ConfigWriteLock;
 use storage::{
     resolve_config_target, root_owned_target_requires_admin, save_atomic_serialized_relative,
-    validate_parent_directories, validate_root_managed_parent_chain, ConfigWriteLock,
+    validate_parent_directories, validate_root_managed_parent_chain,
 };
 pub use validation::relative_output_path;
 

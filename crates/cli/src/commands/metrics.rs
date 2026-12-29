@@ -182,25 +182,29 @@ pub(crate) fn metrics_command(args: Args) -> Result<()> {
 }
 
 fn config_metrics(path: &Path) -> ConfigMetrics {
-    let Ok(loaded) = Config::load_versioned(path) else {
-        return ConfigMetrics::Invalid;
-    };
-    let base_source = loaded.source().to_owned();
     let Ok(policy) = load_policy() else {
         return ConfigMetrics::Invalid;
     };
-    match FleetConfig::load_standard_with_base_source_and_policy(
-        loaded.config,
-        &base_source,
-        &policy,
-    ) {
-        Ok(fleet) => ConfigMetrics::Valid {
+    // The library the daemon serves for this path: with the standard layers
+    // only when it is the default library (WX-1229-05). Read-only.
+    let Ok(library) = wayexpand_core::EffectiveLibrary::load_with_policy(path, &policy) else {
+        return ConfigMetrics::Invalid;
+    };
+    match library.fleet {
+        Some(fleet) => ConfigMetrics::Valid {
             files_loaded: fleet.stats.total_files_loaded,
             expansions: fleet.stats.total_expansions,
             hotkeys: fleet.stats.total_hotkeys,
             policy_violations: fleet.policy_violations.len(),
         },
-        Err(_) => ConfigMetrics::Invalid,
+        // A library served alone has no layers and no packs to violate the
+        // pack policy.
+        None => ConfigMetrics::Valid {
+            files_loaded: 1,
+            expansions: library.config.expansion.len(),
+            hotkeys: library.config.hotkey.len(),
+            policy_violations: 0,
+        },
     }
 }
 

@@ -359,7 +359,10 @@ pub(crate) fn list_command(args: Args) -> Result<()> {
         .map(crate::args::config_path_arg)
         .transpose()?
         .unwrap_or_else(default_config_path);
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    // Inspection: never migrates or rewrites the library (WX-1229-03).
+    let config = Config::load_read_only(&path)
+        .map(|loaded| loaded.config)
+        .map_err(|error| config_load_error(&path, error))?;
     if requested_json {
         println!(
             "{}",
@@ -400,7 +403,9 @@ pub(crate) fn search_command(mut args: Args) -> Result<()> {
         .transpose()?
         .unwrap_or_else(default_config_path);
     let query_lower = query.to_lowercase();
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = Config::load_read_only(&path)
+        .map(|loaded| loaded.config)
+        .map_err(|error| config_load_error(&path, error))?;
     let matches: Vec<_> = config
         .expansion
         .into_iter()
@@ -461,7 +466,8 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         .transpose()?
         .unwrap_or_else(default_config_path);
     let policy = load_policy()?;
-    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    // Validation is inspection: it never migrates IDs (WX-1229-03).
+    let loaded = Config::load_read_only(&path).map_err(|error| config_load_error(&path, error))?;
     let base_source = loaded.source().to_owned();
     let config = loaded.config;
     Config::validate_library_files(&path).map_err(|error| {
@@ -471,14 +477,18 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         ))
     })?;
     let (config, policy_violations) = if merged {
-        let fleet =
-            FleetConfig::load_standard_with_base_source_and_policy(config, &base_source, &policy)
-                .map_err(|error| {
-                config_error(format!(
-                    "fleet configuration invalid: {}",
-                    error.safe_summary()
-                ))
-            })?;
+        let fleet = FleetConfig::load_standard_with_base_source_and_policy(
+            config,
+            &base_source,
+            &policy,
+            wayexpand_core::LibraryLoadMode::Inspect,
+        )
+        .map_err(|error| {
+            config_error(format!(
+                "fleet configuration invalid: {}",
+                error.safe_summary()
+            ))
+        })?;
         (fleet.config, fleet.policy_violations)
     } else {
         let mut config = config;
@@ -516,6 +526,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
     }
     let risks = wayexpand_core::trigger_risks(&config);
     let notes = wayexpand_core::trigger_notes(&config);
+    let hotkey_notes = wayexpand_core::hotkey_notes(&config);
     let command_count = config
         .expansion
         .iter()
@@ -534,6 +545,7 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
                 "policy_violations": policy_violations,
                 "trigger_risks": risks,
                 "trigger_notes": notes,
+                "hotkey_notes": hotkey_notes,
                 "command_count": command_count,
             })
         );
@@ -549,6 +561,9 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
         }
         for note in &notes {
             println!("trigger note: {} {}", note.trigger, note.reason);
+        }
+        for note in &hotkey_notes {
+            println!("hotkey note: {}: {}", note.chord, note.reason);
         }
     }
     if deny_risks && !risks.is_empty() {
@@ -2926,18 +2941,22 @@ pub(crate) fn fleet_command(mut args: Args) -> Result<()> {
             }
             let path = default_config_path();
             let loaded =
-                Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+                Config::load_read_only(&path).map_err(|error| config_load_error(&path, error))?;
             let base_source = loaded.source().to_owned();
             let base = loaded.config;
             let policy = load_policy()?;
-            let fleet =
-                FleetConfig::load_standard_with_base_source_and_policy(base, &base_source, &policy)
-                    .map_err(|error| {
-                        config_error(format!(
-                            "fleet configuration invalid: {}",
-                            error.safe_summary()
-                        ))
-                    })?;
+            let fleet = FleetConfig::load_standard_with_base_source_and_policy(
+                base,
+                &base_source,
+                &policy,
+                wayexpand_core::LibraryLoadMode::Inspect,
+            )
+            .map_err(|error| {
+                config_error(format!(
+                    "fleet configuration invalid: {}",
+                    error.safe_summary()
+                ))
+            })?;
             for violation in &fleet.policy_violations {
                 eprintln!("policy warning: {violation}");
             }

@@ -105,9 +105,9 @@ pub use engine::{
     BrokerOperation, BrokerProtocolFailure, BrokerUnavailableReason, CheckStatus,
     CommandCacheBudget, CommandError, CommandErrorKind, CommandMetrics, CompletionNotifier,
     ExpansionEngine, ExpansionError, ExpansionResult, ExplainCheck, Explanation, HotkeyError,
-    HotkeyResult, InputEvent, InsertError, PendingExpansionDispatch, PendingExpansionResult,
-    ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit, SensitiveText,
-    TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
+    HotkeyResult, InputEvent, InsertError, KeyBinding, KeyResolution, PendingExpansionDispatch,
+    PendingExpansionResult, ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit,
+    SensitiveText, TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
 };
 pub use espanso_hub::{
@@ -123,7 +123,9 @@ pub use executables::{
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
-pub use fleet::{CandidateLayers, FleetConfig, FleetError, Layer, MergeStats, Provenance};
+pub use fleet::{
+    CandidateLayers, FleetConfig, FleetError, Layer, LibraryLoadMode, MergeStats, Provenance,
+};
 pub use grapheme::remove_last_grapheme;
 pub use insertion_plan::{
     paced_output_duration_ms, paced_replacement_event_count, plan_insertion, plan_replacement,
@@ -149,7 +151,10 @@ pub use policy::{
     validate_organization_policy_file, MAX_ORGANIZATION_POLICY_BYTES, ORGANIZATION_POLICY_DIR,
     ORGANIZATION_POLICY_PATH,
 };
-pub use profiles::{ProfileAssignments, ProfileAssignmentsError};
+pub use profiles::{
+    is_profile_library_path, profile_assignments_path, profile_library_path, profile_root,
+    AssignmentRecovery, ProfileAssignments, ProfileAssignmentsError, ProfileSelection,
+};
 pub use session_context::SessionContextReport;
 pub use setup_resume::{
     clear_gnome_ibus_setup_resume, finish_setup_autostart_installed_for,
@@ -171,8 +176,8 @@ pub use template::{
     FormValueError, FormValues, SnippetLibrary, TemplateContext, TemplateError,
 };
 pub use usage::{
-    latest_usage_event_sequence, trigger_notes, trigger_risks, usage_stats_path, SnippetUsage,
-    TriggerRisk, UsageEvent, UsageLine, UsageReport, UsageStats,
+    hotkey_notes, latest_usage_event_sequence, trigger_notes, trigger_risks, usage_stats_path,
+    HotkeyNote, SnippetUsage, TriggerRisk, UsageEvent, UsageLine, UsageReport, UsageStats,
 };
 pub use wayexpand_broker_client::ActionError;
 pub use wayland_seat::{select_wayland_seat, WaylandSeatCandidate, WaylandSeatSelectionError};

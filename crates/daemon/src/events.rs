@@ -98,6 +98,13 @@ pub(crate) fn process_key_event(
         // the hotkey. This also updates undo validity: undo is only preserved
         // for the undo chord itself; all other keys invalidate it.
         latency::measure_matcher(|| engine.process_key_state(&chord));
+        if let Some((ran, shadowed)) = engine.take_new_key_ambiguity(&chord) {
+            // Chords are configuration, not snippet content.
+            warn!(
+                "{shadowed} is shadowed by {ran}: both name the key just pressed on the active \
+                 keyboard layout, and the one naming the typed symbol runs; change one of them"
+            );
+        }
 
         for action in engine.process_key(&chord) {
             // Apply the organization policy only to configured hotkey

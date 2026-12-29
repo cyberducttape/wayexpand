@@ -197,6 +197,16 @@ impl ExpansionEngine {
             .any(|(filter, glob)| super::app_id_matches_scope(app_id, filter, glob.as_ref()))
     }
 
+    /// Whether the focused application is one of `settings.terminal_apps`,
+    /// whatever the raw-capture settings say. IBus uses it to treat a
+    /// terminal that does not report the terminal input purpose (Konsole,
+    /// for example) as a terminal. Unknown focus never counts.
+    pub fn terminal_app_owns_focus(&self) -> bool {
+        // `terminal_app_scope` also holds `raw_capture_apps` when the
+        // raw-capture fallback is on; those are not terminals.
+        self.focused_app_is_listed_terminal()
+    }
+
     /// Whether a snippet form is open (capture is suspended meanwhile).
     pub fn is_form_open(&self) -> bool {
         self.form_active
@@ -223,9 +233,6 @@ impl ExpansionEngine {
     /// Check if a key chord is the configured undo chord. Used to preserve
     /// undo validity across the chord that triggers it.
     pub fn is_undo_chord(&self, chord: &KeyChord) -> bool {
-        self.validated
-            .undo_chord
-            .as_ref()
-            .is_some_and(|undo| undo.matches(chord))
+        self.key_binding(chord).binding == Some(super::hotkeys::KeyBinding::Undo)
     }
 }

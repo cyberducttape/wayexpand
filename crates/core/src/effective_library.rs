@@ -16,15 +16,23 @@ use crate::{Config, ConfigError, OrganizationPolicy};
 
 const CONSISTENCY_ATTEMPTS: usize = 3;
 
-/// Whether the daemon and IBus engine serve the standard layers
-/// (organization snippets, the user's `snippets.d`, installed packs) on top
-/// of `path`. They do only for the default library started without an
-/// explicit path: `WAYEXPAND_CONFIG` or a path argument serves that file
-/// alone. (`default_config_path()` returns `WAYEXPAND_CONFIG` when set, so
-/// comparing with it alone is not enough.)
+/// Whether the standard layers (organization snippets, the user's
+/// `snippets.d`, installed packs) are served on top of `path`. This is the
+/// one rule every component uses: the daemon, the IBus engine (and its
+/// application profiles, which get layers exactly when the primary does),
+/// the CLI, the GUI and the picker (WX-1229-05).
 ///
-/// A path that resolves to the same file as the default (a symlinked
-/// configuration directory, say) is the same library, so it counts too.
+/// - `WAYEXPAND_CONFIG` set: never. It selects a library to serve alone,
+///   even when it names the default file. (`default_config_path()` returns
+///   `WAYEXPAND_CONFIG` when set, so it cannot be compared with here.)
+/// - Otherwise, exactly when `path` is the default library: the same path,
+///   or any path that resolves to the same file (an explicit argument, a
+///   relative path from inside the configuration directory, a symlinked
+///   configuration directory). How the path was given does not matter.
+/// - Any other file, even one next to the default, is served alone.
+///
+/// A default library that does not exist yet matches only by its literal
+/// path, since nothing can be resolved.
 pub fn serves_standard_layers(path: &Path) -> bool {
     if std::env::var_os("WAYEXPAND_CONFIG").is_some() {
         return false;
@@ -158,21 +166,25 @@ impl EffectiveLibrary {
         Self::with_primary(path, policy, config, revision.source())
     }
 
-    /// The served snippets that come from layers other than `primary`
-    /// (`snippets.d`, organization snippets, installed packs). An import
-    /// treats them as existing snippets, so a trigger another layer already
-    /// defines is skipped as a conflict instead of breaking the library.
-    /// Empty when the library is not layered.
+    /// The served snippets that do not come from `primary` as written:
+    /// entries of other layers (`snippets.d`, organization snippets,
+    /// installed packs), including a layer entry that overrides a primary
+    /// snippet by stable ID. An import treats them as existing snippets, so
+    /// a trigger the served library reserves is skipped as a conflict
+    /// instead of breaking the library. An override keeps the primary's ID
+    /// (it replaces that snippet in place) but can change its trigger, so
+    /// it is returned too: the served library reserves the override's
+    /// trigger, not the primary's (WX-1229-04). Callers that combine these
+    /// with the primary for validation must skip entries whose ID the
+    /// primary already has. Empty when the library is not layered.
     pub fn layer_expansions(&self, primary: &Config) -> Vec<crate::ExpansionConfig> {
         let Some(fleet) = self.fleet.as_ref() else {
             return Vec::new();
         };
-        // A layer entry sharing a primary entry's ID replaces it in place;
-        // that is the primary snippet's slot, not an extra one.
-        let primary_ids: std::collections::HashSet<&str> = primary
+        let primary_by_id: std::collections::HashMap<&str, &crate::ExpansionConfig> = primary
             .expansion
             .iter()
-            .map(|expansion| expansion.id.as_str())
+            .map(|expansion| (expansion.id.as_str(), expansion))
             .collect();
         fleet
             .config
@@ -180,7 +192,7 @@ impl EffectiveLibrary {
             .iter()
             .filter(|expansion| {
                 fleet.expansions_source.contains_key(&expansion.trigger)
-                    && !primary_ids.contains(expansion.id.as_str())
+                    && primary_by_id.get(expansion.id.as_str()) != Some(expansion)
             })
             .cloned()
             .collect()
@@ -206,8 +218,15 @@ impl EffectiveLibrary {
             }));
         }
         let before = FleetConfig::standard_source_signature_for_policy(policy);
-        let fleet = FleetConfig::load_standard_candidate(config, source, policy, layers)
-            .map_err(EffectiveLibraryError::Layers)?;
+        // Inspection and candidate validation never write to layer files.
+        let fleet = FleetConfig::load_standard_candidate(
+            config,
+            source,
+            policy,
+            layers,
+            crate::LibraryLoadMode::ValidateCandidate,
+        )
+        .map_err(EffectiveLibraryError::Layers)?;
         if before != FleetConfig::standard_source_signature_for_policy(policy) {
             return Ok(None);
         }

@@ -6,6 +6,25 @@ use std::{sync::atomic::AtomicBool, thread};
 
 const HOTKEY_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// What a captured key event is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBinding {
+    /// The configured hotkey with this index.
+    Hotkey(usize),
+    /// The undo chord.
+    Undo,
+}
+
+/// The result of [`ExpansionEngine::key_binding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyResolution {
+    /// The binding the event runs.
+    pub binding: Option<KeyBinding>,
+    /// A different binding configured under the event's alternate name,
+    /// which does not run because the symbol's binding takes precedence.
+    pub shadowed: Option<KeyBinding>,
+}
+
 impl ExpansionEngine {
     /// Queue a hotkey action for bounded asynchronous execution. The caller
     /// must drain completions periodically; neither enqueueing nor draining
@@ -46,14 +65,10 @@ impl ExpansionEngine {
         if !self.is_capture_enabled() {
             return Vec::new();
         }
-        let Some(index) = self.validated.hotkeys.get(chord).or_else(|| {
-            chord
-                .alternate()
-                .and_then(|alternate| self.validated.hotkeys.get(&alternate))
-        }) else {
+        let Some(KeyBinding::Hotkey(index)) = self.key_binding(chord).binding else {
             return Vec::new();
         };
-        let Some(binding): Option<&HotkeyConfig> = self.config.hotkey.get(*index) else {
+        let Some(binding): Option<&HotkeyConfig> = self.config.hotkey.get(index) else {
             return Vec::new();
         };
         vec![HotkeyResult {
@@ -61,6 +76,59 @@ impl ExpansionEngine {
             description: binding.description.clone(),
             command: binding.command.clone(),
         }]
+    }
+
+    /// The one binding a captured key event runs, and a binding its other
+    /// name would have run instead (WX-1229-06). A key can carry two names
+    /// (its symbol and an alternate, see [`KeyChord::alternate_key`]), and a
+    /// hotkey or the undo chord may be configured under either. The symbol
+    /// wins: a binding naming the key exactly runs, and one naming its
+    /// alternate runs only when nothing names the symbol. Hotkeys and the
+    /// undo chord are resolved together, so one event never runs both.
+    pub fn key_binding(&self, chord: &KeyChord) -> KeyResolution {
+        let bound = |candidate: &KeyChord| {
+            if let Some(index) = self.validated.hotkeys.get(candidate) {
+                Some(KeyBinding::Hotkey(*index))
+            } else if self.validated.undo_chord.as_ref() == Some(candidate) {
+                Some(KeyBinding::Undo)
+            } else {
+                None
+            }
+        };
+        let exact = bound(chord);
+        let alternate = chord.alternate().and_then(|alternate| bound(&alternate));
+        match exact {
+            Some(binding) => KeyResolution {
+                binding: Some(binding),
+                shadowed: alternate.filter(|other| *other != binding),
+            },
+            None => KeyResolution {
+                binding: alternate,
+                shadowed: None,
+            },
+        }
+    }
+
+    /// Describe, once per pair, a key event whose two names are bound to
+    /// different actions, so the shadowed binding is reported instead of
+    /// silently never running. Returns the configured chords: the one that
+    /// ran and the one it shadowed.
+    pub fn take_new_key_ambiguity(&mut self, chord: &KeyChord) -> Option<(String, String)> {
+        let resolution = self.key_binding(chord);
+        let (binding, shadowed) = (resolution.binding?, resolution.shadowed?);
+        let name = |binding: KeyBinding| match binding {
+            KeyBinding::Hotkey(index) => self
+                .config
+                .hotkey
+                .get(index)
+                .map(|hotkey| hotkey.chord.clone())
+                .unwrap_or_default(),
+            KeyBinding::Undo => self.config.settings.undo_chord.clone().unwrap_or_default(),
+        };
+        let pair = (name(binding), name(shadowed));
+        self.reported_key_ambiguities
+            .insert(pair.clone())
+            .then_some(pair)
     }
 
     /// Execute one validated hotkey action without invoking a shell. Output

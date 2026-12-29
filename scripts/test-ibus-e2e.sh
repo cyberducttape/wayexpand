@@ -157,6 +157,19 @@ if [ "$status" -eq 0 ]; then
 fi
 engine_pid=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' \
     "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" 2>/dev/null)
+# WX-1229-01: the engine names the ibus-daemon its connection reaches (peer
+# credentials) and its launcher; both must be this private daemon.
+connected=$(sed -n 's/.*"ibus_daemon_pid":\([0-9][0-9]*\).*/\1/p' \
+    "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" 2>/dev/null)
+launcher=$(sed -n 's/.*"parent_pid":\([0-9][0-9]*\).*/\1/p' \
+    "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" 2>/dev/null)
+if [ "$connected" = "$daemon_pid" ] && [ "$launcher" = "$daemon_pid" ]; then
+    printf '%s\n' "pass engine-connection the engine reports daemon $daemon_pid as its connection peer and launcher"
+else
+    printf 'fail engine-connection expected daemon %s, status reports connection %s, launcher %s\n' \
+        "$daemon_pid" "${connected:-none}" "${launcher:-none}"
+    status=1
+fi
 kill "$daemon_pid" 2>/dev/null || true
 wait "$daemon_pid" 2>/dev/null || true
 # An engine must not outlive its ibus-daemon: a restarted daemon starts a

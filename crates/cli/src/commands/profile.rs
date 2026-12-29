@@ -9,8 +9,22 @@ use std::os::unix::fs::PermissionsExt;
 /// Switching atomically replaces the active primary config; shared fleet
 /// layers remain attached to the config directory and are validated normally.
 pub(crate) fn profile_command(mut args: Args) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]";
+    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
+    if action == "reset-assignments" {
+        let mut assume_yes = false;
+        let mut config_path = None;
+        for argument in args.by_ref() {
+            if argument == "--yes" {
+                assume_yes = true;
+            } else if config_path.is_none() {
+                config_path = Some(crate::args::config_path_arg(argument)?);
+            } else {
+                usage_bail!("{USAGE}");
+            }
+        }
+        return reset_assignments(&config_path.unwrap_or_else(default_config_path), assume_yes);
+    }
     if matches!(action.as_str(), "assign-app" | "unassign-app") {
         let app_id = args.next().ok_or_else(|| usage_error(USAGE))?;
         let profile = (action == "assign-app").then(|| args.next()).flatten();
@@ -54,7 +68,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         wayexpand_core::ProfileAssignments::default()
     } else {
         wayexpand_core::ProfileAssignments::load(&assignments_path)
-            .map_err(|error| config_error(error.to_string()))?
+            .map_err(|error| assignment_error(&assignments_path, &error))?
     };
     match action.as_str() {
         "list" => {
@@ -231,8 +245,6 @@ fn update_app_profile_assignment(
         .join("profiles");
     prepare_profile_root(&root)?;
     let assignments_path = root.join("applications.toml");
-    let mut assignments = wayexpand_core::ProfileAssignments::load(&assignments_path)
-        .map_err(|error| config_error(error.to_string()))?;
     let normalized_app = wayexpand_core::ProfileAssignments::normalize_application_id(app_id)
         .map_err(|error| config_error(error.to_string()))?;
     if let Some(name) = profile {
@@ -253,25 +265,33 @@ fn update_app_profile_assignment(
         let current = Config::load_read_only(config_path)
             .map_err(|error| config_load_error(config_path, error))?;
         ensure_profile_loads_with_layers(config_path, &current, &config)?;
-        assignments
-            .applications
-            .insert(normalized_app, name.to_owned());
-        println!(
+    }
+    // One serialized read-modify-write: a concurrent assignment (another
+    // CLI run, or the GUI, which runs this command) is applied after this
+    // one instead of being overwritten (WX-1229-09).
+    let removed = wayexpand_core::ProfileAssignments::update(&assignments_path, |assignments| {
+        Ok(match profile {
+            Some(name) => {
+                assignments
+                    .applications
+                    .insert(normalized_app.clone(), name.to_owned());
+                true
+            }
+            None => assignments.applications.remove(&normalized_app).is_some(),
+        })
+    })
+    .map_err(|error| assignment_error(&assignments_path, &error))?;
+    match profile {
+        Some(name) => println!(
             "assigned application {} to profile {name}",
             app_id.to_ascii_lowercase()
-        );
-    } else {
-        if assignments.applications.remove(&normalized_app).is_none() {
-            bail!("application {} has no profile assignment", app_id);
-        }
-        println!(
+        ),
+        None if removed => println!(
             "removed profile assignment for {}",
             app_id.to_ascii_lowercase()
-        );
+        ),
+        None => bail!("application {} has no profile assignment", app_id),
     }
-    assignments
-        .save(&assignments_path)
-        .map_err(|error| config_error(error.to_string()))?;
     let using_default_config = std::fs::canonicalize(config_path)
         .ok()
         .zip(std::fs::canonicalize(default_config_path()).ok())
@@ -282,8 +302,114 @@ fn update_app_profile_assignment(
         {
             eprintln!("warning: application profile assignment was saved, but the daemon did not confirm a reload: {error}");
         }
+        if profile.is_some() {
+            if let Ok(status) =
+                wayexpand_core::DaemonClient::from_environment().and_then(|client| client.status())
+            {
+                if let Some(warning) = application_identity_warning(&status) {
+                    eprintln!("warning: {warning}");
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// An assignment error with a way out that does not need the file to load
+/// (WX-1229B-06).
+fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError) -> anyhow::Error {
+    let hint = match wayexpand_core::ProfileAssignments::recovery(path) {
+        wayexpand_core::AssignmentRecovery::RepairDirectory(repair)
+        | wayexpand_core::AssignmentRecovery::RepairPermissions(repair) => format!("; to repair it, {repair}"),
+        wayexpand_core::AssignmentRecovery::SetAside(_) => "; fix the file by hand, or run `wayexpand profile reset-assignments` to move it aside (it is kept) and start with no assignments".to_owned(),
+        wayexpand_core::AssignmentRecovery::Missing | wayexpand_core::AssignmentRecovery::Valid => {
+            String::new()
+        }
+    };
+    // A local terminal of the file's owner: the parse detail (it can name
+    // applications and profiles, never snippets) says what to fix by hand.
+    // Shared status and readiness output keep `safe_summary()`.
+    let summary = match error {
+        wayexpand_core::ProfileAssignmentsError::Invalid(detail) => {
+            format!("profile assignments are invalid: {detail}")
+        }
+        _ => error.safe_summary(),
+    };
+    config_error(format!("{summary}{hint}"))
+}
+
+/// `profile reset-assignments`: recover from an assignment file that cannot
+/// be loaded, without loading it. A valid file is left alone; a file with
+/// the wrong owner or mode, or an insecure directory, gets the exact repair
+/// instead of being moved; an unusable file is moved aside (never deleted)
+/// after confirmation.
+fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
+    use wayexpand_core::AssignmentRecovery;
+    let path = wayexpand_core::profile_assignments_path(config_path);
+    match wayexpand_core::ProfileAssignments::recovery(&path) {
+        AssignmentRecovery::Missing => {
+            println!("There is no profile assignment file; nothing to reset.");
+            Ok(())
+        }
+        AssignmentRecovery::Valid => {
+            println!("The profile assignment file is valid; change it with `wayexpand profile assign-app` or `unassign-app`.");
+            Ok(())
+        }
+        AssignmentRecovery::RepairDirectory(repair)
+        | AssignmentRecovery::RepairPermissions(repair) => {
+            bail!("the profile assignment file was not moved: {repair}")
+        }
+        AssignmentRecovery::SetAside(reason) => {
+            println!("The profile assignment file cannot be used: {reason}.");
+            println!("Resetting moves it aside (it is kept beside the original) and leaves no application assigned to a profile.");
+            if !assume_yes {
+                if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    bail!("rerun with --yes to move the assignment file aside");
+                }
+                if !prompt_yes_no("Move it aside? [y/N] ", false)? {
+                    bail!("reset cancelled; nothing was changed");
+                }
+            }
+            let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
+                .map_err(|error| config_error(error.safe_summary()))?;
+            println!("Moved the assignment file to {}.", backup.display());
+            let using_default_config = std::fs::canonicalize(config_path)
+                .ok()
+                .zip(std::fs::canonicalize(default_config_path()).ok())
+                .is_some_and(|(selected, default)| selected == default);
+            if using_default_config {
+                if let Err(error) = wayexpand_core::DaemonClient::from_environment()
+                    .and_then(|client| client.execute(wayexpand_core::DaemonOperation::Reload))
+                {
+                    eprintln!("warning: the daemon did not confirm a reload: {error}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// What to tell the user when the running daemon cannot pick profiles by
+/// application. While any assignment exists, an unidentified application
+/// pauses matching rather than getting the base library (WX-1229-02), so a
+/// route without window identity would stop expanding everywhere.
+fn application_identity_warning(status: &str) -> Option<&'static str> {
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    };
+    if field("source") == Some("stdin") {
+        // The control-only companion reports `stdin` (see `RouteOverlap`):
+        // on the IBus route the engine picks profiles; this daemon only
+        // types quick inserts and hotkeys.
+        return Some(
+            "on the IBus route the engine applies application profiles; run `wayexpand ibus status` and check `application-profiles`, since a field whose application cannot be identified pauses matching",
+        );
+    }
+    (field("window_tracker_connected") != Some("true")).then_some(
+        "the running daemon has no window tracking, so it cannot tell which application is focused; while any assignment exists, matching pauses in every window. Run `wayexpand doctor` to set up window tracking, or remove the assignment with `wayexpand profile unassign-app`",
+    )
 }
 
 /// Write a profile's library over the active one, only if the active one
@@ -467,6 +593,27 @@ fn read_profile_active(path: &Path) -> Result<Option<String>> {
 mod profile_tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// WX-1229-02: an assignment on a route that cannot identify the
+    /// focused application is reported, since matching then pauses.
+    #[test]
+    fn assigning_an_application_warns_when_the_daemon_cannot_identify_it() {
+        let tracked = "source=input-method\nwindow_tracker_connected=true\n";
+        assert_eq!(application_identity_warning(tracked), None);
+        let untracked = "source=evdev\nwindow_tracker_connected=false\n";
+        assert!(application_identity_warning(untracked)
+            .unwrap()
+            .contains("no window tracking"));
+        // A status without the field is not taken as tracked.
+        assert!(application_identity_warning("source=evdev\n").is_some());
+        // A key that only starts with the field's name is not the field.
+        assert!(application_identity_warning("window_tracker_connected_extra=true\n").is_some());
+        // The IBus route's control-only companion reports `stdin`.
+        let ibus = "source=stdin\nwindow_tracker_connected=false\n";
+        assert!(application_identity_warning(ibus)
+            .unwrap()
+            .contains("wayexpand ibus status"));
+    }
 
     fn temp_dir() -> PathBuf {
         let nonce = SystemTime::now()

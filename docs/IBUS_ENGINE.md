@@ -277,6 +277,21 @@ generations, the count of contexts still on an older generation, and the
 cumulative handoff-failure count. Restart the WayExpand IBus engine through
 the desktop input-source controls, then rerun `wayexpand ibus status`.
 
+The `daemon-identity` check compares the ibus-daemon the engine's IBus
+connection actually reaches (from the socket's peer credentials, published
+as `ibus_daemon_pid` beside the engine's `parent_pid` in the status file)
+with the daemon named by this display's bus address file. GNOME can leave
+two daemons running after a Shell restart: its `--xim` replacement starts
+before the first daemon has published its address, and neither replaces the
+other. The desktop's input method and the engine then use one daemon while
+the address file, which X11 applications and the `ibus` command read, names
+the other. The check reports that as competing daemons, an address naming a
+daemon that is no longer running as a stale address, and an engine connected
+to a daemon other than the one that launched it, each as a warning with a
+log-out remedy; WayExpand never stops IBus processes itself. It is reported
+beside the operational checks rather than counted in them, because keys
+from the desktop's input method still reach the engine.
+
 `wayexpand doctor --gnome` presents three diagnostic sections: IBus input
 capture, snippet insertion (including replacement consent, output route, and
 the distinction between emitted actions and a verified target result), and
@@ -309,13 +324,24 @@ and effective generations, an outcome (`unchanged`, `applied`, `rejected`, or
 ## Terminals
 
 Most terminal input contexts do not report the text before the cursor, so IBus
-cannot replace a trigger there (the engine refuses rather than deleting
-blindly). IBus remains the sole expansion owner. The app-scoped evdev
-companion is temporarily disabled because its runtime ownership transfer is
-not yet atomic; `wayexpand setup --backend ibus --terminals` and
-`--evdev-apps` return `WX-IBUS-FALLBACK-OWNERSHIP-001` without changing
-configuration. If IBus cannot expand in a terminal, use Quick Picker to copy
-the snippet, or deliberately configure a standalone evdev route with its
+cannot replace a trigger there by deleting it (the engine refuses rather than
+deleting blindly). With `ibus_terminal_preedit = true` it holds a possible
+trigger as preedit instead and commits the replacement, so nothing is deleted
+(see [BACKENDS.md](BACKENDS.md#ibus-in-terminals-experimental)). A field
+counts as a terminal when it reports the terminal input purpose (VTE
+terminals) or when the compositor's window tracker identifies its app as one
+of `settings.terminal_apps` (Konsole and other terminals report a normal
+purpose). An unknown app is not treated as a terminal.
+
+`wayexpand setup --backend ibus --terminals` turns this on, and lists the
+common terminals in `terminal_apps` when the list is empty. IBus stays the
+sole expansion owner, so nothing has to be coordinated with another process.
+Setup also turns it on when it retires an app-scoped evdev companion that
+served `terminal_apps`, so terminals keep working. The evdev companion beside
+IBus stays disabled because its runtime ownership transfer is not atomic;
+`--evdev-apps` beside IBus returns `WX-IBUS-FALLBACK-OWNERSHIP-001` without
+changing configuration. If IBus cannot expand somewhere, use Quick Picker to
+copy the snippet, or deliberately configure a standalone evdev route with its
 separate raw-capture consent. evdev can observe keystrokes in password fields;
 see [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md).
 

@@ -1724,6 +1724,24 @@ impl ConfigMutationJournal {
         })
     }
 
+    /// Refuse to edit a configuration that changed since this setup last
+    /// read or wrote it. Rollback restores the whole original source, so an
+    /// edit that folded in the user's own intervening change (saved while
+    /// components were installing, say) would be undone with it; refusing
+    /// keeps the user's change, and rollback then leaves the file alone.
+    fn ensure_no_intervening_edit(&self, loaded: &wayexpand_core::ConfigRevision) -> Result<()> {
+        let expected = self
+            .last_written_revision
+            .as_ref()
+            .unwrap_or(&self.original_revision);
+        if loaded != expected {
+            bail!(
+                "the configuration changed during setup (another program or editor saved it); nothing was overwritten. Rerun setup once the edit is finished"
+            );
+        }
+        Ok(())
+    }
+
     fn note_write(&mut self, revision: wayexpand_core::ConfigRevision) {
         self.last_written_revision = Some(revision);
     }
@@ -1842,6 +1860,7 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         &path,
@@ -1939,6 +1958,7 @@ fn ensure_replacement_consent(
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         &path,
@@ -2184,16 +2204,17 @@ impl SetupTransaction {
                     .push(format!("legacy Plasma IBus environment rollback: {error}")),
             }
         }
-        if let Some(session) = &self.session {
-            let failures = session.rollback();
-            if failures.is_empty() {
-                report.restored.push(
-                    "active input source, IBus preload list, KWin route, and service states".into(),
-                );
-            } else {
-                report.remaining.extend(failures);
-            }
-        }
+        // WX-1229B-01: deactivate the IBus route first, then restore the
+        // settings and drop-in that gave it terminals, and only then restart
+        // a capture service that setup stopped.
+        let route_failures = self
+            .session
+            .as_ref()
+            .map(SessionSnapshot::rollback_route)
+            .unwrap_or_default();
+        let route_restored = route_failures.is_empty();
+        report.remaining.extend(route_failures);
+        // Restoring "WayExpand" as the previous engine leaves IBus live.
         if let Some(prepared_file) = &self.prepared_file {
             match prepared_file.restore() {
                 Ok(true) => report.restored.push(format!(
@@ -2207,9 +2228,31 @@ impl SetupTransaction {
                 )),
             }
         }
-        match self.config.rollback() {
-            Ok(restored) => report.restored.extend(restored),
-            Err(error) => report.remaining.push(error.to_string()),
+        let config_restored = match self.config.rollback() {
+            Ok(restored) => {
+                report.restored.extend(restored);
+                true
+            }
+            Err(error) => {
+                report.remaining.push(error.to_string());
+                false
+            }
+        };
+        let ibus_still_selected = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.global_engine.as_deref() == Some("wayexpand"));
+        let route_deactivated =
+            capture_may_restart(route_restored, ibus_still_selected, config_restored);
+        if let Some(session) = &self.session {
+            let failures = session.restore_services(route_deactivated);
+            if failures.is_empty() && route_deactivated {
+                report.restored.push(
+                    "active input source, IBus preload list, KWin route, and service states".into(),
+                );
+            } else {
+                report.remaining.extend(failures);
+            }
         }
         match self.component.restore() {
             Ok(true) if self.component.original.is_some() => {
@@ -2383,25 +2426,29 @@ impl SessionSnapshot {
         })
     }
 
-    /// Undo runtime session changes. Persistent component and config changes
-    /// are restored by the enclosing `SetupTransaction`.
-    fn rollback(&self) -> Vec<String> {
-        let mut failures = self.rollback_with(
+    // Runtime session changes are undone in ownership order: the IBus route
+    // first (`rollback_route`), services last (`restore_services`). The
+    // enclosing `SetupTransaction` restores configuration between the two.
+
+    /// Restore the input method that was selected before setup, so the IBus
+    /// route no longer receives keys. Returns what could not be restored.
+    fn rollback_route(&self) -> Vec<String> {
+        self.rollback_route_with(
             kwriteconfig(),
-            |program, arguments| {
-                run_setup_command(program, arguments).is_ok_and(|status| status.success())
-            },
-            |program, arguments| {
-                if program == "ibus" && arguments == ["engine"] {
-                    command_output_with_status(program, arguments).map(|(_, output)| output)
-                } else {
-                    command_output(program, arguments)
-                }
-            },
-        );
+            &mut run_rollback_command,
+            &mut read_rollback_command,
+        )
+    }
+
+    /// Restore the WayExpand services to their state before setup, then
+    /// check them. A capture service is restarted only when the IBus route
+    /// was deactivated (`route_deactivated`): otherwise both would own the
+    /// same fields (WX-1229B-01), so it is left stopped and reported.
+    fn restore_services(&self, route_deactivated: bool) -> Vec<String> {
+        let mut failures = self.restore_services_with(route_deactivated, &mut run_rollback_command);
         let restored = ServiceInventory::probe();
         for original in &self.services {
-            if !original.installed {
+            if !original.installed || self.held_back(original, route_deactivated) {
                 continue;
             }
             let actual = restored.state(original.service);
@@ -2439,34 +2486,40 @@ impl SessionSnapshot {
         failures
     }
 
+    /// A capture service that was running is not restarted while the IBus
+    /// route may still be live (`route_deactivated` false, see
+    /// [`capture_may_restart`]).
+    fn held_back(&self, original: &OriginalServiceState, route_deactivated: bool) -> bool {
+        !route_deactivated
+            && (original.active || original.enabled)
+            && matches!(
+                original.service,
+                UserService::Evdev | UserService::InputMethod
+            )
+    }
+
+    /// Route first, then services, with no configuration step between
+    /// (the GNOME source repair, which changes no configuration).
     fn rollback_with(
         &self,
         kwriteconfig_program: Option<&str>,
         mut run: impl FnMut(&str, &[&str]) -> bool,
         mut read: impl FnMut(&str, &[&str]) -> Option<String>,
     ) -> Vec<String> {
+        let mut failures = self.rollback_route_with(kwriteconfig_program, &mut run, &mut read);
+        let route_deactivated = failures.is_empty();
+        failures.extend(self.restore_services_with(route_deactivated, &mut run));
+        failures
+    }
+
+    fn rollback_route_with(
+        &self,
+        kwriteconfig_program: Option<&str>,
+        run: &mut impl FnMut(&str, &[&str]) -> bool,
+        read: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+    ) -> Vec<String> {
         println!("Setup did not complete; restoring your previous input-method setup…");
         let mut failures = Vec::new();
-        for original in &self.services {
-            if !original.installed {
-                continue;
-            }
-            let unit = original.service.unit();
-            if let Some(commands) =
-                crate::setup_transaction::enablement_commands(unit, &original.unit_file_state)
-            {
-                for arguments in commands {
-                    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-                    if !run("systemctl", &arguments) {
-                        failures.push(format!("{unit} enablement={}", original.unit_file_state));
-                    }
-                }
-            }
-            let active_action = if original.active { "start" } else { "stop" };
-            if !run("systemctl", &["--user", active_action, unit]) {
-                failures.push(format!("{unit} active={}", original.active));
-            }
-        }
         if let (Some(previous), Some(kwriteconfig)) =
             (&self.kwin_input_method, kwriteconfig_program)
         {
@@ -2541,6 +2594,53 @@ impl SessionSnapshot {
             }
         }
         failures
+    }
+
+    fn restore_services_with(
+        &self,
+        route_deactivated: bool,
+        run: &mut impl FnMut(&str, &[&str]) -> bool,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for original in &self.services {
+            if !original.installed {
+                continue;
+            }
+            let unit = original.service.unit();
+            if self.held_back(original, route_deactivated) {
+                failures.push(format!(
+                    "{unit} was left stopped: the IBus route is still live (it could not be deactivated, or WayExpand was already the selected engine and the settings could not be restored), and starting it again would give the same fields two expansion owners"
+                ));
+                continue;
+            }
+            if let Some(commands) =
+                crate::setup_transaction::enablement_commands(unit, &original.unit_file_state)
+            {
+                for arguments in commands {
+                    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+                    if !run("systemctl", &arguments) {
+                        failures.push(format!("{unit} enablement={}", original.unit_file_state));
+                    }
+                }
+            }
+            let active_action = if original.active { "start" } else { "stop" };
+            if !run("systemctl", &["--user", active_action, unit]) {
+                failures.push(format!("{unit} active={}", original.active));
+            }
+        }
+        failures
+    }
+}
+
+fn run_rollback_command(program: &str, arguments: &[&str]) -> bool {
+    run_setup_command(program, arguments).is_ok_and(|status| status.success())
+}
+
+fn read_rollback_command(program: &str, arguments: &[&str]) -> Option<String> {
+    if program == "ibus" && arguments == ["engine"] {
+        command_output_with_status(program, arguments).map(|(_, output)| output)
+    } else {
+        command_output(program, arguments)
     }
 }
 
@@ -2796,7 +2896,7 @@ enum CompanionService {
 
 /// Phase 1: everything setup needs, checked before anything changes.
 fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<CompanionService> {
-    require_coordinated_ibus_fallback(options.terminals, options.evdev_apps)?;
+    require_coordinated_ibus_fallback(options.evdev_apps)?;
     if command_output("sh", &["-c", "command -v ibus"]).is_none() {
         bail!(
             "IBus is not installed. {} Rerun `wayexpand setup --backend ibus`.",
@@ -2874,6 +2974,7 @@ fn prepare_evdev_apps(
                 error.safe_summary()
             ))
         })?;
+        config_journal.ensure_no_intervening_edit(&loaded.revision)?;
         config_journal.write_attempted = true;
         let revision = Config::apply_mutation_if_revision_matches(
             &path,
@@ -3276,6 +3377,57 @@ fn stop_global_capture(options: IbusSetupOptions, companion: CompanionService) -
     Ok(())
 }
 
+/// Whether rollback may restart a capture service that setup stopped. Only
+/// when the IBus route was rolled back without failures, and either IBus is
+/// no longer selected or the configuration (terminal preedit included) was
+/// restored: an empty failure list after "restoring" WayExpand as the
+/// previous engine proves nothing, and with preedit still on, evdev and IBus
+/// would both expand terminal triggers. Restoring the pre-setup state of
+/// both, with the pre-setup configuration, is still allowed.
+fn capture_may_restart(
+    route_restored: bool,
+    ibus_still_selected: bool,
+    config_restored: bool,
+) -> bool {
+    route_restored && (!ibus_still_selected || config_restored)
+}
+
+/// WX-1229B-01: move expansion ownership to IBus with one owner at every
+/// point. Competing capture services are stopped, and verified inactive and
+/// disabled, before any setting gives IBus more fields (terminal preedit)
+/// and before IBus is selected. Every change here is journaled, and
+/// rollback deactivates the IBus route and restores these settings before
+/// it restarts a stopped service.
+fn hand_over_to_ibus(
+    options: IbusSetupOptions,
+    companion: CompanionService,
+    transaction: &mut SetupTransaction,
+) -> Result<()> {
+    stop_global_capture(options, companion)?;
+    let mut terminal_scope_retired = false;
+    if companion != CompanionService::Terminals {
+        let prepared = transaction
+            .prepared_file
+            .as_mut()
+            .expect("terminal drop-in journal captured");
+        if prepared.remove_if_original_bytes_match(terminal_scope_drop_in_contents())? {
+            terminal_scope_retired = true;
+            step("Removed the previous managed evdev terminal scope while selecting IBus");
+            if !run_setup_command("systemctl", &["--user", "daemon-reload"])?.success() {
+                bail!("could not reload the systemd user manager after removing the evdev terminal scope");
+            }
+        }
+    }
+    let fallback = disable_ibus_evdev_fallback(&mut transaction.config)?;
+    // A retired route that served `terminal_apps` hands them to IBus, which
+    // holds a possible trigger as preedit, so terminals keep expanding.
+    let retired_terminals = terminal_scope_retired || fallback.served_terminals;
+    if options.terminals || retired_terminals {
+        enable_ibus_terminals(&mut transaction.config, options.terminals)?;
+    }
+    Ok(())
+}
+
 /// Phases 3 and 4: change the session, then verify it.
 fn activate_and_verify(
     options: IbusSetupOptions,
@@ -3311,7 +3463,6 @@ fn activate_and_verify(
         let _ = run_setup_command("ibus", &["engine", "wayexpand"]);
     }
     ensure_ibus_engine_selected(gnome_managed_source)?;
-    stop_global_capture(options, companion)?;
     match companion {
         CompanionService::Terminals => {
             wait_for_ibus_evdev_handoff(ibus_generation_before, evdev_handoff_config_changed)?;
@@ -3446,16 +3597,9 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         if authorization_required {
             return Ok(true);
         }
-        disable_ibus_evdev_fallback(&mut transaction.config)?;
-        if companion != CompanionService::Terminals {
-            let prepared = transaction
-                .prepared_file
-                .as_mut()
-                .expect("terminal drop-in journal captured");
-            if prepared.remove_if_original_bytes_match(terminal_scope_drop_in_contents())? {
-                step("Removed the previous managed evdev scope while selecting IBus");
-            }
-        }
+        // Settings that change which route expands where (the evdev
+        // fallback, its terminal scope, IBus terminal preedit) are changed
+        // only after competing capture has stopped; see `hand_over_to_ibus`.
         if transaction
             .prepared_file
             .as_ref()
@@ -3583,6 +3727,14 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
             );
         }
     };
+    if let Err(error) = hand_over_to_ibus(options, companion, &mut transaction) {
+        let rollback = transaction.rollback();
+        let summary = transaction_rollback_summary(rollback);
+        bail!(
+            "IBus setup could not take over expansion: {error}.{}\n{summary}",
+            gnome_extension_retention_note()
+        );
+    }
     if let Err(error) = activate_and_verify(
         options,
         companion,
@@ -3684,7 +3836,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
 /// unsupported application from a failed installation.
 fn terminal_expansion_note(preedit_enabled: bool) -> Option<&'static str> {
     (!preedit_enabled).then_some(
-        "Optional, terminals: GNOME Terminal, Ptyxis and other VTE terminals give IBus no text before the cursor, so WayExpand does not expand there by default. To try experimental terminal support, turn on \"Expand in terminals through IBus\" in WayExpand's settings, or set `ibus_terminal_preedit = true` under `[settings]`. If a snippet does not expand somewhere, `wayexpand why` tells an unsupported application apart from a setup problem.",
+        "Optional, terminals: GNOME Terminal, Ptyxis and other VTE terminals give IBus no text before the cursor, so WayExpand does not expand there by default. To try experimental terminal support, run `wayexpand setup --backend ibus --terminals` (it also covers Konsole and other terminals in `terminal_apps`), or turn on \"Expand in terminals through IBus\" in WayExpand's settings (`ibus_terminal_preedit = true` under `[settings]`). If a snippet does not expand somewhere, `wayexpand why` tells an unsupported application apart from a setup problem.",
     )
 }
 
@@ -3692,26 +3844,42 @@ fn terminal_expansion_note(preedit_enabled: bool) -> Option<&'static str> {
 /// selecting IBus disables the complementary capture permission in the
 /// shared config. The service transaction also disables any previously
 /// enabled evdev companion, so neither backend can match the same app.
-fn disable_ibus_evdev_fallback(journal: &mut ConfigMutationJournal) -> Result<bool> {
+/// What retiring the app-scoped evdev fallback changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallbackRetired {
+    /// The setting was on and has been turned off.
+    changed: bool,
+    /// The retired fallback served a non-empty `terminal_apps`.
+    served_terminals: bool,
+}
+
+fn disable_ibus_evdev_fallback(journal: &mut ConfigMutationJournal) -> Result<FallbackRetired> {
     disable_ibus_evdev_fallback_at(journal, &default_config_path())
 }
 
+/// Turn the app-scoped evdev fallback off. This never turns IBus terminal
+/// preedit on: that happens only after the evdev service has stopped.
 fn disable_ibus_evdev_fallback_at(
     journal: &mut ConfigMutationJournal,
     path: &Path,
-) -> Result<bool> {
+) -> Result<FallbackRetired> {
     let loaded = Config::load_versioned(path).map_err(|error| config_load_error(path, error))?;
     if !loaded.config.settings.raw_capture_fallback_enabled {
-        return Ok(false);
+        return Ok(FallbackRetired {
+            changed: false,
+            served_terminals: false,
+        });
     }
     let mut config = loaded.config.clone();
     config.settings.raw_capture_fallback_enabled = false;
+    let served_terminals = !config.settings.terminal_apps.is_empty();
     config.validate().map_err(|error| {
         config_error(format!(
             "configuration invalid after disabling IBus fallback: {}",
             error.safe_summary()
         ))
     })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
     journal.write_attempted = true;
     let revision = Config::apply_mutation_if_revision_matches(
         path,
@@ -3725,13 +3893,75 @@ fn disable_ibus_evdev_fallback_at(
         ))
     })?;
     journal.note_write(revision);
-    step("Disabled the app-scoped evdev companion; IBus is the sole expansion owner until coordinated handoff is available");
-    Ok(true)
+    step("Disabled the app-scoped evdev companion; IBus is the sole expansion owner");
+    Ok(FallbackRetired {
+        changed: true,
+        served_terminals,
+    })
 }
 
-pub(crate) fn require_coordinated_ibus_fallback(terminals: bool, evdev_apps: bool) -> Result<()> {
-    if terminals || evdev_apps {
-        bail!("WX-IBUS-FALLBACK-OWNERSHIP-001: app-scoped evdev fallback beside IBus is temporarily unavailable because runtime ownership is not yet coordinated atomically. Set up IBus alone, or choose a standalone evdev route; WayExpand will not enable two independent expansion owners.");
+const IBUS_TERMINALS_STEP: &str = "Terminals in terminal_apps now expand through IBus itself (ibus_terminal_preedit = true): a possible trigger is held at the cursor until it expands, so nothing has to be deleted";
+
+/// Expand in `terminal_apps` through IBus itself (`ibus_terminal_preedit`).
+/// `fill_defaults` (`--terminals`) lists the common terminals when the list
+/// is empty; a retired route's terminals are kept as they were. Called only
+/// once no other route expands in terminals.
+fn enable_ibus_terminals(journal: &mut ConfigMutationJournal, fill_defaults: bool) -> Result<()> {
+    enable_ibus_terminals_at(journal, &default_config_path(), fill_defaults)
+}
+
+fn enable_ibus_terminals_at(
+    journal: &mut ConfigMutationJournal,
+    path: &Path,
+    fill_defaults: bool,
+) -> Result<()> {
+    let path = path.to_owned();
+    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    let mut config = loaded.config.clone();
+    if config.settings.terminal_apps.is_empty() && !fill_defaults {
+        return Ok(());
+    }
+    if config.settings.terminal_apps.is_empty() {
+        config.settings.terminal_apps = DEFAULT_TERMINAL_APPS
+            .iter()
+            .map(|app| (*app).to_owned())
+            .collect();
+    }
+    config.settings.ibus_terminal_preedit = true;
+    if config.settings == loaded.config.settings {
+        step("Terminals in terminal_apps already expand through IBus");
+        return Ok(());
+    }
+    config.validate().map_err(|error| {
+        config_error(format!(
+            "configuration invalid after edit: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.ensure_no_intervening_edit(&loaded.revision)?;
+    journal.write_attempted = true;
+    let revision = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(config),
+    )
+    .map_err(|error| {
+        config_error(format!(
+            "could not save configuration: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.note_write(revision);
+    step(IBUS_TERMINALS_STEP);
+    Ok(())
+}
+
+/// Browsers on evdev beside IBus would need two expansion owners to agree at
+/// every keystroke, which is not coordinated; terminals go through IBus
+/// itself instead (`--terminals`).
+pub(crate) fn require_coordinated_ibus_fallback(evdev_apps: bool) -> Result<()> {
+    if evdev_apps {
+        bail!("WX-IBUS-FALLBACK-OWNERSHIP-001: app-scoped evdev fallback beside IBus is unavailable because runtime ownership is not coordinated atomically. Set up IBus alone (add --terminals to expand in terminals through IBus), or choose a standalone evdev route; WayExpand will not enable two independent expansion owners.");
     }
     Ok(())
 }
@@ -3803,17 +4033,126 @@ mod tests {
     }
 
     #[test]
-    fn ibus_setup_rejects_uncoordinated_evdev_companion_options() {
-        let terminals = require_coordinated_ibus_fallback(true, false)
-            .unwrap_err()
-            .to_string();
-        assert!(terminals.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
-
-        let applications = require_coordinated_ibus_fallback(false, true)
+    fn ibus_setup_rejects_the_uncoordinated_evdev_app_companion() {
+        // Browsers on evdev beside IBus would be a second owner. Terminals
+        // (`--terminals`) expand through IBus itself and are not refused.
+        let applications = require_coordinated_ibus_fallback(true)
             .unwrap_err()
             .to_string();
         assert!(applications.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
-        assert!(require_coordinated_ibus_fallback(false, false).is_ok());
+        assert!(applications.contains("--terminals"));
+        assert!(require_coordinated_ibus_fallback(false).is_ok());
+    }
+
+    #[test]
+    fn capture_stays_stopped_while_ibus_remains_selected_with_changed_settings() {
+        // A non-WayExpand engine restored: capture may return.
+        assert!(capture_may_restart(true, false, false));
+        // WayExpand was the previous engine, so IBus stays live; capture
+        // returns only with the pre-setup configuration back.
+        assert!(capture_may_restart(true, true, true));
+        assert!(!capture_may_restart(true, true, false));
+        // A failed route rollback always holds capture back.
+        assert!(!capture_may_restart(false, false, true));
+    }
+
+    /// A configuration edit the user saves during setup is never folded
+    /// into a setup write, so rollback (which restores the whole original
+    /// source) cannot undo it.
+    #[test]
+    fn setup_never_overwrites_an_edit_saved_during_setup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-ibus-intervening-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        let write = |source: &str| {
+            fs::write(&path, source).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        // The user saves a snippet while components install.
+        let edited = "[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n\n[[expansion]]\nid = \"3f0c1d9e-2f43-4b55-9a77-1c2d3e4f5a6b\"\ntrigger = \";new\"\nreplacement = \"saved during setup\"\n";
+        write(edited);
+        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        // Rollback leaves the user's file alone.
+        let _ = journal.rollback();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+        // Also after a setup write: an edit between two setup writes.
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap();
+        let mut after_first = fs::read_to_string(&path).unwrap();
+        after_first.push_str("\n[[expansion]]\nid = \"3f0c1d9e-2f43-4b55-9a77-1c2d3e4f5a6b\"\ntrigger = \";new\"\nreplacement = \"saved during setup\"\n");
+        write(&after_first);
+        assert!(enable_ibus_terminals_at(&mut journal, &path, false).is_err());
+        assert!(journal.rollback().is_err(), "rollback reports what it left");
+        assert_eq!(fs::read_to_string(&path).unwrap(), after_first);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn retiring_the_evdev_companion_moves_terminals_to_ibus_reversibly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-ibus-terminals-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        let write = |source: &str| {
+            fs::write(&path, source).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"org.kde.konsole\"]\n");
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        let retired = disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap();
+        assert!(retired.changed && retired.served_terminals);
+        // WX-1229B-01: retiring the fallback never turns preedit on by
+        // itself; setup does that only after the evdev service stopped.
+        let retired_only = Config::load(&path).unwrap().settings;
+        assert!(!retired_only.raw_capture_fallback_enabled);
+        assert!(!retired_only.ibus_terminal_preedit);
+        enable_ibus_terminals_at(&mut journal, &path, false).unwrap();
+        let moved = Config::load(&path).unwrap().settings;
+        assert!(
+            moved.ibus_terminal_preedit,
+            "terminals keep working through IBus"
+        );
+        assert_eq!(moved.terminal_apps, ["org.kde.konsole"]);
+        journal.rollback().unwrap();
+        let restored = Config::load(&path).unwrap().settings;
+        assert!(restored.raw_capture_fallback_enabled);
+        assert!(!restored.ibus_terminal_preedit);
+
+        // No terminal list: nothing to keep working, so the setting is left alone.
+        write(
+            "[settings]\nraw_capture_fallback_enabled = true\nraw_capture_apps = [\"firefox\"]\n",
+        );
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        let retired = disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap();
+        assert!(retired.changed && !retired.served_terminals);
+        // A retired route without terminals hands IBus none to fill in.
+        enable_ibus_terminals_at(&mut journal, &path, false).unwrap();
+        assert!(!Config::load(&path).unwrap().settings.ibus_terminal_preedit);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -3839,7 +4178,11 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
-        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap());
+        assert!(
+            disable_ibus_evdev_fallback_at(&mut journal, &path)
+                .unwrap()
+                .changed
+        );
         assert!(
             !Config::load(&path)
                 .unwrap()
@@ -4709,6 +5052,7 @@ mod tests {
                 original.config.clone(),
                 original.source(),
                 &wayexpand_core::OrganizationPolicy::default(),
+                wayexpand_core::LibraryLoadMode::Inspect,
             )
             .unwrap()
             .config
@@ -4744,6 +5088,7 @@ mod tests {
                 after.config.clone(),
                 after.source(),
                 &wayexpand_core::OrganizationPolicy::default(),
+                wayexpand_core::LibraryLoadMode::Inspect,
             )
             .unwrap()
             .config
@@ -4971,9 +5316,11 @@ replacement = "y"
             },
         );
         assert!(failures.is_empty(), "rollback failures: {failures:?}");
+        // WX-1229B-01: the IBus route is deactivated before any service is
+        // restarted.
 
         assert_eq!(
-            &actions[..6],
+            &actions[3..],
             [
                 (
                     "systemctl".into(),
@@ -5020,7 +5367,7 @@ replacement = "y"
             ]
         );
         assert_eq!(
-            &actions[6..],
+            &actions[..3],
             [
                 (
                     "kwriteconfig6".into(),
@@ -5051,5 +5398,77 @@ replacement = "y"
                 ),
             ]
         );
+    }
+
+    /// WX-1229B-01: when the previous input method cannot be selected again,
+    /// the IBus route may still own fields, so a stopped capture service is
+    /// left stopped (and reported) instead of becoming a second owner; a
+    /// service that captures nothing is still restored.
+    #[test]
+    fn rollback_does_not_restart_capture_while_the_ibus_route_is_live() {
+        let inventory = ServiceInventory::from_states(vec![
+            (
+                UserService::Evdev,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled".into(),
+                    active: true,
+                    failed: false,
+                },
+            ),
+            (
+                UserService::Control,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled".into(),
+                    active: true,
+                    failed: false,
+                },
+            ),
+        ]);
+        let snapshot = SessionSnapshot {
+            ibus_daemon_was_running: true,
+            global_engine: Some("xkb:us::eng".into()),
+            services: UserService::ALL
+                .into_iter()
+                .map(|service| OriginalServiceState::capture(service, inventory.state(service)))
+                .collect(),
+            ..SessionSnapshot::default()
+        };
+        let mut actions = Vec::<String>::new();
+        let failures = snapshot.rollback_with(
+            None,
+            |program, arguments| {
+                actions.push(format!("{program} {}", arguments.join(" ")));
+                // Selecting the previous engine fails.
+                program != "ibus"
+            },
+            |program, arguments| {
+                (program == "ibus" && arguments == ["engine"]).then(|| "wayexpand".to_owned())
+            },
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "IBus selected engine"),
+            "{failures:?}"
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("wayexpand-evdev.service was left stopped")),
+            "{failures:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| action.contains("wayexpand-evdev.service")),
+            "{actions:?}"
+        );
+        assert!(actions
+            .iter()
+            .any(|action| action == "systemctl --user start wayexpand-control.service"));
     }
 }

@@ -141,6 +141,7 @@ pub use availability::{
 };
 pub mod chain;
 pub mod gnome_input_sources;
+mod profiles;
 pub mod restart;
 pub mod telemetry;
 pub use telemetry::{
@@ -267,6 +268,49 @@ pub struct IbusEngineAdapter {
     /// Set while processing a key when terminal preedit already decided
     /// what happens to `held`.
     held_settled: bool,
+    /// The validated library this context's matcher was built from, when
+    /// the service supplied one; identity decides whether a profile choice
+    /// needs a rebuild.
+    served: Option<Arc<ValidatedConfig>>,
+    /// The application profile this context serves; `None` is the primary
+    /// library.
+    active_profile: Option<String>,
+    /// Generation of the profile libraries this adapter last applied.
+    pub(crate) profile_generation: u64,
+    /// Matching is paused because the focused application's library cannot
+    /// be chosen or loaded (WX-1229-02).
+    profile_pause: Option<ProfilePause>,
+}
+
+/// The library an input context must serve for its focused application,
+/// as decided by the service.
+#[derive(Clone)]
+pub(crate) enum ProfileChoice {
+    /// Serve this library; `profile` is `None` for the primary library.
+    Library {
+        profile: Option<String>,
+        validated: Arc<ValidatedConfig>,
+    },
+    /// Pause matching: no library may be served.
+    Pause(ProfilePause),
+}
+
+/// Why application-profile selection paused an input context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilePause {
+    /// Assignments exist but the focused application is not known.
+    UnknownApplication,
+    /// The assigned profile, or the assignment file, could not be loaded.
+    ProfileUnavailable,
+}
+
+impl ProfilePause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownApplication => "paused-unknown-application",
+            Self::ProfileUnavailable => "paused-profile-unavailable",
+        }
+    }
 }
 
 /// An emitted IBus signal sequence is not confirmation that the target
@@ -310,7 +354,65 @@ impl IbusEngineAdapter {
         validated: Arc<ValidatedConfig>,
         policy: OrganizationPolicy,
     ) -> Self {
-        Self::build(ExpansionEngine::from_validated(validated), policy)
+        let mut adapter = Self::build(
+            ExpansionEngine::from_validated(Arc::clone(&validated)),
+            policy,
+        );
+        adapter.served = Some(validated);
+        adapter
+    }
+
+    /// The authenticated application ID this context's matcher currently
+    /// sees, or `None` when focus identity is unknown.
+    pub(crate) fn focused_app_id(&self) -> Option<&str> {
+        self.engine
+            .current_window()
+            .and_then(|window| window.app_id.as_deref())
+    }
+
+    /// The application profile this context serves (`None`: primary).
+    pub fn active_profile(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+
+    /// Why matching is paused for application-profile selection, if it is.
+    pub fn profile_pause(&self) -> Option<ProfilePause> {
+        self.profile_pause
+    }
+
+    /// Serve the library chosen for the focused application, or pause.
+    /// A new library builds a fresh matcher, so typed text and any pending
+    /// asynchronous result of the previous library are dropped and cannot
+    /// complete under the new application's profile.
+    pub(crate) fn apply_profile_choice(&mut self, choice: ProfileChoice) {
+        match choice {
+            ProfileChoice::Pause(reason) => {
+                if self.profile_pause.is_none() {
+                    self.engine.process(InputEvent::PauseChanged(true));
+                }
+                self.profile_pause = Some(reason);
+            }
+            ProfileChoice::Library { profile, validated } => {
+                let same = self
+                    .served
+                    .as_ref()
+                    .is_some_and(|served| Arc::ptr_eq(served, &validated));
+                if !same {
+                    self.replace_validated_config(validated);
+                }
+                self.active_profile = profile;
+                if self.profile_pause.take().is_some() {
+                    self.engine.process(InputEvent::PauseChanged(false));
+                }
+            }
+        }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.field_profile(
+                self.field,
+                self.active_profile.as_deref(),
+                self.profile_pause.map(ProfilePause::as_str),
+            );
+        }
     }
 
     pub(crate) fn set_evdev_fallback_readiness(&mut self, readiness: Arc<EvdevFallbackReadiness>) {
@@ -371,6 +473,10 @@ impl IbusEngineAdapter {
             evdev_fallback_ready: None,
             held: String::new(),
             held_settled: false,
+            served: None,
+            active_profile: None,
+            profile_generation: 0,
+            profile_pause: None,
         }
     }
 
@@ -418,10 +524,10 @@ impl IbusEngineAdapter {
     /// Record whether the field is a terminal and whether terminal preedit
     /// is on, so diagnostics can tell a terminal's limit from a fault.
     fn note_terminal_state(&self) {
-        let Some((purpose, _)) = self.content_type else {
+        if self.content_type.is_none() {
             return;
-        };
-        let terminal = purpose == IBUS_INPUT_PURPOSE_TERMINAL;
+        }
+        let terminal = self.is_terminal_field();
         let preedit = self.engine.ibus_terminal_preedit();
         self.note(|telemetry, field| telemetry.terminal_purpose(field, terminal, preedit));
     }
@@ -679,6 +785,7 @@ impl IbusEngineAdapter {
         }
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
+        self.served = None;
         self.refresh_surrounding_window();
         // The field may stay focused across the reload and type no key that
         // refreshes it: record the reloaded terminal setting now.
@@ -690,6 +797,7 @@ impl IbusEngineAdapter {
     /// This avoids revalidating policy and rebuilding the trigger trie once
     /// for every input context during a reload.
     pub fn replace_validated_config(&mut self, validated: Arc<ValidatedConfig>) {
+        self.served = Some(Arc::clone(&validated));
         let mut engine = ExpansionEngine::from_validated(validated);
         configure_ibus_command_cache(&mut engine);
         policy::apply_to_engine(&mut engine, &self.policy);
@@ -808,6 +916,9 @@ impl IbusEngineAdapter {
                 instance_id: Some(identity.clone()),
             });
         self.engine.process(InputEvent::WindowChanged(context));
+        // A `terminal_apps` window counts as a terminal; the app ID usually
+        // arrives after the content type, so record it again here.
+        self.note_terminal_state();
     }
 
     /// Apply IBus `Enable` without treating it as proof that focus changed.
@@ -830,12 +941,20 @@ impl IbusEngineAdapter {
     }
 
     /// Whether this field uses terminal preedit: the user enabled
-    /// `ibus_terminal_preedit` and the client reported a terminal.
+    /// `ibus_terminal_preedit` and the field is a terminal.
     fn terminal_preedit_active(&self) -> bool {
-        self.engine.ibus_terminal_preedit()
-            && self
-                .content_type
-                .is_some_and(|(purpose, _)| purpose == IBUS_INPUT_PURPOSE_TERMINAL)
+        self.engine.ibus_terminal_preedit() && self.is_terminal_field()
+    }
+
+    /// Whether the field is a terminal: it reported the terminal input
+    /// purpose, or the window tracker identifies its app as one of
+    /// `terminal_apps` (Konsole and other terminals report a normal purpose).
+    /// Holding text as preedit is safe in any field, so a lagging tracker
+    /// costs at most a missed expansion, never a second one.
+    fn is_terminal_field(&self) -> bool {
+        self.content_type
+            .is_some_and(|(purpose, _)| purpose == IBUS_INPUT_PURPOSE_TERMINAL)
+            || self.engine.terminal_app_owns_focus()
     }
 
     fn forget_held(&mut self) {
@@ -3710,6 +3829,88 @@ replacement = "Hello there"
             "{:?}",
             terminal.sent
         );
+    }
+
+    /// A terminal that reports a normal input purpose, as Konsole does, in a
+    /// window the tracker identifies as `app_id`.
+    fn konsole_like_adapter(
+        toml: &str,
+        capabilities: u32,
+        app_id: Option<&str>,
+    ) -> IbusEngineAdapter {
+        let config = Config::parse(toml).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        adapter.set_telemetry(Arc::new(IbusTelemetry::new()));
+        adapter.focus_in_for_context(Some("/org/freedesktop/IBus/Engine/WayExpand/7"));
+        adapter.set_capabilities(capabilities);
+        if let Some(app_id) = app_id {
+            adapter.bind_gnome_focus(Some(&WindowContext {
+                app_id: Some(app_id.into()),
+                title: None,
+                instance_id: Some("kwin:terminal-window".into()),
+            }));
+        }
+        adapter.set_content_type(0, 0);
+        adapter
+    }
+
+    const KONSOLE_LISTED: &str = r#"[settings]
+ibus_terminal_preedit = true
+terminal_apps = ["org.kde.konsole"]
+
+[[expansion]]
+trigger = ":sig"
+replacement = "Best, Sam!"
+"#;
+
+    #[test]
+    fn a_listed_terminal_app_with_a_normal_purpose_expands_through_preedit() {
+        for capabilities in [GNOME_TERMINAL_CAPS, GTK_TERMINAL_CAPS] {
+            let mut adapter =
+                konsole_like_adapter(KONSOLE_LISTED, capabilities, Some("org.kde.konsole"));
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, "a:sig ");
+            assert_eq!(terminal.sent, "aBest, Sam! ", "capabilities {capabilities}");
+            assert!(terminal.preedit.is_empty());
+            let field = adapter
+                .telemetry
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .recent_fields
+                .last()
+                .cloned()
+                .unwrap();
+            assert!(field.terminal_purpose);
+            assert_eq!(field.terminal_preedit_active, Some(true));
+        }
+    }
+
+    #[test]
+    fn an_unlisted_or_unknown_app_with_a_normal_purpose_is_not_treated_as_a_terminal() {
+        for app_id in [Some("org.kde.kate"), None] {
+            let mut adapter = konsole_like_adapter(KONSOLE_LISTED, GNOME_TERMINAL_CAPS, app_id);
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, ":sig ");
+            assert_eq!(terminal.sent, ":sig ", "{app_id:?}");
+            assert!(terminal.preedit.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_listed_terminal_app_gets_the_trigger_unchanged_while_preedit_is_off() {
+        let mut adapter = konsole_like_adapter(
+            &KONSOLE_LISTED.replace("ibus_terminal_preedit = true\n", ""),
+            GNOME_TERMINAL_CAPS,
+            Some("org.kde.konsole"),
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig ");
+        assert_eq!(terminal.sent, ":sig ");
+        assert!(terminal.preedit.is_empty());
     }
 
     #[test]

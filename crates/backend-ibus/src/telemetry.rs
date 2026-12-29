@@ -137,6 +137,43 @@ pub struct IbusFieldActivity {
     pub refusals: IbusRefusalCounts,
     pub last_refusal: Option<IbusRefusal>,
     pub output_failures: u64,
+    /// The application profile this field's matcher served (`None`: the
+    /// primary library). Profile names are user-chosen labels, never
+    /// snippet content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Set while application-profile selection paused matching in this
+    /// field: `paused-unknown-application` or `paused-profile-unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_pause: Option<String>,
+}
+
+/// Application-profile libraries the engine serves (WX-1229-02).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IbusProfileStatus {
+    /// Applications with an assigned profile.
+    pub assigned_applications: usize,
+    /// Assigned profiles whose library loaded and validated.
+    pub profiles_loaded: usize,
+    /// Assigned profiles whose library could not be served; contexts of
+    /// their applications pause matching.
+    pub profiles_failed: usize,
+    /// Content-free reason the assignment file was rejected, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments_error: Option<String>,
+    /// No valid assignment file has been read, so every field pauses
+    /// rather than guess which library an application should get.
+    #[serde(default)]
+    pub assignments_unavailable: bool,
+    /// The profile sources kept changing during every build attempt, so no
+    /// coherent generation could be published; every field pauses until a
+    /// later poll builds one (WX-1229B-03).
+    #[serde(default)]
+    pub sources_unsettled: bool,
+    /// Generation of the published profile libraries; it increases with
+    /// every publication.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl IbusFieldActivity {
@@ -211,6 +248,22 @@ pub struct IbusStatus {
     pub build_commit: Option<String>,
     #[serde(default)]
     pub build_version: Option<String>,
+    /// The ibus-daemon this engine's IBus connection actually reaches, from
+    /// the socket's peer credentials. With two daemons in one session (GNOME
+    /// can start a replacement before the first has published its address)
+    /// the bus address file can name another daemon; this one is proof of
+    /// which daemon routes keys here. `None` until connected, and in status
+    /// from older engines.
+    #[serde(default)]
+    pub ibus_daemon_pid: Option<u32>,
+    /// The process that launched this engine (normally its ibus-daemon).
+    /// Differs from `ibus_daemon_pid` when the engine connected to a daemon
+    /// other than the one that started it.
+    #[serde(default)]
+    pub parent_pid: Option<u32>,
+    /// Application-profile libraries; absent in status from older engines.
+    #[serde(default)]
+    pub application_profiles: Option<IbusProfileStatus>,
     pub started_unix: u64,
     pub updated_unix: u64,
     /// Whether this engine build publishes generation handoff diagnostics.
@@ -328,6 +381,9 @@ impl IbusTelemetry {
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                     build_commit: Some(env!("WAYEXPAND_COMMIT").to_owned()),
                     build_version: Some(env!("WAYEXPAND_BUILD_VERSION").to_owned()),
+                    ibus_daemon_pid: None,
+                    parent_pid: None,
+                    application_profiles: None,
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,
@@ -381,6 +437,15 @@ impl IbusTelemetry {
             {
                 change(field);
             }
+        });
+    }
+
+    /// Record which ibus-daemon the engine's connection reaches and which
+    /// process launched the engine.
+    pub fn set_ibus_connection(&self, ibus_daemon_pid: Option<u32>, parent_pid: Option<u32>) {
+        self.update(|state| {
+            state.status.ibus_daemon_pid = ibus_daemon_pid;
+            state.status.parent_pid = parent_pid;
         });
     }
 
@@ -520,6 +585,37 @@ impl IbusTelemetry {
             });
         });
         sequence
+    }
+
+    /// Record the library a field's matcher serves, when it changed.
+    pub fn field_profile(&self, field: Option<u64>, profile: Option<&str>, pause: Option<&str>) {
+        let Some(sequence) = field else {
+            return;
+        };
+        let unchanged = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state
+                .fields
+                .iter()
+                .rev()
+                .find(|field| field.sequence == sequence)
+                .is_none_or(|field| {
+                    field.profile.as_deref() == profile && field.profile_pause.as_deref() == pause
+                })
+        };
+        if !unchanged {
+            self.update_field(field, |field| {
+                field.profile = profile.map(str::to_owned);
+                field.profile_pause = pause.map(str::to_owned);
+            });
+        }
+    }
+
+    pub fn set_application_profiles(&self, profiles: IbusProfileStatus) {
+        self.update(|state| state.status.application_profiles = Some(profiles));
     }
 
     pub fn focus_out(&self, field: Option<u64>) {
@@ -998,6 +1094,30 @@ pub(crate) fn classify_surrounding_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-1229-01: the status names the ibus-daemon the engine's connection
+    /// reaches and the engine's launcher, so a daemon named by a stale or
+    /// competing bus address file cannot pass for the one serving keys.
+    #[test]
+    fn status_records_the_connected_daemon_and_launcher() {
+        let telemetry = IbusTelemetry::new();
+        assert_eq!(telemetry.snapshot().ibus_daemon_pid, None);
+        telemetry.set_ibus_connection(Some(13118), Some(13118));
+        let status = telemetry.snapshot();
+        assert_eq!(status.ibus_daemon_pid, Some(13118));
+        assert_eq!(status.parent_pid, Some(13118));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["ibus_daemon_pid"], 13118);
+
+        // Status from an older engine has neither field.
+        let mut older = json;
+        let object = older.as_object_mut().unwrap();
+        object.remove("ibus_daemon_pid");
+        object.remove("parent_pid");
+        let parsed: IbusStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.ibus_daemon_pid, None);
+        assert_eq!(parsed.parent_pid, None);
+    }
 
     /// An unchanged check must not clear a context mismatch that the
     /// `config-generation` route check relies on.
