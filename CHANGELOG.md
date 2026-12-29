@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
+  (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
+  program off from the bus, exhaust its memory, or panic it). The
+  RUSTSEC-2026-0724 exception is dropped from deny.toml now that the
+  advisory lists zbus 5.19.1 and later as patched.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after
