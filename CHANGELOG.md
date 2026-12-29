@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI quick-insert picker and the diagnostics library summary follow
+  the daemon's rule for snippet layers. With `WAYEXPAND_CONFIG` set, the
+  daemon serves that file alone, but the picker also offered snippets from
+  `snippets.d`, installed packs and organization layers.
 - `wayexpand doctor`, `health` and `diagnostics` check the library the
   daemon serves, not only the primary file. When a trigger was defined in
   two layers (for example `snippets.d` and an installed pack), the daemon
