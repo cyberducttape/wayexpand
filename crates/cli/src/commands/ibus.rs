@@ -300,7 +300,7 @@ fn describe_field(field: &IbusFieldActivity) -> String {
 /// Whether `ibus status --watch` prints a line for `field`: when anything
 /// its line shows changed, the served profile and a profile pause
 /// included. A paused field is shown even before it counts a key, since a
-/// paused key is refused before it is counted.
+/// paused key is refused before it is counted, and so is its recovery.
 fn watch_line_due(previous: Option<&IbusFieldActivity>, field: &IbusFieldActivity) -> bool {
     let changed = previous.is_none_or(|previous| {
         IbusFieldVerdict::of(previous) != IbusFieldVerdict::of(field)
@@ -309,7 +309,8 @@ fn watch_line_due(previous: Option<&IbusFieldActivity>, field: &IbusFieldActivit
             || previous.profile != field.profile
             || previous.profile_pause != field.profile_pause
     });
-    changed && (field.keys > 0 || field.profile_pause.is_some())
+    let was_paused = previous.is_some_and(|previous| previous.profile_pause.is_some());
+    changed && (field.keys > 0 || field.profile_pause.is_some() || was_paused)
 }
 
 /// Print the checks in human form. Returns whether the route is ready.
@@ -588,6 +589,9 @@ mod tests {
         };
         assert!(watch_line_due(Some(&fresh), &paused));
         assert!(!watch_line_due(Some(&paused), &paused));
+        // Its recovery is shown too, still with no counted key.
+        assert!(watch_line_due(Some(&paused), &fresh));
+        assert!(!watch_line_due(Some(&fresh), &fresh));
     }
 
     #[test]
