@@ -71,7 +71,7 @@ pub(crate) fn print_certification(json: bool) -> Result<bool> {
     let certification_config = env::var_os("WAYEXPAND_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(default_config_path);
-    match Config::load(&certification_config) {
+    match Config::load_read_only(&certification_config) {
         Ok(_) => add_check(
             "configuration",
             "active configuration",

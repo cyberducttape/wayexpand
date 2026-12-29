@@ -206,8 +206,15 @@ impl EffectiveLibrary {
             }));
         }
         let before = FleetConfig::standard_source_signature_for_policy(policy);
-        let fleet = FleetConfig::load_standard_candidate(config, source, policy, layers)
-            .map_err(EffectiveLibraryError::Layers)?;
+        // Inspection and candidate validation never write to layer files.
+        let fleet = FleetConfig::load_standard_candidate(
+            config,
+            source,
+            policy,
+            layers,
+            crate::LibraryLoadMode::ValidateCandidate,
+        )
+        .map_err(EffectiveLibraryError::Layers)?;
         if before != FleetConfig::standard_source_signature_for_policy(policy) {
             return Ok(None);
         }

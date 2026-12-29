@@ -2020,6 +2020,7 @@ fn load_picker_config(
         loaded.config,
         &base_source,
         policy,
+        wayexpand_core::LibraryLoadMode::Inspect,
     )
     .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
     Ok((

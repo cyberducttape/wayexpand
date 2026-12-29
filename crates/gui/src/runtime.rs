@@ -870,8 +870,13 @@ fn resolve_compatibility_summary(
     }
     config.settings.compatibility_mode = CompatibilityMode::Off;
     let source = document.to_string();
-    let fleet = FleetConfig::load_standard_with_base_source_and_policy(config, &source, &policy)
-        .map_err(|error| error.safe_summary())?;
+    let fleet = FleetConfig::load_standard_with_base_source_and_policy(
+        config,
+        &source,
+        &policy,
+        wayexpand_core::LibraryLoadMode::Inspect,
+    )
+    .map_err(|error| error.safe_summary())?;
     let mode = fleet.config.settings.compatibility_mode;
     let source = fleet
         .effective_settings_sources
