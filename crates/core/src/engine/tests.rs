@@ -9993,3 +9993,24 @@ fn an_output_that_cannot_be_undone_clears_the_older_undo_record() {
 
     assert!(engine.prepare_undo(&chord).is_none());
 }
+
+/// A raw-capture application is not a terminal: IBus must not move it to
+/// terminal preedit (and lose surrounding-text matching) because the
+/// raw-capture fallback shares the terminal scope list.
+#[test]
+fn a_raw_capture_app_is_not_a_terminal_for_ibus() {
+    let config = Config::parse(
+        r#"[settings]
+terminal_apps = ["org.kde.konsole"]
+raw_capture_apps = ["app_id_exact:org.mozilla.firefox"]
+raw_capture_fallback_enabled = true
+"#,
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    focus(&mut engine, Some("org.mozilla.firefox"));
+    assert!(engine.raw_capture_app_owns_focus());
+    assert!(!engine.terminal_app_owns_focus());
+    focus(&mut engine, Some("org.kde.konsole"));
+    assert!(engine.terminal_app_owns_focus());
+}

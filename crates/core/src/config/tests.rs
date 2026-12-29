@@ -2391,3 +2391,17 @@ fn edits_that_break_loading_with_other_layers_are_refused() {
     let no_policy = |_: Config, _: &str| Err(EffectiveLibraryError::Policy("unreadable".into()));
     assert!(layers_still_load_with(old, new, &new_config, no_policy).is_ok());
 }
+
+/// WX-1229-07: `Ctrl++` explains how to write the plus key in validation
+/// errors and their summaries, for hotkeys and the undo chord alike.
+#[test]
+fn a_literal_plus_chord_tells_how_to_write_the_plus_key() {
+    let hotkey =
+        Config::parse("[[hotkey]]\nchord = \"Ctrl++\"\ncommand = { program = \"/bin/true\" }\n")
+            .unwrap_err();
+    assert!(hotkey.to_string().contains("Ctrl+plus"), "{hotkey}");
+    assert!(hotkey.safe_summary().contains("Ctrl+plus"));
+    let undo = Config::parse("[settings]\nundo_chord = \"Ctrl++\"\n").unwrap_err();
+    assert!(undo.to_string().contains("Ctrl+plus"), "{undo}");
+    assert!(undo.safe_summary().contains("Ctrl+plus"));
+}

@@ -202,16 +202,9 @@ impl ExpansionEngine {
     /// terminal that does not report the terminal input purpose (Konsole,
     /// for example) as a terminal. Unknown focus never counts.
     pub fn terminal_app_owns_focus(&self) -> bool {
-        let Some(app_id) = self
-            .normalized_window
-            .as_ref()
-            .and_then(|window| window.app_id.as_deref())
-        else {
-            return false;
-        };
-        self.terminal_app_scope
-            .iter()
-            .any(|(filter, glob)| super::app_id_matches_scope(app_id, filter, glob.as_ref()))
+        // `terminal_app_scope` also holds `raw_capture_apps` when the
+        // raw-capture fallback is on; those are not terminals.
+        self.focused_app_is_listed_terminal()
     }
 
     /// Whether a snippet form is open (capture is suspended meanwhile).

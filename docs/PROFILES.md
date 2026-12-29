@@ -66,5 +66,8 @@ valid, every field pauses until it is fixed.
 `wayexpand ibus status` reports this as the `application-profiles` check, and
 the engine's status file records, per recent field, the profile it served or
 why matching paused (`paused-unknown-application`,
-`paused-profile-unavailable`). Profile names and application IDs never leave
-that local, private status file.
+`paused-profile-unavailable`). Application IDs are not recorded there. The
+profile name of each recent field is also shown by `wayexpand ibus status
+--json` and `wayexpand doctor --json`; to share diagnostics, use the redacted
+support report (`wayexpand support-bundle`, or **Diagnostics → Export
+support report**), which leaves profile names out.

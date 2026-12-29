@@ -150,6 +150,13 @@ fn canonical_key_name(name: &str) -> String {
         }
     }
     let upper = name.to_ascii_uppercase();
+    if let Some(character) = unicode_key_name_code_point(&upper).and_then(char::from_u32) {
+        // `U1F600` and `U0001F600` name the same key, and `U00E9` is the
+        // key capture reports as EACUTE: use the name capture reports.
+        if let Some(name) = character_keysym_name(character) {
+            return name;
+        }
+    }
     match upper.as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_owned(),
         "ESCAPE" => "ESC".to_owned(),
@@ -168,7 +175,29 @@ fn character_keysym_name(character: char) -> Option<String> {
     if keysym == xkeysym::Keysym::NoSymbol {
         return None;
     }
-    Some(keysym_name(keysym).unwrap_or_else(|| format!("U{:04X}", u32::from(character))))
+    Some(keysym_name(keysym).unwrap_or_else(|| unicode_key_name(u32::from(character))))
+}
+
+/// The name xkbcommon gives an unnamed Unicode keysym: `U` and four hex
+/// digits in the Basic Multilingual Plane, eight above it (`U0001F600`).
+/// Capture reports exactly this spelling, and chords are compared by name.
+fn unicode_key_name(code_point: u32) -> String {
+    if code_point > 0xffff {
+        format!("U{code_point:08X}")
+    } else {
+        format!("U{code_point:04X}")
+    }
+}
+
+/// The code point of an upper-cased `U`+hex key name (4 to 8 digits) that
+/// names a Unicode scalar value.
+fn unicode_key_name_code_point(name: &str) -> Option<u32> {
+    let hex = name.strip_prefix('U')?;
+    if !(4..=8).contains(&hex.len()) || !hex.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code_point = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(code_point).map(u32::from)
 }
 
 /// The upper-cased name xkbcommon gives `keysym`. The xkeysym crate spells
@@ -211,16 +240,8 @@ fn is_known_key_name(key: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(hex) = key.strip_prefix('U') {
-        if (4..=6).contains(&hex.len())
-            && hex.chars().all(|digit| digit.is_ascii_hexdigit())
-            && u32::from_str_radix(hex, 16)
-                .ok()
-                .and_then(char::from_u32)
-                .is_some()
-        {
-            return true;
-        }
+    if unicode_key_name_code_point(key).is_some() {
+        return true;
     }
     known_keysym_names().contains(key)
 }
@@ -365,6 +386,26 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    /// Capture reports an unnamed supplementary character as `U` and eight
+    /// hex digits (xkbcommon's spelling); every way of writing that key, and
+    /// a `U` name for a character with its own keysym, matches it.
+    #[test]
+    fn unicode_key_names_use_the_spelling_capture_reports() {
+        for written in ["Ctrl+😀", "Ctrl+U1F600", "Ctrl+u0001f600", "Ctrl+U01F600"] {
+            let chord = KeyChord::parse(written).unwrap();
+            assert_eq!(chord.key, "U0001F600", "{written}");
+            assert!(chord.key_is_known(), "{written}");
+        }
+        assert_eq!(KeyChord::parse("Ctrl+U00E9").unwrap().key, "EACUTE");
+        assert_eq!(KeyChord::parse("Ctrl+U0021").unwrap().key, "EXCLAM");
+        // Not a Unicode scalar value: left as written, and unknown.
+        let surrogate = KeyChord::parse("Ctrl+UD800").unwrap();
+        assert_eq!(surrogate.key, "UD800");
+        assert!(!surrogate.key_is_known());
+        // Key names that merely start with U are untouched.
+        assert_eq!(KeyChord::parse("Ctrl+Up").unwrap().key, "UP");
     }
 
     #[test]

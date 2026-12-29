@@ -2001,7 +2001,10 @@ fn load_picker_config(
     path: &Path,
     policy: &wayexpand_core::OrganizationPolicy,
 ) -> anyhow::Result<(Config, ConfigRevision)> {
-    let loaded = Config::load_versioned(path)
+    // Opening the picker never writes the library (WX-1229-03): legacy
+    // snippet IDs get deterministic in-memory values, as in every other
+    // inspection; the daemon persists them when it activates the library.
+    let loaded = Config::load_read_only(path)
         .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
     let base_source = loaded.source().to_owned();
     let revision = loaded.revision;

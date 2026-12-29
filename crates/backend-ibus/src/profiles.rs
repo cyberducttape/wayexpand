@@ -157,19 +157,39 @@ impl ProfileRouting {
     }
 }
 
-/// Identity of one source file: device, inode, size and modification time.
-type FileStamp = Option<(u64, u64, u64, i64, i64)>;
+/// Identity of one file's metadata: device, inode, size, modification time
+/// and change time. The change time moves on a permission repair (chmod
+/// 600), which the loader requires and which leaves the content alone.
+type MetadataStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+/// Identity of one source file: the path itself and, for a symlinked
+/// library, the file it resolves to, so an edit to the target is seen.
+type FileStamp = Option<(MetadataStamp, Option<MetadataStamp>)>;
+
+fn metadata_stamp(metadata: &std::fs::Metadata) -> MetadataStamp {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
 
 fn stamp(path: &Path) -> FileStamp {
-    std::fs::symlink_metadata(path).ok().map(|metadata| {
-        (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.size(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-        )
-    })
+    let link = std::fs::symlink_metadata(path).ok()?;
+    let target = link
+        .file_type()
+        .is_symlink()
+        .then(|| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|metadata| metadata_stamp(&metadata))
+        })
+        .flatten();
+    Some((metadata_stamp(&link), target))
 }
 
 /// Load the libraries for `assignments`, each built like the primary
@@ -217,9 +237,13 @@ struct SourceSignature {
     layers: u64,
 }
 
+/// `assignments_stamp` is the assignment file's stamp taken before
+/// `assignments` was read from it, so an edit made after the read always
+/// differs from the recorded signature and is picked up by the next poll.
 fn signature(
     primary_path: &Path,
     assignments: Option<&ProfileAssignments>,
+    assignments_stamp: FileStamp,
     fleet: bool,
     policy: &OrganizationPolicy,
 ) -> SourceSignature {
@@ -236,7 +260,7 @@ fn signature(
     profiles.sort();
     profiles.dedup();
     SourceSignature {
-        assignments: stamp(&profile_assignments_path(primary_path)),
+        assignments: assignments_stamp,
         profiles,
         layers: if fleet {
             FleetConfig::standard_source_signature_for_policy(policy)
@@ -295,30 +319,46 @@ fn refresh(
 ) {
     // Like the daemon, a rejected assignment file keeps the last valid
     // assignments; with none, every context pauses rather than guessing.
-    let (assignments, assignments_error) =
-        match ProfileAssignments::load(&profile_assignments_path(primary_path)) {
-            Ok(assignments) => {
-                *last_valid = Some(assignments.clone());
-                (Some(assignments), None)
-            }
-            Err(error) => (last_valid.clone(), Some(error.to_string())),
-        };
-    let mut current = signature(primary_path, assignments.as_ref(), fleet, policy);
+    let assignments_path = profile_assignments_path(primary_path);
+    let assignments_stamp = stamp(&assignments_path);
+    let (assignments, assignments_error) = match ProfileAssignments::load(&assignments_path) {
+        Ok(assignments) => {
+            *last_valid = Some(assignments.clone());
+            (Some(assignments), None)
+        }
+        // The status is shown by readiness checks: no application IDs.
+        Err(error) => (last_valid.clone(), Some(error.safe_summary())),
+    };
+    let mut current = signature(
+        primary_path,
+        assignments.as_ref(),
+        assignments_stamp,
+        fleet,
+        policy,
+    );
     if built.as_ref() == Some(&current) {
         return;
     }
+    let mut coherent = true;
     let next = match assignments {
         Some(assignments) => {
-            // Loading a library can rewrite its file (snippet ID migration),
-            // and a user can save during the build: rebuild until the
+            // A user can save a profile during the build: rebuild until the
             // sources are the same before and after, as the daemon does.
             let mut profile_libraries = HashMap::new();
+            coherent = false;
             for _ in 0..BUILD_ATTEMPTS {
                 profile_libraries = build_libraries(primary_path, &assignments, fleet, policy);
-                let after = signature(primary_path, Some(&assignments), fleet, policy);
+                let after = signature(
+                    primary_path,
+                    Some(&assignments),
+                    assignments_stamp,
+                    fleet,
+                    policy,
+                );
                 let stable = after == current;
                 current = after;
                 if stable {
+                    coherent = true;
                     break;
                 }
             }
@@ -337,7 +377,10 @@ fn refresh(
     if let Ok(mut slot) = libraries.lock() {
         *slot = Arc::new(next);
     }
-    *built = Some(current);
+    // A build whose sources kept changing is served, but not recorded as
+    // current: the next poll builds again instead of skipping the newer
+    // sources forever.
+    *built = coherent.then_some(current);
 }
 
 #[cfg(test)]
@@ -477,6 +520,48 @@ mod tests {
         assert_eq!(
             replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
             Some("Work v2 longer")
+        );
+
+        // A permission repair alone (same content and modification time)
+        // is picked up: the insecure profile pauses, the repaired one loads.
+        let work = profiles.join("work.toml");
+        std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        let libraries = refresh_now();
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let libraries = refresh_now();
+        assert_eq!(
+            replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
+            Some("Work v2 longer")
+        );
+
+        // A symlinked profile is rebuilt when its target changes.
+        let target = root.join("work-target.toml");
+        private_file(
+            &target,
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Linked v1\"\n",
+        );
+        std::fs::remove_file(&work).unwrap();
+        std::os::unix::fs::symlink(&target, &work).unwrap();
+        let libraries = refresh_now();
+        assert_eq!(
+            replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
+            Some("Linked v1")
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        private_file(
+            &target,
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Linked v2 longer\"\n",
+        );
+        let libraries = refresh_now();
+        assert_eq!(
+            replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
+            Some("Linked v2 longer")
         );
 
         // A rejected assignment file keeps the last valid assignments and

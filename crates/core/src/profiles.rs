@@ -39,6 +39,21 @@ pub enum ProfileAssignmentsError {
     Busy,
     #[error("profile assignments changed while being updated; nothing was saved, try again")]
     Conflict,
+    #[error("could not take the profile assignment write lock: {0}")]
+    Lock(String),
+}
+
+impl ProfileAssignmentsError {
+    /// A description without application IDs or profile names, for status
+    /// files and readiness reports that may be shared.
+    pub fn safe_summary(&self) -> String {
+        match self {
+            Self::Invalid(_) => {
+                "profile assignments are invalid; run `wayexpand profile list` for details".into()
+            }
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Identity of the assignment file as last read: device, inode, size and
@@ -179,7 +194,20 @@ impl ProfileAssignments {
         let _lock = crate::config::ConfigWriteLock::acquire(path).map_err(|error| match error {
             crate::ConfigError::Busy { .. } => ProfileAssignmentsError::Busy,
             crate::ConfigError::Read { source, .. } => ProfileAssignmentsError::Write(source),
-            _ => ProfileAssignmentsError::InsecureFile,
+            // The lock file, not the assignment file, is what failed (an
+            // insecure lock file, say): name it so it can be repaired.
+            other => ProfileAssignmentsError::Lock(format!(
+                "{} ({})",
+                other.safe_summary(),
+                parent
+                    .join(format!(
+                        ".{}.wayexpand.lock",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default()
+                    ))
+                    .display()
+            )),
         })?;
         let before = assignment_stamp(path)?;
         let mut assignments = Self::load(path)?;
@@ -552,5 +580,32 @@ mod tests {
         ));
         assert_eq!(names(&directory), ["applications.toml"]);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An insecure lock file is named as the problem, not the (healthy)
+    /// assignment file.
+    #[test]
+    fn an_insecure_lock_file_is_reported_as_the_lock() {
+        let directory = private_directory();
+        let path = directory.join("applications.toml");
+        let lock = directory.join(".applications.toml.wayexpand.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = ProfileAssignments::update(&path, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(&error, super::ProfileAssignmentsError::Lock(detail)
+                if detail.contains(".applications.toml.wayexpand.lock")),
+            "{error}"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Status and readiness output never carries application IDs.
+    #[test]
+    fn the_safe_summary_of_invalid_assignments_names_no_application() {
+        let error =
+            super::ProfileAssignmentsError::Invalid("org.secret.app is assigned twice".into());
+        assert!(error.to_string().contains("org.secret.app"));
+        assert!(!error.safe_summary().contains("org.secret.app"));
     }
 }

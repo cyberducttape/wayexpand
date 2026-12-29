@@ -204,7 +204,9 @@ impl Config {
             .as_deref()
             .map(KeyChord::parse)
             .transpose()
-            .map_err(|_| ConfigError::InvalidUndoChord)?;
+            .map_err(|error| ConfigError::InvalidUndoChord {
+                reason: chord_error_reason(&error),
+            })?;
         if self.hotkey.len() > MAX_HOTKEYS {
             return Err(ConfigError::TooManyHotkeys {
                 count: self.hotkey.len(),
@@ -215,9 +217,9 @@ impl Config {
         let mut parsed_hotkeys = HashMap::<KeyChord, usize>::new();
         for (index, binding) in self.hotkey.iter().enumerate() {
             let chord =
-                KeyChord::parse(&binding.chord).map_err(|_| ConfigError::InvalidHotkey {
+                KeyChord::parse(&binding.chord).map_err(|error| ConfigError::InvalidHotkey {
                     index,
-                    reason: "chord is empty, ambiguous, or contains an unknown modifier",
+                    reason: chord_error_reason(&error),
                 })?;
             if binding.enabled && undo_chord.as_ref().is_some_and(|undo| undo == &chord) {
                 return Err(ConfigError::UndoHotkeyCollision {
@@ -871,4 +873,14 @@ fn validate_html_snippet(expansion: &ExpansionConfig, html: &str) -> Result<(), 
         return Err("regex triggers cannot have html");
     }
     Ok(())
+}
+
+/// A fixed description of why a chord did not parse. It never repeats the
+/// configured text, so it is safe in summaries; the `+` key keeps its hint
+/// (WX-1229-07).
+fn chord_error_reason(error: &crate::keys::KeyChordError) -> &'static str {
+    match error {
+        crate::keys::KeyChordError::LiteralPlus => "write the + key as plus, for example Ctrl+plus",
+        _ => "chord is empty, ambiguous, or contains an unknown modifier",
+    }
 }

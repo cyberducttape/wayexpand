@@ -45,7 +45,9 @@ fn parallel_assignments_are_all_kept() {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("WAYEXPAND_CONFIG");
+            .env_remove("WAYEXPAND_CONFIG")
+            // An exported socket would send these reloads to a live daemon.
+            .env_remove("WAYEXPAND_SOCKET");
         command
     };
     let created = command(&["profile", "create", "work"]).output().unwrap();

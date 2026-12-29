@@ -975,16 +975,32 @@ fn application_profiles_check(live: Option<&IbusStatusReading>) -> IbusCheck {
     };
     if let Some(error) = &profiles.assignments_error {
         let kept = !profiles.assignments_unavailable;
+        // A kept assignment can still name a profile that no longer loads;
+        // that is a failure of its own and is not hidden by the warning.
+        let broken = kept && profiles.profiles_failed > 0;
         return check(
             ID,
             TITLE,
-            if kept { IbusCheckState::Warn } else { IbusCheckState::Fail },
-            if kept {
+            if kept && !broken {
+                IbusCheckState::Warn
+            } else {
+                IbusCheckState::Fail
+            },
+            if broken {
+                format!(
+                    "the profile assignment file was rejected ({error}); the last valid assignments stay in use, but {} assigned profile(s) could not be loaded and their applications do not expand until fixed",
+                    profiles.profiles_failed
+                )
+            } else if kept {
                 format!("the profile assignment file was rejected ({error}); the last valid assignments stay in use")
             } else {
                 format!("the profile assignment file was rejected ({error}); no field expands until it is fixed")
             },
-            Some("fix it with `wayexpand profile assign-app` / `unassign-app`, or remove profiles/applications.toml".into()),
+            Some(if broken {
+                "fix the assignment file with `wayexpand profile assign-app` / `unassign-app` (or remove profiles/applications.toml), then run `wayexpand profile list` and fix or reassign the broken profile".into()
+            } else {
+                "fix it with `wayexpand profile assign-app` / `unassign-app`, or remove profiles/applications.toml".into()
+            }),
         );
     }
     if profiles.assigned_applications == 0 {
@@ -1081,13 +1097,14 @@ fn bus_address_daemon_pids() -> Vec<u32> {
     let Ok(entries) = fs::read_dir(config_home.join("ibus/bus")) else {
         return Vec::new();
     };
+    // IBus names the file `<machine-id>-unix-<display>`; a file copied from
+    // another machine (a synced home directory) is not this session's.
+    let machine_id = local_machine_id();
     let mut pids: Vec<u32> = entries
         .flatten()
         .filter(|entry| {
             entry.file_name().to_str().is_some_and(|name| {
-                suffixes
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix.as_str()))
+                address_file_is_this_sessions(name, machine_id.as_deref(), &suffixes)
             })
         })
         .filter_map(|entry| {
@@ -1100,6 +1117,32 @@ fn bus_address_daemon_pids() -> Vec<u32> {
     pids.sort_unstable();
     pids.dedup();
     pids
+}
+
+/// The D-Bus machine ID, read where IBus reads it.
+fn local_machine_id() -> Option<String> {
+    ["/var/lib/dbus/machine-id", "/etc/machine-id"]
+        .iter()
+        .find_map(|path| {
+            let id = fs::read_to_string(path).ok()?.trim().to_owned();
+            (!id.is_empty()).then_some(id)
+        })
+}
+
+/// Whether a bus address file name belongs to this machine and one of this
+/// session's displays. Without a readable machine ID only the display is
+/// checked.
+fn address_file_is_this_sessions(
+    name: &str,
+    machine_id: Option<&str>,
+    suffixes: &[String],
+) -> bool {
+    suffixes.iter().any(|suffix| match machine_id {
+        Some(id) => name
+            .strip_prefix(id)
+            .is_some_and(|rest| rest == suffix.as_str()),
+        None => name.ends_with(suffix.as_str()),
+    })
 }
 
 /// WX-1229-01: whether the daemon the engine's connection reaches is the
@@ -1130,6 +1173,10 @@ fn daemon_identity_check(
         );
     };
     let others = running_pids.iter().filter(|pid| **pid != connected).count();
+    // Only a live ibus-daemon of this user counts as the launcher: an engine
+    // started by hand from a shell has the shell as its parent, which says
+    // nothing about the daemons, and the address checks below still apply.
+    let launcher = launcher.filter(|launcher| running_pids.contains(launcher));
     if launcher.is_some_and(|launcher| launcher != connected) {
         return check(
             ID,
@@ -1147,14 +1194,15 @@ fn daemon_identity_check(
         .copied()
         .filter(|pid| running_pids.contains(pid))
         .collect();
-    if !address_pids.is_empty() && live_address.is_empty() {
+    // Each display has its own address file, so a stale one (the X display's,
+    // say) misleads its clients even when another file is current.
+    if let Some(stale) = address_pids.iter().find(|pid| !running_pids.contains(pid)) {
         return check(
             ID,
             TITLE,
             IbusCheckState::Warn,
             format!(
-                "the bus address file names ibus-daemon pid {}, which is not running (a stale address); the engine is connected to pid {connected}, and clients that read the address cannot reach it",
-                address_pids[0]
+                "a bus address file names ibus-daemon pid {stale}, which is not running (a stale address); the engine is connected to pid {connected}, and clients that read that address cannot reach it"
             ),
             Some(NO_KILL.into()),
         );
@@ -2633,6 +2681,25 @@ mod tests {
         assert_eq!(foreign_launcher.state, IbusCheckState::Warn);
         assert!(foreign_launcher.detail.contains("pid 13118 launched it"));
 
+        // A stale address is reported even when another display's is live.
+        let one_stale =
+            daemon_identity_check(Some((Some(2733), Some(2733))), &[2733, 759943], &[2733]);
+        assert_eq!(one_stale.state, IbusCheckState::Warn);
+        assert!(
+            one_stale.detail.contains("pid 759943"),
+            "{}",
+            one_stale.detail
+        );
+
+        // An engine started by hand has a shell as its parent: that is not
+        // a foreign daemon, and a healthy address passes.
+        let by_hand = daemon_identity_check(Some((Some(2733), Some(5555))), &[2733], &[2733]);
+        assert_eq!(by_hand.state, IbusCheckState::Pass, "{}", by_hand.detail);
+        // ...and a competing address is still found.
+        let by_hand_competing =
+            daemon_identity_check(Some((Some(2733), Some(5555))), &[4000], &[2733, 4000]);
+        assert!(by_hand_competing.detail.contains("names pid 4000"));
+
         let older_engine = daemon_identity_check(Some((None, None)), &[2733], &[2733]);
         assert_eq!(older_engine.state, IbusCheckState::Unknown);
 
@@ -2643,6 +2710,43 @@ mod tests {
         let extra = daemon_identity_check(Some((Some(2733), Some(2733))), &[2733], &[2733, 4000]);
         assert_eq!(extra.state, IbusCheckState::Pass);
         assert!(extra.detail.contains("1 other ibus-daemon"));
+    }
+
+    #[test]
+    fn bus_address_files_of_other_machines_are_ignored() {
+        let suffixes = vec!["-unix-wayland-0".to_owned(), "-unix-0".to_owned()];
+        let id = Some("abc123");
+        assert!(address_file_is_this_sessions(
+            "abc123-unix-wayland-0",
+            id,
+            &suffixes
+        ));
+        assert!(address_file_is_this_sessions(
+            "abc123-unix-0",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "fff999-unix-wayland-0",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "abc123-unix-wayland-1",
+            id,
+            &suffixes
+        ));
+        assert!(!address_file_is_this_sessions(
+            "abc123-unix-10",
+            id,
+            &suffixes
+        ));
+        // Without a machine ID only the display decides.
+        assert!(address_file_is_this_sessions(
+            "fff999-unix-0",
+            None,
+            &suffixes
+        ));
     }
 
     #[test]
@@ -3142,7 +3246,19 @@ mod tests {
             IbusCheckState::Fail
         );
         rejected.assignments_unavailable = false;
-        assert_eq!(state(&reading(Some(rejected))), IbusCheckState::Warn);
+        assert_eq!(
+            state(&reading(Some(rejected.clone()))),
+            IbusCheckState::Warn
+        );
+        // A kept assignment naming a profile that no longer loads still
+        // fails, behind the rejected file.
+        rejected.assigned_applications = 1;
+        rejected.profiles_failed = 1;
+        let kept_broken = application_profiles_check(Some(&reading(Some(rejected))));
+        assert_eq!(kept_broken.state, IbusCheckState::Fail);
+        assert!(kept_broken
+            .detail
+            .contains("1 assigned profile(s) could not be loaded"));
 
         // The latest field paused because its application was unknown.
         let field = telemetry.focus_in(None);

@@ -68,7 +68,7 @@ fn new_expansion_id() -> String {
 /// the trigger is the stable per-entry key available before migration.
 /// Writable adoption still replaces these compatibility IDs with persisted
 /// random UUIDs through the normal migration path.
-fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
+pub(crate) fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;

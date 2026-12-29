@@ -4,6 +4,35 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --backend ibus --terminals` now does what it says: it turns
+  on terminal expansion through IBus (`ibus_terminal_preedit`) and fills an
+  empty `terminal_apps`. The option reached setup as off, so it changed
+  nothing.
+- IBus no longer treats a `raw_capture_apps` application (a browser, say) as
+  a terminal when the raw-capture fallback is on, which moved it to terminal
+  preedit and lost its surrounding-text matching.
+- The IBus engine reloads an application profile after a permission repair
+  (`chmod 600`) or an edit to a symlinked profile's target, picks up an
+  assignment edit made while it was loading, and retries a build whose files
+  kept changing instead of keeping it as current.
+- The `application-profiles` check reports failed profiles even when the
+  assignment file was also rejected, and never repeats application IDs from
+  an invalid assignment file.
+- The `daemon-identity` check ignores IBus address files of other machines
+  (a synced home directory), reports a stale address even when another
+  display's address is current, and no longer warns about an engine started
+  by hand.
+- `wayexpand profile assign-app` names an insecure lock file as the problem
+  instead of blaming the assignment file.
+- Pack snippets without an `id` get the same ID on every load, so their usage
+  statistics survive daemon reloads.
+- Opening the snippet picker no longer writes migrated snippet IDs into the
+  library.
+- A hotkey or `undo_chord` written as `Ctrl++` reports how to write the plus
+  key (`Ctrl+plus`) instead of a generic error.
+- Hotkeys on unnamed characters outside the Basic Multilingual Plane (`😀`,
+  `U1F600`) use the name capture reports (`U0001F600`), so they fire; a `U`
+  name for a character with its own keysym (`U00E9`) matches it too.
 - `wayexpand profile assign-app` warns when the running daemon has no window
   tracking: while any assignment exists, an application that cannot be
   identified pauses matching, so such a route would stop expanding in every

@@ -140,8 +140,8 @@ pub enum ConfigError {
     InvalidTerminalApp { index: usize, maximum: usize },
     #[error("settings.raw_capture_apps entry {index} must be an app ID, exact executable path (`process_executable_exact:`), or explicit process name (`process_name_exact:`); at most {maximum} entries")]
     InvalidRawCaptureApp { index: usize, maximum: usize },
-    #[error("settings.undo_chord is empty, ambiguous, or contains an unknown modifier")]
-    InvalidUndoChord,
+    #[error("settings.undo_chord is invalid: {reason}")]
+    InvalidUndoChord { reason: &'static str },
     #[error("configuration contains {count} expansions; maximum is {maximum}")]
     TooManyExpansions { count: usize, maximum: usize },
     #[error("configuration contains {count} hotkeys; maximum is {maximum}")]
@@ -366,7 +366,7 @@ impl ConfigError {
             Self::InvalidRawCaptureApp { index, maximum } => format!(
                 "settings.raw_capture_apps entry {index} must be an app ID, exact executable path (process_executable_exact:), or explicit process name (process_name_exact:); at most {maximum} entries"
             ),
-            Self::InvalidUndoChord => "settings.undo_chord is invalid".into(),
+            Self::InvalidUndoChord { reason } => format!("settings.undo_chord is invalid ({reason})"),
             Self::TooManyExpansions { count, maximum } => {
                 format!("too many expansions ({count}; maximum {maximum})")
             }

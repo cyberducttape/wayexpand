@@ -57,7 +57,7 @@ fn setup_plan_actions(
         );
     } else if terminals_requested && backend == "ibus" {
         actions.push(
-            "Terminal-scoped evdev fallback is unavailable beside IBus until runtime ownership is coordinated",
+            "Expand in terminals through IBus: turn on ibus_terminal_preedit and fill an empty terminal_apps list with common terminals (no second capture route)",
         );
     }
     actions
@@ -953,10 +953,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         crate::setup_ibus::IbusSetupOptions {
             assume_yes,
             accept_non_atomic_replacement,
-            // Terminal capture is a separately authorized compatibility
-            // route. Set it up only after the core IBus path passes a real
-            // insertion check below.
-            terminals: false,
+            // Beside IBus, terminals expand through IBus itself (terminal
+            // preedit); no second capture route is set up.
+            terminals: backend == "ibus" && terminals,
             evdev_apps: backend == "evdev" && evdev_apps_requested,
             real_insertion_verified: false,
             verify_insertion,
