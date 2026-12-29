@@ -233,6 +233,9 @@ struct EngineInstance {
     /// D-Bus unique name that created this context. `None` is possible only
     /// for peer-to-peer test transports without D-Bus daemon ownership.
     owner: Option<String>,
+    /// The factory's profile routing, so an asynchronous completion is
+    /// emitted only under the latest published profile generation.
+    profiles: ProfileRouting,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -355,6 +358,7 @@ impl Factory {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(current_generation),
                     owner,
+                    profiles: self.profiles.clone(),
                 },
             );
         }
@@ -958,20 +962,34 @@ fn dispatch_completion(
     instances: &Instances,
     connection: &Arc<Mutex<Option<Connection>>>,
 ) -> CompletionDispatch {
-    let adapter = match instances.lock() {
+    let instance = match instances.lock() {
         Ok(instances) => instances
             .get(path)
-            .map(|instance| Arc::clone(&instance.adapter)),
+            .map(|instance| (Arc::clone(&instance.adapter), instance.profiles.clone())),
         Err(_) => return CompletionDispatch::Done,
     };
     // A destroyed engine's late completion has nowhere to go.
-    let Some(adapter) = adapter else {
+    let Some((adapter_slot, profiles)) = instance else {
         return CompletionDispatch::Done;
     };
+    // WX-1229B-04: adopt the latest published profile generation before
+    // emitting. A different library replaces the engine, which drops the
+    // old library's pending results; a pause makes the engine refuse them.
+    // `apply` takes the slots in the documented order (primary, libraries,
+    // adapter) and releases them before the adapter is locked below.
+    if !profiles.apply(&adapter_slot, |_| {}) {
+        return CompletionDispatch::Done;
+    }
     let connection = connection.lock().ok().and_then(|slot| slot.clone());
-    let Ok(mut adapter) = adapter.lock() else {
+    let Ok(mut adapter) = adapter_slot.lock() else {
         return CompletionDispatch::Done;
     };
+    // A generation published after `apply` released its locks: apply it
+    // first. `try_lock` never waits while the adapter is held, so this
+    // cannot invert the lock order.
+    if !profiles.adapter_is_current(&adapter) {
+        return CompletionDispatch::Deferred;
+    }
     if adapter.key_output_in_flight() {
         // A key's delete/commit signals are still being emitted. Emitting
         // this result now could interleave the two edits; retry shortly.
@@ -1935,6 +1953,7 @@ mod tests {
                 EngineInstance {
                     adapter: Arc::clone(&target),
                     config_generation: AtomicU64::new(1),
+                    profiles: ProfileRouting::default(),
                     owner: None,
                 },
             ),
@@ -1943,6 +1962,7 @@ mod tests {
                 EngineInstance {
                     adapter: Arc::clone(&unrelated),
                     config_generation: AtomicU64::new(1),
+                    profiles: ProfileRouting::default(),
                     owner: None,
                 },
             ),
@@ -1970,6 +1990,7 @@ mod tests {
             EngineInstance {
                 adapter: Arc::clone(&adapter),
                 config_generation: AtomicU64::new(1),
+                profiles: ProfileRouting::default(),
                 owner: None,
             },
         )])));
@@ -2095,6 +2116,7 @@ mod tests {
                 EngineInstance {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(1),
+                    profiles: ProfileRouting::default(),
                     owner: Some(":1.42".to_owned()),
                 },
             );
@@ -2142,6 +2164,7 @@ mod tests {
                 EngineInstance {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(1),
+                    profiles: ProfileRouting::default(),
                     owner: owner.map(str::to_owned),
                 },
             );
@@ -2169,6 +2192,7 @@ mod tests {
                     ExpansionEngine::new(config).unwrap(),
                 ))),
                 config_generation: AtomicU64::new(1),
+                profiles: ProfileRouting::default(),
                 owner: None,
             },
         );

@@ -165,6 +165,15 @@ pub struct IbusProfileStatus {
     /// rather than guess which library an application should get.
     #[serde(default)]
     pub assignments_unavailable: bool,
+    /// The profile sources kept changing during every build attempt, so no
+    /// coherent generation could be published; every field pauses until a
+    /// later poll builds one (WX-1229B-03).
+    #[serde(default)]
+    pub sources_unsettled: bool,
+    /// Generation of the published profile libraries; it increases with
+    /// every publication.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl IbusFieldActivity {

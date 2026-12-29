@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The IBus engine publishes application profiles only from a build whose
+  sources (the assignment file, each profile, the snippet layers) did not
+  change while it ran; if they keep changing, every field pauses and the
+  `application-profiles` check says so, instead of serving a possibly
+  mismatched profile. Each publication has a generation, and an asynchronous
+  expansion is emitted only after its context has adopted the latest one,
+  so a command snippet that finishes after its application was moved to
+  another profile is discarded.
 - `wayexpand setup --backend ibus` hands expansion to IBus with one owner at
   every point: it stops and verifies competing WayExpand capture services
   before it selects IBus or turns on terminal preedit (previously the evdev

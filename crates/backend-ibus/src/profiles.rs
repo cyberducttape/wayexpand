@@ -42,6 +42,12 @@ pub(crate) struct ProfileLibraries {
     /// The assignment file was rejected before any valid version was read:
     /// no context may guess which library an application should get.
     assignments_unavailable: bool,
+    /// The sources kept changing while being built: nothing coherent can
+    /// be served yet, so every context pauses.
+    sources_unsettled: bool,
+    /// Increases with every publication; asynchronous output started under
+    /// an older generation is discarded (WX-1229B-04).
+    pub(crate) generation: u64,
     /// `None`: the profile's library could not be loaded or validated.
     libraries: HashMap<String, Option<Arc<ValidatedConfig>>>,
 }
@@ -53,7 +59,7 @@ impl ProfileLibraries {
         app_id: Option<&str>,
         primary: &Arc<ValidatedConfig>,
     ) -> ProfileChoice {
-        if self.assignments_unavailable {
+        if self.assignments_unavailable || self.sources_unsettled {
             return ProfileChoice::Pause(ProfilePause::ProfileUnavailable);
         }
         match self.assignments.select(app_id) {
@@ -87,6 +93,8 @@ impl ProfileLibraries {
                     .collect(),
             },
             assignments_unavailable: false,
+            sources_unsettled: false,
+            generation: 0,
             libraries: libraries
                 .iter()
                 .map(|(name, library)| ((*name).to_owned(), library.clone()))
@@ -101,6 +109,8 @@ impl ProfileLibraries {
             profiles_failed: self.libraries.values().filter(|l| l.is_none()).count(),
             assignments_error,
             assignments_unavailable: self.assignments_unavailable,
+            sources_unsettled: self.sources_unsettled,
+            generation: self.generation,
         }
     }
 }
@@ -153,7 +163,21 @@ impl ProfileRouting {
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
         drop(primary);
         adapter.apply_profile_choice(choice);
+        adapter.profile_generation = libraries.generation;
         true
+    }
+
+    /// Whether `adapter` serves the latest published profile generation.
+    /// Called with the adapter locked, so the libraries are only tried: a
+    /// publication in progress counts as not current (the caller retries).
+    pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
+        if self.primary.is_none() {
+            return true;
+        }
+        match self.libraries.try_lock() {
+            Ok(libraries) => libraries.generation == adapter.profile_generation,
+            Err(_) => false,
+        }
     }
 }
 
@@ -322,10 +346,29 @@ fn refresh(
     last_valid: &mut Option<ProfileAssignments>,
     built: &mut Option<SourceSignature>,
 ) {
-    // Like the daemon, a rejected assignment file keeps the last valid
-    // assignments; with none, every context pauses rather than guessing.
+    refresh_with(
+        libraries,
+        primary_path,
+        fleet,
+        policy,
+        telemetry,
+        last_valid,
+        built,
+        &mut |_| {},
+    );
+}
+
+/// Read the assignments and stamp every source a build depends on.
+fn read_sources(
+    primary_path: &Path,
+    fleet: bool,
+    policy: &OrganizationPolicy,
+    last_valid: &mut Option<ProfileAssignments>,
+) -> (Option<ProfileAssignments>, Option<String>, SourceSignature) {
     let assignments_path = profile_assignments_path(primary_path);
     let assignments_stamp = stamp(&assignments_path);
+    // Like the daemon, a rejected assignment file keeps the last valid
+    // assignments; with none, every context pauses rather than guessing.
     let (assignments, assignments_error) = match ProfileAssignments::load(&assignments_path) {
         Ok(assignments) => {
             *last_valid = Some(assignments.clone());
@@ -334,60 +377,99 @@ fn refresh(
         // The status is shown by readiness checks: no application IDs.
         Err(error) => (last_valid.clone(), Some(error.safe_summary())),
     };
-    let mut current = signature(
+    let mut sources = signature(
         primary_path,
         assignments.as_ref(),
         assignments_stamp,
         fleet,
         policy,
     );
-    current.assignments_error = assignments_error.clone();
-    if built.as_ref() == Some(&current) {
-        return;
-    }
-    let mut coherent = true;
-    let next = match assignments {
-        Some(assignments) => {
-            // A user can save a profile during the build: rebuild until the
-            // sources are the same before and after, as the daemon does.
-            let mut profile_libraries = HashMap::new();
-            coherent = false;
-            for _ in 0..BUILD_ATTEMPTS {
-                profile_libraries = build_libraries(primary_path, &assignments, fleet, policy);
-                let mut after = signature(
-                    primary_path,
-                    Some(&assignments),
-                    assignments_stamp,
-                    fleet,
-                    policy,
-                );
-                after.assignments_error = assignments_error.clone();
-                let stable = after == current;
-                current = after;
-                if stable {
-                    coherent = true;
-                    break;
-                }
-            }
-            ProfileLibraries {
-                assignments,
-                assignments_unavailable: false,
-                libraries: profile_libraries,
-            }
+    sources.assignments_error = assignments_error.clone();
+    (assignments, assignments_error, sources)
+}
+
+/// WX-1229B-03: publish only a coherent generation. Each attempt reads the
+/// assignments and stamps every source, builds, then stamps every source
+/// again, the assignment file included: only a build whose sources did not
+/// change meanwhile is published. When every attempt saw a change, nothing
+/// built is served; every context pauses (rather than risk serving an
+/// application the wrong profile) and the next poll tries again.
+/// `after_build` runs between a build and its check (tests use it to change
+/// sources at an exact point).
+#[allow(clippy::too_many_arguments)]
+fn refresh_with(
+    libraries: &Mutex<Arc<ProfileLibraries>>,
+    primary_path: &Path,
+    fleet: bool,
+    policy: &OrganizationPolicy,
+    telemetry: &IbusTelemetry,
+    last_valid: &mut Option<ProfileAssignments>,
+    built: &mut Option<SourceSignature>,
+    after_build: &mut dyn FnMut(usize),
+) {
+    let previous_generation = libraries
+        .lock()
+        .map(|slot| slot.generation)
+        .unwrap_or_default();
+    let mut published = None;
+    for attempt in 0..BUILD_ATTEMPTS {
+        let (assignments, assignments_error, before) =
+            read_sources(primary_path, fleet, policy, last_valid);
+        if attempt == 0 && built.as_ref() == Some(&before) {
+            return;
         }
-        None => ProfileLibraries {
-            assignments_unavailable: true,
-            ..ProfileLibraries::default()
-        },
+        let Some(assignments) = assignments else {
+            // Nothing to build: the unavailable state is coherent as read.
+            published = Some((
+                ProfileLibraries {
+                    assignments_unavailable: true,
+                    ..ProfileLibraries::default()
+                },
+                assignments_error,
+                before,
+            ));
+            break;
+        };
+        let profile_libraries = build_libraries(primary_path, &assignments, fleet, policy);
+        after_build(attempt);
+        // Read with the same fallback, so a rejected file still being
+        // rejected compares equal.
+        let mut fallback = last_valid.clone();
+        let (_, _, after) = read_sources(primary_path, fleet, policy, &mut fallback);
+        if after == before {
+            published = Some((
+                ProfileLibraries {
+                    assignments,
+                    libraries: profile_libraries,
+                    ..ProfileLibraries::default()
+                },
+                assignments_error,
+                before,
+            ));
+            break;
+        }
+    }
+    let (mut next, assignments_error, current) = match published {
+        Some((next, error, current)) => (next, error, Some(current)),
+        None => {
+            warn!("application profile sources kept changing while being loaded; matching pauses until they settle");
+            (
+                ProfileLibraries {
+                    sources_unsettled: true,
+                    ..ProfileLibraries::default()
+                },
+                None,
+                None,
+            )
+        }
     };
+    next.generation = previous_generation.wrapping_add(1).max(1);
     telemetry.set_application_profiles(next.status(assignments_error));
     if let Ok(mut slot) = libraries.lock() {
         *slot = Arc::new(next);
     }
-    // A build whose sources kept changing is served, but not recorded as
-    // current: the next poll builds again instead of skipping the newer
-    // sources forever.
-    *built = coherent.then_some(current);
+    // An unsettled state is not recorded as built: the next poll tries again.
+    *built = current;
 }
 
 #[cfg(test)]
@@ -410,8 +492,8 @@ mod tests {
                     ("org.example.broken".into(), "broken".into()),
                 ]),
             },
-            assignments_unavailable: false,
             libraries: HashMap::from([("work".into(), Some(work)), ("broken".into(), None)]),
+            ..ProfileLibraries::default()
         };
         (libraries, primary)
     }
@@ -668,6 +750,144 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// WX-1229B-03: sources changed between a build and its check (here at
+    /// an exact point, through the hook) are never published as built.
+    #[test]
+    fn only_a_coherent_generation_is_published() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-profile-generation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        private_dir(&root);
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        let assignments = profiles.join("applications.toml");
+        private_file(
+            &assignments,
+            "[applications]\n\"org.example.app\" = \"work\"\n",
+        );
+        let profile = |name: &str, text: &str| {
+            private_file(
+                &profiles.join(format!("{name}.toml")),
+                &format!("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"{text}\"\n"),
+            );
+        };
+        profile("work", "Work");
+        profile("mail", "Mail");
+        let primary = validated("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Home\"\n");
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        let app = |slot: &Mutex<Arc<ProfileLibraries>>| {
+            replacement(
+                slot.lock()
+                    .unwrap()
+                    .choose(Some("org.example.app"), &primary),
+            )
+        };
+
+        // The assignment moves to another profile right after the first
+        // build: that build (for `work`) is discarded, the next attempt
+        // reads the new assignment and publishes `mail`.
+        refresh_with(
+            &slot,
+            &primary_path,
+            false,
+            &policy,
+            &telemetry,
+            &mut last,
+            &mut built,
+            &mut |attempt| {
+                if attempt == 0 {
+                    private_file(
+                        &assignments,
+                        "[applications]\n\"org.example.app\" = \"mail\"\n",
+                    );
+                }
+            },
+        );
+        assert_eq!(app(&slot).as_deref(), Some("Mail"));
+        let first_generation = slot.lock().unwrap().generation;
+        assert!(built.is_some());
+
+        // A profile that changes after every build never settles: nothing
+        // built is served, every context pauses, and nothing is recorded.
+        profile("mail", "Mail edit 0");
+        let mut edits = 0;
+        refresh_with(
+            &slot,
+            &primary_path,
+            false,
+            &policy,
+            &telemetry,
+            &mut last,
+            &mut built,
+            &mut |_| {
+                edits += 1;
+                profile("mail", &format!("Mail edit {edits} {}", "x".repeat(edits)));
+            },
+        );
+        assert_eq!(edits, BUILD_ATTEMPTS);
+        assert!(matches!(
+            slot.lock()
+                .unwrap()
+                .choose(Some("org.example.app"), &primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        let status = telemetry.snapshot().application_profiles.unwrap();
+        assert!(status.sources_unsettled);
+        assert!(built.is_none());
+
+        // Once the files settle, the next poll publishes a newer generation.
+        refresh(
+            &slot,
+            &primary_path,
+            false,
+            &policy,
+            &telemetry,
+            &mut last,
+            &mut built,
+        );
+        assert_eq!(
+            app(&slot).as_deref(),
+            Some(format!("Mail edit {edits} {}", "x".repeat(edits)).as_str())
+        );
+        assert!(slot.lock().unwrap().generation > first_generation);
+        assert!(
+            !telemetry
+                .snapshot()
+                .application_profiles
+                .unwrap()
+                .sources_unsettled
+        );
+
+        // A rejected assignment file served from the last valid one is a
+        // settled state, not an endless change.
+        private_file(
+            &assignments,
+            "[applications]\n\"org.example.app\" = \"Not Valid\"\n",
+        );
+        refresh(
+            &slot,
+            &primary_path,
+            false,
+            &policy,
+            &telemetry,
+            &mut last,
+            &mut built,
+        );
+        assert!(app(&slot).is_some());
+        assert!(built.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn contexts_get_their_application_profile_or_pause() {
         let (libraries, primary) = libraries();
@@ -707,5 +927,48 @@ mod tests {
             ProfileLibraries::default().choose(None, &primary),
             ProfileChoice::Library { profile: None, .. }
         ));
+    }
+
+    /// WX-1229B-04: output is emitted only by an adapter serving the latest
+    /// published generation; applying a new generation switches the
+    /// library (which drops the old library's pending results).
+    #[test]
+    fn output_waits_for_the_latest_profile_generation() {
+        let (mut assigned, primary) = libraries();
+        let routing = ProfileRouting::new(Arc::new(Mutex::new(Arc::clone(&primary))));
+        let adapter = Mutex::new(super::super::IbusEngineAdapter::new(
+            wayexpand_core::ExpansionEngine::from_validated(Arc::clone(&primary)),
+        ));
+        adapter
+            .lock()
+            .unwrap()
+            .engine
+            .process(wayexpand_core::InputEvent::WindowChanged(Some(
+                wayexpand_core::WindowContext {
+                    app_id: Some("org.example.work".into()),
+                    title: None,
+                    instance_id: None,
+                },
+            )));
+        *routing.libraries.lock().unwrap() = Arc::new(ProfileLibraries {
+            generation: 1,
+            ..ProfileLibraries::default()
+        });
+        assert!(routing.apply(&adapter, |_| {}));
+        assert!(routing.adapter_is_current(&adapter.lock().unwrap()));
+        assert_eq!(adapter.lock().unwrap().active_profile(), None);
+
+        // The assignment to `work` is published while no key arrives.
+        assigned.generation = 2;
+        *routing.libraries.lock().unwrap() = Arc::new(assigned);
+        assert!(!routing.adapter_is_current(&adapter.lock().unwrap()));
+        assert!(routing.apply(&adapter, |_| {}));
+        assert!(routing.adapter_is_current(&adapter.lock().unwrap()));
+        assert_eq!(adapter.lock().unwrap().active_profile(), Some("work"));
+
+        // A publication in progress counts as not current.
+        let publishing = routing.libraries.lock().unwrap();
+        assert!(!routing.adapter_is_current(&adapter.lock().unwrap()));
+        drop(publishing);
     }
 }

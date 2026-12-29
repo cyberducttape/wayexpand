@@ -275,6 +275,8 @@ pub struct IbusEngineAdapter {
     /// The application profile this context serves; `None` is the primary
     /// library.
     active_profile: Option<String>,
+    /// Generation of the profile libraries this adapter last applied.
+    pub(crate) profile_generation: u64,
     /// Matching is paused because the focused application's library cannot
     /// be chosen or loaded (WX-1229-02).
     profile_pause: Option<ProfilePause>,
@@ -473,6 +475,7 @@ impl IbusEngineAdapter {
             held_settled: false,
             served: None,
             active_profile: None,
+            profile_generation: 0,
             profile_pause: None,
         }
     }
