@@ -297,6 +297,21 @@ fn describe_field(field: &IbusFieldActivity) -> String {
     )
 }
 
+/// Whether `ibus status --watch` prints a line for `field`: when anything
+/// its line shows changed, the served profile and a profile pause
+/// included. A paused field is shown even before it counts a key, since a
+/// paused key is refused before it is counted.
+fn watch_line_due(previous: Option<&IbusFieldActivity>, field: &IbusFieldActivity) -> bool {
+    let changed = previous.is_none_or(|previous| {
+        IbusFieldVerdict::of(previous) != IbusFieldVerdict::of(field)
+            || previous.expansions != field.expansions
+            || previous.focused != field.focused
+            || previous.profile != field.profile
+            || previous.profile_pause != field.profile_pause
+    });
+    changed && (field.keys > 0 || field.profile_pause.is_some())
+}
+
 /// Print the checks in human form. Returns whether the route is ready.
 pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> bool {
     println!("IBus route ({}):", report.desktop.label());
@@ -467,12 +482,7 @@ fn watch_command(mut args: Args) -> Result<()> {
                             .iter()
                             .find(|seen| seen.sequence == field.sequence)
                     });
-                    let changed = previous.is_none_or(|previous| {
-                        IbusFieldVerdict::of(previous) != IbusFieldVerdict::of(field)
-                            || previous.expansions != field.expansions
-                            || previous.focused != field.focused
-                    });
-                    if changed && field.keys > 0 {
+                    if watch_line_due(previous, field) {
                         println!("{}", describe_field(field));
                     }
                 }
@@ -550,6 +560,34 @@ mod tests {
         assert!(fix.unwrap().contains("reinstall"));
         // Without IBus there is nothing to report about a companion service.
         assert!(none.finding(false, true).is_none());
+    }
+
+    #[test]
+    fn watch_prints_profile_changes_and_pauses() {
+        let typed = IbusFieldActivity {
+            sequence: 1,
+            keys: 3,
+            ..IbusFieldActivity::default()
+        };
+        assert!(watch_line_due(None, &typed));
+        assert!(!watch_line_due(Some(&typed), &typed));
+        let switched = IbusFieldActivity {
+            profile: Some("work".into()),
+            ..typed.clone()
+        };
+        assert!(watch_line_due(Some(&typed), &switched));
+        // A paused field with no counted key is still shown.
+        let fresh = IbusFieldActivity {
+            sequence: 2,
+            ..IbusFieldActivity::default()
+        };
+        assert!(!watch_line_due(None, &fresh));
+        let paused = IbusFieldActivity {
+            profile_pause: Some("paused-unknown-application".into()),
+            ..fresh.clone()
+        };
+        assert!(watch_line_due(Some(&fresh), &paused));
+        assert!(!watch_line_due(Some(&paused), &paused));
     }
 
     #[test]
