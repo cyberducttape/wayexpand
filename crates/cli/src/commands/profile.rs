@@ -311,8 +311,9 @@ fn application_identity_warning(status: &str) -> Option<&'static str> {
             .lines()
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
     };
-    if field("source") == Some("control") {
-        // On the IBus route the engine picks profiles; this daemon only
+    if field("source") == Some("stdin") {
+        // The control-only companion reports `stdin` (see `RouteOverlap`):
+        // on the IBus route the engine picks profiles; this daemon only
         // types quick inserts and hotkeys.
         return Some(
             "on the IBus route the engine applies application profiles; run `wayexpand ibus status` and check `application-profiles`, since a field whose application cannot be identified pauses matching",
@@ -516,10 +517,11 @@ mod profile_tests {
             .unwrap()
             .contains("no window tracking"));
         // A status without the field is not taken as tracked.
-        assert!(application_identity_warning("source=stdin\n").is_some());
+        assert!(application_identity_warning("source=evdev\n").is_some());
         // A key that only starts with the field's name is not the field.
         assert!(application_identity_warning("window_tracker_connected_extra=true\n").is_some());
-        let ibus = "source=control\nwindow_tracker_connected=false\n";
+        // The IBus route's control-only companion reports `stdin`.
+        let ibus = "source=stdin\nwindow_tracker_connected=false\n";
         assert!(application_identity_warning(ibus)
             .unwrap()
             .contains("wayexpand ibus status"));
