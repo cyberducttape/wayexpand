@@ -76,6 +76,7 @@ pub const GNOME_SETUP_CHECKS: &[(&str, GnomeSetupCheckRule)] = &[
     ("selected", GnomeSetupCheckRule::SetupResolves),
     ("consent", GnomeSetupCheckRule::SetupResolves),
     ("engine", GnomeSetupCheckRule::SetupResolves),
+    ("daemon-identity", GnomeSetupCheckRule::SetupResolves),
     ("field-input", GnomeSetupCheckRule::SetupResolves),
     ("surrounding-text", GnomeSetupCheckRule::SetupResolves),
     ("config-generation", GnomeSetupCheckRule::MustNotFail),
@@ -953,6 +954,162 @@ pub fn ibus_package_install_for(check: &IbusCheck) -> Option<IbusPackageInstall>
         .map(|IbusRemediation::InstallPackage(install)| install)
 }
 
+/// Live ibus-daemon processes owned by this user.
+fn user_ibus_daemon_pids() -> Vec<u32> {
+    let uid = unsafe { libc::geteuid() };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let proc_dir = entry.path();
+            (fs::metadata(&proc_dir).ok()?.uid() == uid
+                && fs::read_to_string(proc_dir.join("comm")).ok()?.trim() == "ibus-daemon")
+                .then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// The daemon PIDs named by this session's IBus bus address files: the ones
+/// for `WAYLAND_DISPLAY` and for the X display number, which is where IBus
+/// clients and the `ibus` command look. Address files of other displays
+/// (old test sessions, for example) are ignored.
+fn bus_address_daemon_pids() -> Vec<u32> {
+    let Some(config_home) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    else {
+        return Vec::new();
+    };
+    let mut suffixes = Vec::new();
+    if let Some(wayland) = env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        suffixes.push(format!("-unix-{wayland}"));
+    }
+    if let Some(number) = env::var("DISPLAY").ok().and_then(|display| {
+        let number = display.rsplit(':').next()?.split('.').next()?.to_owned();
+        (!number.is_empty()).then_some(number)
+    }) {
+        suffixes.push(format!("-unix-{number}"));
+    }
+    let Ok(entries) = fs::read_dir(config_home.join("ibus/bus")) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                suffixes
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix.as_str()))
+            })
+        })
+        .filter_map(|entry| {
+            let text = fs::read_to_string(entry.path()).ok()?;
+            text.lines()
+                .find_map(|line| line.strip_prefix("IBUS_DAEMON_PID="))
+                .and_then(|pid| pid.trim().parse().ok())
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// WX-1229-01: whether the daemon the engine's connection reaches is the
+/// one this session's bus address names. GNOME can leave two daemons
+/// running (its --xim replacement starts before the first has published an
+/// address, and neither replaces the other); the desktop's input method and
+/// the engine then use one while the address file, which X11 clients and
+/// the `ibus` command read, names the other. `engine` is the live engine's
+/// (connected daemon, launcher), if it is running.
+fn daemon_identity_check(
+    engine: Option<(Option<u32>, Option<u32>)>,
+    address_pids: &[u32],
+    running_pids: &[u32],
+) -> IbusCheck {
+    const ID: &str = "daemon-identity";
+    const TITLE: &str = "The engine is connected to this session's IBus daemon";
+    const NO_KILL: &str = "log out and back in so the desktop starts a single ibus-daemon; WayExpand never stops IBus processes itself";
+    let Some((connected, launcher)) = engine else {
+        return skipped(ID, TITLE, "the engine is not running");
+    };
+    let Some(connected) = connected else {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Unknown,
+            "this engine build does not report which ibus-daemon it is connected to",
+            Some("refresh the engine with `wayexpand setup --backend ibus`".into()),
+        );
+    };
+    let others = running_pids.iter().filter(|pid| **pid != connected).count();
+    if launcher.is_some_and(|launcher| launcher != connected) {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "the engine is connected to ibus-daemon pid {connected}, but pid {} launched it; the daemon that started it may be waiting for an engine that never registered there",
+                launcher.unwrap_or_default()
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    let live_address: Vec<u32> = address_pids
+        .iter()
+        .copied()
+        .filter(|pid| running_pids.contains(pid))
+        .collect();
+    if !address_pids.is_empty() && live_address.is_empty() {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "the bus address file names ibus-daemon pid {}, which is not running (a stale address); the engine is connected to pid {connected}, and clients that read the address cannot reach it",
+                address_pids[0]
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    if let Some(named) = live_address.iter().find(|pid| **pid != connected) {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            format!(
+                "{} ibus-daemons are running: the bus address file names pid {named}, but the engine is connected to pid {connected}, which the desktop's input method uses; X11 applications and the `ibus` command reach pid {named} instead",
+                running_pids.len().max(2)
+            ),
+            Some(NO_KILL.into()),
+        );
+    }
+    let detail = if live_address.is_empty() {
+        format!("the engine is connected to ibus-daemon pid {connected}; no bus address file for this display was found")
+    } else {
+        format!("the engine is connected to ibus-daemon pid {connected}, which this session's bus address names")
+    };
+    check(
+        ID,
+        TITLE,
+        IbusCheckState::Pass,
+        if others > 0 {
+            format!("{detail}; {others} other ibus-daemon(s) of this user are running")
+        } else {
+            detail
+        },
+        None,
+    )
+}
+
 fn skipped(id: &'static str, title: &'static str, because: &str) -> IbusCheck {
     check(
         id,
@@ -1276,6 +1433,14 @@ pub fn diagnose() -> IbusChainReport {
         ),
     });
 
+    checks.push(daemon_identity_check(
+        activity
+            .as_ref()
+            .filter(|reading| reading.live)
+            .map(|reading| (reading.status.ibus_daemon_pid, reading.status.parent_pid)),
+        &bus_address_daemon_pids(),
+        &user_ibus_daemon_pids(),
+    ));
     checks.push(field_input_check(activity.as_ref()));
     checks.push(surrounding_text_check(activity.as_ref()));
     checks.push(config_generation_check(activity.as_ref()));
@@ -2352,6 +2517,51 @@ fn target_insertion_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-1229-01: the engine's own connection decides which daemon serves
+    /// keys; a stale or competing bus address is reported, never passed.
+    #[test]
+    fn daemon_identity_tells_competing_and_stale_daemons_from_a_healthy_one() {
+        // The GNOME 48 race: the address names the --xim replacement, the
+        // engine and the Shell's input method stay on the startup daemon.
+        let competing =
+            daemon_identity_check(Some((Some(13118), Some(13118))), &[13140], &[13118, 13140]);
+        assert_eq!(competing.state, IbusCheckState::Warn);
+        assert!(
+            competing.detail.contains("names pid 13140"),
+            "{}",
+            competing.detail
+        );
+        assert!(competing.detail.contains("connected to pid 13118"));
+        assert!(competing
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("never stops IBus"));
+
+        let healthy = daemon_identity_check(Some((Some(2733), Some(2733))), &[2733], &[2733]);
+        assert_eq!(healthy.state, IbusCheckState::Pass, "{}", healthy.detail);
+
+        let stale = daemon_identity_check(Some((Some(2733), Some(2733))), &[759943], &[2733]);
+        assert_eq!(stale.state, IbusCheckState::Warn);
+        assert!(stale.detail.contains("stale address"), "{}", stale.detail);
+
+        let foreign_launcher =
+            daemon_identity_check(Some((Some(13140), Some(13118))), &[13140], &[13118, 13140]);
+        assert_eq!(foreign_launcher.state, IbusCheckState::Warn);
+        assert!(foreign_launcher.detail.contains("pid 13118 launched it"));
+
+        let older_engine = daemon_identity_check(Some((None, None)), &[2733], &[2733]);
+        assert_eq!(older_engine.state, IbusCheckState::Unknown);
+
+        let not_running = daemon_identity_check(None, &[2733], &[2733]);
+        assert_eq!(not_running.state, IbusCheckState::Skip);
+
+        // A second daemon the address does not name is mentioned, not a fault.
+        let extra = daemon_identity_check(Some((Some(2733), Some(2733))), &[2733], &[2733, 4000]);
+        assert_eq!(extra.state, IbusCheckState::Pass);
+        assert!(extra.detail.contains("1 other ibus-daemon"));
+    }
 
     #[test]
     fn missing_ibus_package_command_matches_supported_distribution_families() {

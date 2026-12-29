@@ -520,10 +520,30 @@ expected_engine_executable() {
     return 1
 }
 
-# Proof that the session's own ibus-daemon (named by its address file, never
-# a desktop session's daemon) registered the private components and runs
-# the expected WayExpand engine binary as its child. Repeated after every
-# daemon restart so an installed engine cannot silently take over.
+# The engine's own record of its IBus connection: "PID DAEMON PARENT", where
+# DAEMON is the ibus-daemon its socket actually reaches (peer credentials)
+# and PARENT the process that launched it. Empty when no engine publishes.
+engine_connection() {
+    python3 -I - "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" <<'PY' 2>/dev/null
+import json, sys
+try:
+    status = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(0)
+values = [status.get(key) for key in ("pid", "ibus_daemon_pid", "parent_pid")]
+if all(isinstance(value, int) for value in values):
+    print(*values)
+PY
+}
+
+# Proof that the session's ibus-daemon registered the private components
+# and runs the expected WayExpand engine binary, checked against the daemon
+# the engine's connection actually reaches rather than the bus address file.
+# GNOME 48 can start its --xim replacement daemon before the startup daemon
+# has published its address; neither replaces the other, the address file
+# names the replacement, and the Shell's input method (and so the engine)
+# stays on the startup daemon (WX-1229-01). Repeated after every daemon
+# restart so an installed engine cannot silently take over.
 assert_engine_is_build_under_test() {
     identity_label=$1
     identity_file="$E2E_WORK/engine-identity-$identity_label.txt"
@@ -533,44 +553,45 @@ assert_engine_is_build_under_test() {
     }
     identity_tries=100
     while [ "$identity_tries" -gt 0 ]; do
-        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
+        address_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
             "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
         engines=$(ibus list-engine --name-only 2>/dev/null || true)
-        engine_exe=
-        if [ -n "$daemon_pid" ]; then
-            for child in $(pgrep -P "$daemon_pid" 2>/dev/null || true); do
-                child_exe=$(readlink -f "/proc/$child/exe" 2>/dev/null || true)
-                if [ "$child_exe" = "$expected_exe" ]; then
-                    engine_exe=$child_exe
-                    break
-                fi
-            done
+        engine_pid= daemon_pid= parent_pid= engine_exe=
+        # shellcheck disable=SC2046 # three whitespace-separated integers
+        set -- $(engine_connection)
+        if [ "$#" -eq 3 ]; then
+            engine_pid=$1 daemon_pid=$2 parent_pid=$3
+            engine_exe=$(readlink -f "/proc/$engine_pid/exe" 2>/dev/null || true)
         fi
         if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
             && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
-            && [ -n "$engine_exe" ]; then
-            printf 'daemon=%s engine=%s\n' "$daemon_pid" "$engine_exe" >"$identity_file"
-            log "pass $identity_label daemon $daemon_pid runs $engine_exe"
+            && [ -n "$engine_exe" ] && [ "$engine_exe" = "$expected_exe" ] \
+            && [ "$parent_pid" = "$daemon_pid" ] \
+            && [ "$(cat "/proc/$daemon_pid/comm" 2>/dev/null)" = ibus-daemon ]; then
+            printf 'daemon=%s engine=%s engine_pid=%s address_file_daemon=%s\n' \
+                "$daemon_pid" "$engine_exe" "$engine_pid" "${address_pid:-none}" >"$identity_file"
+            log "pass $identity_label daemon $daemon_pid runs $engine_exe (pid $engine_pid) on its own connection"
+            if [ -n "$address_pid" ] && [ "$address_pid" != "$daemon_pid" ]; then
+                log "note $identity_label competing ibus-daemons: the address file names $address_pid, keys reach WayExpand through $daemon_pid"
+            fi
             return 0
         fi
         identity_tries=$((identity_tries - 1))
         sleep 0.1
     done
     {
-        printf 'expected engine: %s\ndaemon pid: %s\nengines:\n%s\nchildren:\n' \
-            "$expected_exe" "${daemon_pid:-none}" "$engines"
-        for child in $(pgrep -P "${daemon_pid:-0}" 2>/dev/null || true); do
-            printf '%s %s\n' "$child" "$(readlink -f "/proc/$child/exe" 2>/dev/null || true)"
-        done
-        # Whether the engine exited or runs under another daemon than the
-        # one the bus address file names.
+        printf 'expected engine: %s\naddress file daemon: %s\n' \
+            "$expected_exe" "${address_pid:-none}"
+        printf 'engine connection (pid daemon parent): %s\nengine executable: %s\n' \
+            "$(engine_connection)" "${engine_exe:-none}"
+        printf 'engines:\n%s\n' "$engines"
         printf 'ibus daemons and engines (pid ppid start args):\n'
         ps -u "$(id -u)" -o pid=,ppid=,lstart=,args= 2>/dev/null |
             grep -E 'ibus-daemon|wayexpand-ibus' | grep -v grep || true
         printf 'bus address files:\n'
         grep -H 'IBUS_DAEMON_PID=' "$XDG_CONFIG_HOME/ibus/bus/"* 2>/dev/null || true
     } >"$identity_file"
-    log "fail $identity_label the session IBus daemon is not running the expected WayExpand engine and private components"
+    log "fail $identity_label no live WayExpand engine from this build is connected to the ibus-daemon that launched it, with the private components registered"
     cat "$identity_file"
     exit 1
 }
@@ -750,19 +771,16 @@ engine_counted_keys_since() {
     return 1
 }
 
-# The PID of the WayExpand engine process the session's ibus-daemon runs.
+# The PID of the WayExpand engine process of this build, as the engine
+# records it with the ibus-daemon its connection reaches; the engine must be
+# connected to the daemon that launched it.
 wayexpand_engine_pid() {
-    engine_daemon=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
-        "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
     engine_expected=$(expected_engine_executable) || return 1
-    [ -n "$engine_daemon" ] || return 1
-    for engine_child in $(pgrep -P "$engine_daemon" 2>/dev/null || true); do
-        if [ "$(readlink -f "/proc/$engine_child/exe" 2>/dev/null)" = "$engine_expected" ]; then
-            printf '%s' "$engine_child"
-            return 0
-        fi
-    done
-    return 1
+    # shellcheck disable=SC2046 # three whitespace-separated integers
+    set -- $(engine_connection)
+    [ "$#" -eq 3 ] && [ "$2" = "$3" ] || return 1
+    [ "$(readlink -f "/proc/$1/exe" 2>/dev/null)" = "$engine_expected" ] || return 1
+    printf '%s' "$1"
 }
 
 # Restart the session's ibus-daemon with "ibus restart", then wait until a new

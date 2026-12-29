@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The IBus engine now records which ibus-daemon its connection actually
+  reaches (`ibus_daemon_pid`, from the socket's peer credentials) and
+  which process launched it (`parent_pid`) in its status file, and
+  `wayexpand ibus status` reports a new `daemon-identity` check that tells
+  competing daemons, stale bus addresses, and an engine connected to a
+  daemon other than its launcher apart. GNOME 48 can leave two
+  ibus-daemons running after a Shell restart with the address file naming
+  the one that does not serve the desktop's input method; the GNOME
+  acceptance harness now verifies the engine against the daemon it is
+  actually connected to instead of the address file, and logs competing
+  daemons explicitly (WX-1229-01). WayExpand never stops IBus processes
+  itself.
 - A hotkey that adds Shift to a digit or punctuation key, such as
   `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
   `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when

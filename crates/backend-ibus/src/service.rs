@@ -1706,6 +1706,12 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     *connection_slot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(connection.clone());
+    // Which daemon this connection actually reaches; the address file can
+    // name a different one when two daemons run (WX-1229-01).
+    let ibus_daemon_pid = zbus::block_on(connection.inner().peer_creds())
+        .ok()
+        .and_then(|credentials| credentials.process_id());
+    telemetry.set_ibus_connection(ibus_daemon_pid, Some(std::os::unix::process::parent_id()));
     connection.request_name(BUS_NAME)?;
     watch_ibus_connection(&connection);
     Ok(())
