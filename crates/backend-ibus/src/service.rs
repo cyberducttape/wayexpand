@@ -1,4 +1,5 @@
 use super::{
+    profiles::ProfileRouting,
     telemetry::{self, ConfigWatcherState, IbusTelemetry, ReloadOutcome},
     IbusAction, IbusEngineAdapter,
 };
@@ -221,6 +222,7 @@ struct Factory {
     /// Content-free activity shared by every engine of this process.
     telemetry: Option<Arc<IbusTelemetry>>,
     gnome_focus: Arc<Mutex<Option<WindowContext>>>,
+    profiles: ProfileRouting,
 }
 
 type Instances = Arc<Mutex<HashMap<OwnedObjectPath, EngineInstance>>>;
@@ -310,6 +312,7 @@ impl Factory {
             instances: Arc::clone(&self.instances),
             telemetry: self.telemetry.clone(),
             gnome_focus: Arc::clone(&self.gnome_focus),
+            profiles: self.profiles.clone(),
         };
         let connection = self
             .connection
@@ -481,7 +484,11 @@ fn publish_config_generation(
     }
 
     for (instance, adapter) in instances.values().zip(adapters.iter_mut()) {
-        adapter.replace_validated_config(Arc::clone(&validated));
+        // A context serving an application profile keeps its profile's
+        // library; the profile loader keeps that current.
+        if adapter.active_profile().is_none() {
+            adapter.replace_validated_config(Arc::clone(&validated));
+        }
         instance
             .config_generation
             .store(generation, Ordering::Release);
@@ -512,13 +519,13 @@ const FLEET_CONSISTENCY_ATTEMPTS: usize = 3;
 
 /// The configuration the engine serves, the fleet-source signature it was
 /// built from (zero without layers), and a content-free error summary.
-type EffectiveConfig = Result<(Arc<ValidatedConfig>, u64), String>;
+pub(crate) type EffectiveConfig = Result<(Arc<ValidatedConfig>, u64), String>;
 
 /// Build the served configuration: the primary file, with the standard snippet
 /// layers merged on top when `fleet` is set, then administrator policy. A
 /// layer that changes during the merge is retried rather than served as a
 /// mixed snapshot.
-fn build_effective_config(
+pub(crate) fn build_effective_config(
     snapshot: &ConfigSnapshot,
     fleet: bool,
     policy: &OrganizationPolicy,
@@ -568,6 +575,7 @@ struct EngineObject {
     instances: Arc<Mutex<HashMap<OwnedObjectPath, EngineInstance>>>,
     telemetry: Option<Arc<IbusTelemetry>>,
     gnome_focus: Arc<Mutex<Option<WindowContext>>>,
+    profiles: ProfileRouting,
 }
 
 impl EngineObject {
@@ -1165,10 +1173,16 @@ impl OrderedEngineProperties {
 #[interface(name = "org.freedesktop.IBus.Engine", spawn = false)]
 impl EngineObject {
     async fn process_key_event(&self, keyval: u32, keycode: u32, state: u32) -> bool {
+        // Revalidate focus and choose this context's application library
+        // before the key reaches a matcher.
+        let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
+        if !self.profiles.apply(&self.adapter, |adapter| {
+            adapter.update_gnome_focus(focus.as_ref())
+        }) {
+            return false;
+        }
         let result = match self.adapter.lock() {
             Ok(mut adapter) => {
-                let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
-                adapter.update_gnome_focus(focus.as_ref());
                 let result = adapter.process_key_event(keyval, keycode, state);
                 if !result.actions.is_empty() {
                     // The signals below are emitted after this lock is
@@ -1199,11 +1213,12 @@ impl EngineObject {
     }
 
     async fn focus_in(&self) {
-        if let Ok(mut adapter) = self.adapter.lock() {
-            adapter.focus_in_for_context(Some(self.path.as_str()));
-            let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
+        let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
+        let path = self.path.as_str();
+        self.profiles.apply(&self.adapter, |adapter| {
+            adapter.focus_in_for_context(Some(path));
             adapter.bind_gnome_focus(focus.as_ref());
-        }
+        });
         self.require_surrounding_text().await;
     }
     fn focus_out(&self) {
@@ -1468,6 +1483,15 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     // authenticated compositor focus source. Probe the actual bridge rather
     // than enabling tracking from a desktop-name heuristic.
     spawn_session_focus_tracker(Arc::clone(&gnome_focus))?;
+    let profile_routing = ProfileRouting::new(Arc::clone(&factory_config));
+    super::profiles::start_profile_loader(
+        &profile_routing,
+        path.clone(),
+        fleet,
+        Arc::clone(&policy),
+        Arc::clone(&telemetry),
+    )
+    .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     let (completion_sender, completion_receiver) = mpsc::channel();
     let factory = Factory {
         connection: Arc::clone(&connection_slot),
@@ -1480,6 +1504,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         completions: completion_sender,
         telemetry: Some(Arc::clone(&telemetry)),
         gnome_focus,
+        profiles: profile_routing,
     };
     let pump_instances = Arc::clone(&instances);
     let pump_connection = Arc::clone(&connection_slot);
@@ -2044,6 +2069,7 @@ mod tests {
             completions: mpsc::channel().0,
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
+            profiles: ProfileRouting::default(),
         };
         assert!(matches!(
             zbus::block_on(factory.create_engine_with_owner("not-wayexpand", None)),
@@ -2086,6 +2112,7 @@ mod tests {
             completions: mpsc::channel().0,
             telemetry: Some(Arc::clone(&telemetry)),
             gnome_focus: Arc::new(Mutex::new(None)),
+            profiles: ProfileRouting::default(),
         };
 
         let error = zbus::block_on(factory.create_engine_with_owner("wayexpand", None))
@@ -2156,6 +2183,7 @@ mod tests {
             instances: Arc::clone(&instances),
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
+            profiles: ProfileRouting::default(),
         };
 
         assert!(zbus::block_on(engine.destroy()).is_err());
@@ -2176,6 +2204,7 @@ mod tests {
             instances: Arc::new(Mutex::new(HashMap::new())),
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
+            profiles: ProfileRouting::default(),
         };
         let properties = OrderedEngineProperties {
             adapter: Arc::clone(&engine.adapter),
@@ -2243,6 +2272,7 @@ replacement = "signature"
             instances: Arc::new(Mutex::new(HashMap::new())),
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
+            profiles: ProfileRouting::default(),
         };
 
         // Ordinary key output fails because there is no live D-Bus transport.
@@ -2391,6 +2421,7 @@ replacement = "signature"
         instances: Instances,
         telemetry: Arc<IbusTelemetry>,
         connection_slot: Arc<Mutex<Option<Connection>>>,
+        profiles: ProfileRouting,
         completion_pump: Option<std::thread::JoinHandle<()>>,
         message_reader: Option<std::thread::JoinHandle<()>>,
     }
@@ -2424,11 +2455,13 @@ replacement = "signature"
             let telemetry = Arc::new(IbusTelemetry::new());
             let (completion_sender, completion_receiver) = mpsc::channel();
             let gnome_focus = Arc::new(Mutex::new(None));
+            let validated_config = Arc::new(Mutex::new(
+                validate_config_for_policy(&config, &policy).unwrap(),
+            ));
+            let profiles = ProfileRouting::new(Arc::clone(&validated_config));
             let factory = Factory {
                 connection: Arc::clone(&connection_slot),
-                validated_config: Arc::new(Mutex::new(
-                    validate_config_for_policy(&config, &policy).unwrap(),
-                )),
+                validated_config,
                 config_generation: Arc::new(AtomicU64::new(1)),
                 evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
                     AtomicU64::new(1),
@@ -2439,6 +2472,7 @@ replacement = "signature"
                 completions: completion_sender,
                 telemetry: Some(Arc::clone(&telemetry)),
                 gnome_focus: Arc::clone(&gnome_focus),
+                profiles: profiles.clone(),
             };
             let (server_stream, client_stream) = std::os::unix::net::UnixStream::pair().unwrap();
             let server = std::thread::spawn(move || {
@@ -2503,6 +2537,7 @@ replacement = "signature"
                 instances,
                 telemetry,
                 connection_slot,
+                profiles,
                 completion_pump: Some(completion_pump),
                 message_reader: Some(message_reader),
             }
@@ -2745,6 +2780,122 @@ replacement = "signature"
             adapter.engine().form_replacement_guarantee(),
             ReplacementGuarantee::VerifiedSurroundingText
         );
+    }
+
+    /// WX-1229-02: each IBus context serves its focused application's
+    /// profile. The same trigger expands from the assigned profile, from
+    /// the primary library for an unassigned application, and not at all
+    /// for an unknown application or an unavailable profile.
+    #[test]
+    fn ibus_contexts_serve_the_profile_assigned_to_their_application() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n",
+        );
+        let work: Config = toml::from_str(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'work'\n",
+        )
+        .unwrap();
+        let work = validate_config_for_policy(&work, &OrganizationPolicy::default()).unwrap();
+        *harness.profiles.libraries.lock().unwrap() =
+            Arc::new(crate::profiles::ProfileLibraries::for_tests(
+                &[
+                    ("org.example.work", "work"),
+                    ("org.example.broken", "broken"),
+                ],
+                &[("work", Some(work)), ("broken", None)],
+            ));
+        let window = |app: Option<&str>, instance: &str| WindowContext {
+            app_id: app.map(str::to_owned),
+            title: None,
+            instance_id: Some(instance.into()),
+        };
+        let expand = |engine: &OwnedObjectPath| {
+            let handled: Vec<bool> = [(';', ""), ('o', ";"), ('k', ";o")]
+                .into_iter()
+                .map(|(key, before)| harness.key_on(engine, key, before))
+                .collect();
+            (handled, harness.commits(Duration::from_millis(150)))
+        };
+        let profile_of = |engine: &OwnedObjectPath| {
+            let instances = harness.instances.lock().unwrap();
+            let adapter = instances[engine].adapter.lock().unwrap();
+            (
+                adapter.active_profile().map(str::to_owned),
+                adapter.profile_pause(),
+            )
+        };
+
+        *harness.gnome_focus.lock().unwrap() = Some(window(Some("org.example.work"), "w1"));
+        harness.focus_text_field();
+        let (_, commits) = expand(&harness.engine);
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("work"),
+            "{commits:?}"
+        );
+        assert_eq!(profile_of(&harness.engine), (Some("work".into()), None));
+
+        // Another application in a second context gets the primary library
+        // while the first context keeps its profile.
+        let mail = harness.create_engine();
+        harness.call_on(&harness.engine, "FocusOut", &());
+        *harness.gnome_focus.lock().unwrap() = Some(window(Some("org.example.mail"), "w2"));
+        harness.focus_text_field_on(&mail);
+        let (_, commits) = expand(&mail);
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("home"),
+            "{commits:?}"
+        );
+        assert_eq!(profile_of(&mail), (None, None));
+        assert_eq!(profile_of(&harness.engine).0.as_deref(), Some("work"));
+
+        // Switching the same context to the work application switches its
+        // library; the next trigger uses the work profile.
+        harness.call_on(&mail, "FocusOut", &());
+        *harness.gnome_focus.lock().unwrap() = Some(window(Some("org.example.work"), "w3"));
+        harness.focus_text_field_on(&mail);
+        let (_, commits) = expand(&mail);
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("work"),
+            "{commits:?}"
+        );
+
+        // Unknown application and unavailable profile: keys pass through.
+        for (focus, reason) in [
+            (None, crate::ProfilePause::UnknownApplication),
+            (
+                Some(window(Some("org.example.broken"), "w4")),
+                crate::ProfilePause::ProfileUnavailable,
+            ),
+            (
+                Some(window(None, "w5")),
+                crate::ProfilePause::UnknownApplication,
+            ),
+        ] {
+            harness.call_on(&mail, "FocusOut", &());
+            *harness.gnome_focus.lock().unwrap() = focus;
+            harness.focus_text_field_on(&mail);
+            let (handled, commits) = expand(&mail);
+            assert_eq!(handled, [false, false, false], "{reason:?}");
+            assert!(commits.is_empty(), "{reason:?}: {commits:?}");
+            assert_eq!(profile_of(&mail).1, Some(reason));
+        }
+
+        // Back to an unassigned application: the primary library resumes.
+        harness.call_on(&mail, "FocusOut", &());
+        *harness.gnome_focus.lock().unwrap() = Some(window(Some("org.example.mail"), "w6"));
+        harness.focus_text_field_on(&mail);
+        let (_, commits) = expand(&mail);
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("home"),
+            "{commits:?}"
+        );
+        assert_eq!(profile_of(&mail), (None, None));
     }
 
     #[test]

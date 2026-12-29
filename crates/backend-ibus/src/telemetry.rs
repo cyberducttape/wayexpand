@@ -137,6 +137,34 @@ pub struct IbusFieldActivity {
     pub refusals: IbusRefusalCounts,
     pub last_refusal: Option<IbusRefusal>,
     pub output_failures: u64,
+    /// The application profile this field's matcher served (`None`: the
+    /// primary library). Profile names are user-chosen labels, never
+    /// snippet content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Set while application-profile selection paused matching in this
+    /// field: `paused-unknown-application` or `paused-profile-unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_pause: Option<String>,
+}
+
+/// Application-profile libraries the engine serves (WX-1229-02).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IbusProfileStatus {
+    /// Applications with an assigned profile.
+    pub assigned_applications: usize,
+    /// Assigned profiles whose library loaded and validated.
+    pub profiles_loaded: usize,
+    /// Assigned profiles whose library could not be served; contexts of
+    /// their applications pause matching.
+    pub profiles_failed: usize,
+    /// Content-free reason the assignment file was rejected, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments_error: Option<String>,
+    /// No valid assignment file has been read, so every field pauses
+    /// rather than guess which library an application should get.
+    #[serde(default)]
+    pub assignments_unavailable: bool,
 }
 
 impl IbusFieldActivity {
@@ -224,6 +252,9 @@ pub struct IbusStatus {
     /// other than the one that started it.
     #[serde(default)]
     pub parent_pid: Option<u32>,
+    /// Application-profile libraries; absent in status from older engines.
+    #[serde(default)]
+    pub application_profiles: Option<IbusProfileStatus>,
     pub started_unix: u64,
     pub updated_unix: u64,
     /// Whether this engine build publishes generation handoff diagnostics.
@@ -343,6 +374,7 @@ impl IbusTelemetry {
                     build_version: Some(env!("WAYEXPAND_BUILD_VERSION").to_owned()),
                     ibus_daemon_pid: None,
                     parent_pid: None,
+                    application_profiles: None,
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,
@@ -544,6 +576,37 @@ impl IbusTelemetry {
             });
         });
         sequence
+    }
+
+    /// Record the library a field's matcher serves, when it changed.
+    pub fn field_profile(&self, field: Option<u64>, profile: Option<&str>, pause: Option<&str>) {
+        let Some(sequence) = field else {
+            return;
+        };
+        let unchanged = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state
+                .fields
+                .iter()
+                .rev()
+                .find(|field| field.sequence == sequence)
+                .is_none_or(|field| {
+                    field.profile.as_deref() == profile && field.profile_pause.as_deref() == pause
+                })
+        };
+        if !unchanged {
+            self.update_field(field, |field| {
+                field.profile = profile.map(str::to_owned);
+                field.profile_pause = pause.map(str::to_owned);
+            });
+        }
+    }
+
+    pub fn set_application_profiles(&self, profiles: IbusProfileStatus) {
+        self.update(|state| state.status.application_profiles = Some(profiles));
     }
 
     pub fn focus_out(&self, field: Option<u64>) {

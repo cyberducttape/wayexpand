@@ -149,7 +149,10 @@ pub use policy::{
     validate_organization_policy_file, MAX_ORGANIZATION_POLICY_BYTES, ORGANIZATION_POLICY_DIR,
     ORGANIZATION_POLICY_PATH,
 };
-pub use profiles::{ProfileAssignments, ProfileAssignmentsError};
+pub use profiles::{
+    is_profile_library_path, profile_assignments_path, profile_library_path, profile_root,
+    ProfileAssignments, ProfileAssignmentsError, ProfileSelection,
+};
 pub use session_context::SessionContextReport;
 pub use setup_resume::{
     clear_gnome_ibus_setup_resume, finish_setup_autostart_installed_for,

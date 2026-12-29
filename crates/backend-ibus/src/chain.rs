@@ -77,6 +77,7 @@ pub const GNOME_SETUP_CHECKS: &[(&str, GnomeSetupCheckRule)] = &[
     ("consent", GnomeSetupCheckRule::SetupResolves),
     ("engine", GnomeSetupCheckRule::SetupResolves),
     ("daemon-identity", GnomeSetupCheckRule::SetupResolves),
+    ("application-profiles", GnomeSetupCheckRule::SetupResolves),
     ("field-input", GnomeSetupCheckRule::SetupResolves),
     ("surrounding-text", GnomeSetupCheckRule::SetupResolves),
     ("config-generation", GnomeSetupCheckRule::MustNotFail),
@@ -299,6 +300,7 @@ impl IbusChainReport {
             "selected",
             "engine",
             "config-generation",
+            "application-profiles",
             "gnome-source-active",
             "field-input",
             "surrounding-text",
@@ -954,6 +956,83 @@ pub fn ibus_package_install_for(check: &IbusCheck) -> Option<IbusPackageInstall>
         .map(|IbusRemediation::InstallPackage(install)| install)
 }
 
+/// WX-1229-02: whether each application gets the profile assigned to it.
+/// Profile names and application IDs are not reported.
+fn application_profiles_check(live: Option<&IbusStatusReading>) -> IbusCheck {
+    const ID: &str = "application-profiles";
+    const TITLE: &str = "Applications get their assigned snippet profiles";
+    let Some(reading) = live else {
+        return skipped(ID, TITLE, "the engine is not running");
+    };
+    let Some(profiles) = reading.status.application_profiles.as_ref() else {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Unknown,
+            "this engine build does not apply application profiles; assigned applications get the primary library",
+            Some("refresh the engine with `wayexpand setup --backend ibus`".into()),
+        );
+    };
+    if let Some(error) = &profiles.assignments_error {
+        let kept = !profiles.assignments_unavailable;
+        return check(
+            ID,
+            TITLE,
+            if kept { IbusCheckState::Warn } else { IbusCheckState::Fail },
+            if kept {
+                format!("the profile assignment file was rejected ({error}); the last valid assignments stay in use")
+            } else {
+                format!("the profile assignment file was rejected ({error}); no field expands until it is fixed")
+            },
+            Some("fix it with `wayexpand profile assign-app` / `unassign-app`, or remove profiles/applications.toml".into()),
+        );
+    }
+    if profiles.assigned_applications == 0 {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Pass,
+            "no application has an assigned profile; every field uses the primary library",
+            None,
+        );
+    }
+    if profiles.profiles_failed > 0 {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Fail,
+            format!(
+                "{} assigned profile(s) could not be loaded; their applications do not expand until fixed",
+                profiles.profiles_failed
+            ),
+            Some("run `wayexpand profile list`, then fix or reassign the broken profile".into()),
+        );
+    }
+    let unknown =
+        reading.status.recent_fields.last().is_some_and(|field| {
+            field.profile_pause.as_deref() == Some("paused-unknown-application")
+        });
+    if unknown {
+        return check(
+            ID,
+            TITLE,
+            IbusCheckState::Warn,
+            "profiles are assigned, but the latest field's application could not be identified, so matching paused there; automatic application-profile selection needs this desktop's window tracking",
+            Some("run `wayexpand doctor` to check window tracking".into()),
+        );
+    }
+    check(
+        ID,
+        TITLE,
+        IbusCheckState::Pass,
+        format!(
+            "{} application(s) assigned; {} profile(s) loaded and served to their applications",
+            profiles.assigned_applications, profiles.profiles_loaded
+        ),
+        None,
+    )
+}
+
 /// Live ibus-daemon processes owned by this user.
 fn user_ibus_daemon_pids() -> Vec<u32> {
     let uid = unsafe { libc::geteuid() };
@@ -1440,6 +1519,9 @@ pub fn diagnose() -> IbusChainReport {
             .map(|reading| (reading.status.ibus_daemon_pid, reading.status.parent_pid)),
         &bus_address_daemon_pids(),
         &user_ibus_daemon_pids(),
+    ));
+    checks.push(application_profiles_check(
+        activity.as_ref().filter(|reading| reading.live),
     ));
     checks.push(field_input_check(activity.as_ref()));
     checks.push(surrounding_text_check(activity.as_ref()));
@@ -3019,6 +3101,57 @@ mod tests {
             Some(("xkb", "de")),
         );
         assert_eq!(active.state, IbusCheckState::Warn);
+    }
+
+    /// WX-1229-02: the profile check reports what the matcher actually
+    /// serves, without profile names or application IDs.
+    #[test]
+    fn application_profile_check_reports_served_profiles_and_pauses() {
+        use crate::telemetry::IbusProfileStatus;
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let reading = |profiles: Option<IbusProfileStatus>| {
+            let mut status = telemetry.snapshot();
+            status.application_profiles = profiles;
+            IbusStatusReading { status, live: true }
+        };
+        let profiles = |assigned, loaded, failed| IbusProfileStatus {
+            assigned_applications: assigned,
+            profiles_loaded: loaded,
+            profiles_failed: failed,
+            ..IbusProfileStatus::default()
+        };
+        let state = |reading: &IbusStatusReading| application_profiles_check(Some(reading)).state;
+
+        assert_eq!(state(&reading(None)), IbusCheckState::Unknown);
+        assert_eq!(
+            state(&reading(Some(profiles(0, 0, 0)))),
+            IbusCheckState::Pass
+        );
+        assert_eq!(
+            state(&reading(Some(profiles(2, 1, 0)))),
+            IbusCheckState::Pass
+        );
+        let broken = application_profiles_check(Some(&reading(Some(profiles(2, 1, 1)))));
+        assert_eq!(broken.state, IbusCheckState::Fail);
+        assert!(broken.detail.contains("1 assigned profile"));
+        let mut rejected = profiles(0, 0, 0);
+        rejected.assignments_error = Some("profile assignments are invalid".into());
+        rejected.assignments_unavailable = true;
+        assert_eq!(
+            state(&reading(Some(rejected.clone()))),
+            IbusCheckState::Fail
+        );
+        rejected.assignments_unavailable = false;
+        assert_eq!(state(&reading(Some(rejected))), IbusCheckState::Warn);
+
+        // The latest field paused because its application was unknown.
+        let field = telemetry.focus_in(None);
+        telemetry.field_profile(Some(field), None, Some("paused-unknown-application"));
+        let unknown = application_profiles_check(Some(&reading(Some(profiles(1, 1, 0)))));
+        assert_eq!(unknown.state, IbusCheckState::Warn);
+        assert!(unknown.detail.contains("could not be identified"));
+
+        assert_eq!(application_profiles_check(None).state, IbusCheckState::Skip);
     }
 
     #[test]

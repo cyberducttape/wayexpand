@@ -77,6 +77,17 @@ to load although only one of them could ever fire; it is now rejected with
 `duplicate hotkey in entries N and M`. Run `wayexpand validate` before
 upgrading and remove the binding you do not use.
 
+### Application profile assignments (next release)
+
+If you use `wayexpand profile assign-app`, the IBus engine now applies those
+assignments too, so fields in an assigned application expand from that
+profile instead of the base library. Both the daemon and IBus now pause
+matching while the focused application cannot be identified, instead of
+using the base library. If expansion stops in a window after upgrading, run
+`wayexpand ibus status` (IBus) or `wayexpand doctor` (window tracking); with
+no assignments nothing changes. Refresh the IBus engine after upgrading
+(`wayexpand setup --backend ibus`) so it runs the new build.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable

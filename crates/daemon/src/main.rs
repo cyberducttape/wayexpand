@@ -506,11 +506,7 @@ fn main() -> Result<()> {
     }
     // Validated before any capture or output backend starts, so an invalid
     // file cannot fail startup with a backend already running.
-    let profile_assignments_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("profiles")
-        .join("applications.toml");
+    let profile_assignments_path = wayexpand_core::profile_assignments_path(&path);
     let profile_assignments =
         wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
             .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;

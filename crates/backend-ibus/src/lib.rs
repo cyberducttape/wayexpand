@@ -141,6 +141,7 @@ pub use availability::{
 };
 pub mod chain;
 pub mod gnome_input_sources;
+mod profiles;
 pub mod restart;
 pub mod telemetry;
 pub use telemetry::{
@@ -267,6 +268,47 @@ pub struct IbusEngineAdapter {
     /// Set while processing a key when terminal preedit already decided
     /// what happens to `held`.
     held_settled: bool,
+    /// The validated library this context's matcher was built from, when
+    /// the service supplied one; identity decides whether a profile choice
+    /// needs a rebuild.
+    served: Option<Arc<ValidatedConfig>>,
+    /// The application profile this context serves; `None` is the primary
+    /// library.
+    active_profile: Option<String>,
+    /// Matching is paused because the focused application's library cannot
+    /// be chosen or loaded (WX-1229-02).
+    profile_pause: Option<ProfilePause>,
+}
+
+/// The library an input context must serve for its focused application,
+/// as decided by the service.
+#[derive(Clone)]
+pub(crate) enum ProfileChoice {
+    /// Serve this library; `profile` is `None` for the primary library.
+    Library {
+        profile: Option<String>,
+        validated: Arc<ValidatedConfig>,
+    },
+    /// Pause matching: no library may be served.
+    Pause(ProfilePause),
+}
+
+/// Why application-profile selection paused an input context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilePause {
+    /// Assignments exist but the focused application is not known.
+    UnknownApplication,
+    /// The assigned profile, or the assignment file, could not be loaded.
+    ProfileUnavailable,
+}
+
+impl ProfilePause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownApplication => "paused-unknown-application",
+            Self::ProfileUnavailable => "paused-profile-unavailable",
+        }
+    }
 }
 
 /// An emitted IBus signal sequence is not confirmation that the target
@@ -310,7 +352,65 @@ impl IbusEngineAdapter {
         validated: Arc<ValidatedConfig>,
         policy: OrganizationPolicy,
     ) -> Self {
-        Self::build(ExpansionEngine::from_validated(validated), policy)
+        let mut adapter = Self::build(
+            ExpansionEngine::from_validated(Arc::clone(&validated)),
+            policy,
+        );
+        adapter.served = Some(validated);
+        adapter
+    }
+
+    /// The authenticated application ID this context's matcher currently
+    /// sees, or `None` when focus identity is unknown.
+    pub(crate) fn focused_app_id(&self) -> Option<&str> {
+        self.engine
+            .current_window()
+            .and_then(|window| window.app_id.as_deref())
+    }
+
+    /// The application profile this context serves (`None`: primary).
+    pub fn active_profile(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+
+    /// Why matching is paused for application-profile selection, if it is.
+    pub fn profile_pause(&self) -> Option<ProfilePause> {
+        self.profile_pause
+    }
+
+    /// Serve the library chosen for the focused application, or pause.
+    /// A new library builds a fresh matcher, so typed text and any pending
+    /// asynchronous result of the previous library are dropped and cannot
+    /// complete under the new application's profile.
+    pub(crate) fn apply_profile_choice(&mut self, choice: ProfileChoice) {
+        match choice {
+            ProfileChoice::Pause(reason) => {
+                if self.profile_pause.is_none() {
+                    self.engine.process(InputEvent::PauseChanged(true));
+                }
+                self.profile_pause = Some(reason);
+            }
+            ProfileChoice::Library { profile, validated } => {
+                let same = self
+                    .served
+                    .as_ref()
+                    .is_some_and(|served| Arc::ptr_eq(served, &validated));
+                if !same {
+                    self.replace_validated_config(validated);
+                }
+                self.active_profile = profile;
+                if self.profile_pause.take().is_some() {
+                    self.engine.process(InputEvent::PauseChanged(false));
+                }
+            }
+        }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.field_profile(
+                self.field,
+                self.active_profile.as_deref(),
+                self.profile_pause.map(ProfilePause::as_str),
+            );
+        }
     }
 
     pub(crate) fn set_evdev_fallback_readiness(&mut self, readiness: Arc<EvdevFallbackReadiness>) {
@@ -371,6 +471,9 @@ impl IbusEngineAdapter {
             evdev_fallback_ready: None,
             held: String::new(),
             held_settled: false,
+            served: None,
+            active_profile: None,
+            profile_pause: None,
         }
     }
 
@@ -679,6 +782,7 @@ impl IbusEngineAdapter {
         }
         policy::apply_to_engine(&mut engine, &self.policy);
         self.engine = engine;
+        self.served = None;
         self.refresh_surrounding_window();
         // The field may stay focused across the reload and type no key that
         // refreshes it: record the reloaded terminal setting now.
@@ -690,6 +794,7 @@ impl IbusEngineAdapter {
     /// This avoids revalidating policy and rebuilding the trigger trie once
     /// for every input context during a reload.
     pub fn replace_validated_config(&mut self, validated: Arc<ValidatedConfig>) {
+        self.served = Some(Arc::clone(&validated));
         let mut engine = ExpansionEngine::from_validated(validated);
         configure_ibus_command_cache(&mut engine);
         policy::apply_to_engine(&mut engine, &self.policy);

@@ -6,7 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -173,6 +173,78 @@ impl ProfileAssignments {
             .map_err(ProfileAssignmentsError::Write)?;
         Ok(())
     }
+}
+
+/// Which library a focused application should be served from. One decision
+/// shared by every matcher (the daemon and each IBus input context), so the
+/// same focus never selects different libraries in different components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileSelection<'a> {
+    /// The primary library: no assignments exist, or the focused
+    /// application has none.
+    Base,
+    /// The application is assigned to this profile.
+    Assigned(&'a str),
+    /// Assignments exist but the focused application is not known, so the
+    /// right library cannot be chosen. Matching must pause rather than guess
+    /// (an assigned application must never get the primary library).
+    UnknownApplication,
+}
+
+impl ProfileAssignments {
+    /// Decide the library for the focused application. `app_id` must come
+    /// from authenticated focus (never a window title).
+    pub fn select(&self, app_id: Option<&str>) -> ProfileSelection<'_> {
+        if self.applications.is_empty() {
+            return ProfileSelection::Base;
+        }
+        match app_id {
+            None => ProfileSelection::UnknownApplication,
+            Some(app_id) => self
+                .profile_for_app(Some(app_id))
+                .map_or(ProfileSelection::Base, ProfileSelection::Assigned),
+        }
+    }
+}
+
+/// The private directory holding profiles beside a primary library.
+pub fn profile_root(primary: &Path) -> PathBuf {
+    primary
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+}
+
+/// The application-to-profile assignment file for a primary library.
+pub fn profile_assignments_path(primary: &Path) -> PathBuf {
+    profile_root(primary).join("applications.toml")
+}
+
+/// The library a profile is served from: the primary library itself, or
+/// `profiles/<name>.toml` beside it.
+pub fn profile_library_path(primary: &Path, profile: Option<&str>) -> PathBuf {
+    match profile {
+        None => primary.to_path_buf(),
+        Some(name) => profile_root(primary).join(format!("{name}.toml")),
+    }
+}
+
+/// Whether `active` already equals `profile_library_path(primary, profile)`,
+/// decided component by component so a per-event check never allocates.
+pub fn is_profile_library_path(active: &Path, primary: &Path, profile: Option<&str>) -> bool {
+    let Some(name) = profile else {
+        return active == primary;
+    };
+    let directory = active.parent();
+    active
+        .extension()
+        .is_some_and(|extension| extension == "toml")
+        && active.file_stem().is_some_and(|stem| stem == name)
+        && directory
+            .and_then(Path::file_name)
+            .is_some_and(|directory| directory == "profiles")
+        && directory.and_then(Path::parent)
+            == Some(primary.parent().unwrap_or_else(|| Path::new(".")))
 }
 
 fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {

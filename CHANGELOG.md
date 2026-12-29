@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The IBus engine now applies application profile assignments
+  (`wayexpand profile assign-app`): each input field serves the profile
+  assigned to its application, using the desktop's authenticated window
+  identity, with the same snippet layers and organization policy as the
+  base library. Previously an assignment was saved but IBus kept expanding
+  from the base library. While assignments exist, a field (or, for the
+  daemon, a focus) whose application cannot be identified pauses matching
+  instead of using the base library, and a profile that cannot be loaded
+  pauses only its applications. `wayexpand ibus status` reports the new
+  `application-profiles` check (WX-1229-02).
 - The IBus engine now records which ibus-daemon its connection actually
   reaches (`ibus_daemon_pid`, from the socket's peer credentials) and
   which process launched it (`parent_pid`) in its status file, and
