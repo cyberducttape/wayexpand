@@ -288,8 +288,39 @@ fn update_app_profile_assignment(
         {
             eprintln!("warning: application profile assignment was saved, but the daemon did not confirm a reload: {error}");
         }
+        if profile.is_some() {
+            if let Ok(status) =
+                wayexpand_core::DaemonClient::from_environment().and_then(|client| client.status())
+            {
+                if let Some(warning) = application_identity_warning(&status) {
+                    eprintln!("warning: {warning}");
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// What to tell the user when the running daemon cannot pick profiles by
+/// application. While any assignment exists, an unidentified application
+/// pauses matching rather than getting the base library (WX-1229-02), so a
+/// route without window identity would stop expanding everywhere.
+fn application_identity_warning(status: &str) -> Option<&'static str> {
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    };
+    if field("source") == Some("control") {
+        // On the IBus route the engine picks profiles; this daemon only
+        // types quick inserts and hotkeys.
+        return Some(
+            "on the IBus route the engine applies application profiles; run `wayexpand ibus status` and check `application-profiles`, since a field whose application cannot be identified pauses matching",
+        );
+    }
+    (field("window_tracker_connected") != Some("true")).then_some(
+        "the running daemon has no window tracking, so it cannot tell which application is focused; while any assignment exists, matching pauses in every window. Run `wayexpand doctor` to set up window tracking, or remove the assignment with `wayexpand profile unassign-app`",
+    )
 }
 
 /// Write a profile's library over the active one, only if the active one
@@ -473,6 +504,26 @@ fn read_profile_active(path: &Path) -> Result<Option<String>> {
 mod profile_tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// WX-1229-02: an assignment on a route that cannot identify the
+    /// focused application is reported, since matching then pauses.
+    #[test]
+    fn assigning_an_application_warns_when_the_daemon_cannot_identify_it() {
+        let tracked = "source=input-method\nwindow_tracker_connected=true\n";
+        assert_eq!(application_identity_warning(tracked), None);
+        let untracked = "source=evdev\nwindow_tracker_connected=false\n";
+        assert!(application_identity_warning(untracked)
+            .unwrap()
+            .contains("no window tracking"));
+        // A status without the field is not taken as tracked.
+        assert!(application_identity_warning("source=stdin\n").is_some());
+        // A key that only starts with the field's name is not the field.
+        assert!(application_identity_warning("window_tracker_connected_extra=true\n").is_some());
+        let ibus = "source=control\nwindow_tracker_connected=false\n";
+        assert!(application_identity_warning(ibus)
+            .unwrap()
+            .contains("wayexpand ibus status"));
+    }
 
     fn temp_dir() -> PathBuf {
         let nonce = SystemTime::now()

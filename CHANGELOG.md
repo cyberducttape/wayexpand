@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand profile assign-app` warns when the running daemon has no window
+  tracking: while any assignment exists, an application that cannot be
+  identified pauses matching, so such a route would stop expanding in every
+  window. On the IBus route it points to `wayexpand ibus status`.
 - Every component decides the same way whether a library is served with
   the standard snippet layers (`snippets.d`, organization snippets and
   installed packs): exactly when it is the default library and
