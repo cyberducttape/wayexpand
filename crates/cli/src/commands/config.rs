@@ -3079,7 +3079,9 @@ pub(crate) fn stats_command(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    let config = Config::load(&path).map_err(|error| config_load_error(&path, error))?;
+    // Snippets from packs, `snippets.d` and organization layers are counted
+    // too, so report against the library the daemon serves.
+    let config = crate::errors::load_effective_config(&path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());

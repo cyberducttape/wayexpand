@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand stats` reports on the library the daemon serves. Snippets
+  from `snippets.d`, installed packs and organization layers were counted
+  but never shown among the most used or unused snippets, and trigger
+  overlap warnings ignored them.
 - Terminal paste no longer reports a delivered expansion as "may have
   partially applied" when the terminal reads the clipboard before the
   post-dispatch barrier. A dispatch-window read now counts as the paste
