@@ -156,5 +156,41 @@ fn the_served_library_matches_the_daemon() {
     let source = toml::to_string_pretty(&merged).unwrap();
     EffectiveLibrary::with_primary(&path, &policy, merged, &source).unwrap();
 
+    // WX-1229-05: one scope rule for every component. The daemon and the
+    // IBus engine decide with `serves_standard_layers` too, so these are
+    // the libraries they serve.
+    //
+    // The default library reached through a symlinked directory is the
+    // default library.
+    let linked = root.join("linked-config");
+    std::os::unix::fs::symlink(config_home.join("wayexpand"), &linked).unwrap();
+    let through_link = linked.join("expansions.toml");
+    assert!(wayexpand_core::serves_standard_layers(&through_link));
+    assert!(
+        EffectiveLibrary::load_with_policy(&through_link, &policy)
+            .unwrap()
+            .layered
+    );
+    // Any other library is served alone, even inside the same directory.
+    let custom = config_home.join("wayexpand/custom.toml");
+    private_file(
+        &custom,
+        "[[expansion]]\ntrigger = \";c\"\nreplacement = \"c\"\n",
+    );
+    assert!(!wayexpand_core::serves_standard_layers(&custom));
+    let alone = EffectiveLibrary::load_with_policy(&custom, &policy).unwrap();
+    assert!(!alone.layered && alone.fleet.is_none());
+    assert!(!alone.config.expansion.iter().any(|e| e.trigger == ";team"));
+    // WAYEXPAND_CONFIG selects a library to serve alone, even when it names
+    // the default file.
+    std::env::set_var("WAYEXPAND_CONFIG", &path);
+    assert!(!wayexpand_core::serves_standard_layers(&path));
+    assert!(
+        !EffectiveLibrary::load_with_policy(&path, &policy)
+            .unwrap()
+            .layered
+    );
+    std::env::remove_var("WAYEXPAND_CONFIG");
+
     std::fs::remove_dir_all(&root).unwrap();
 }

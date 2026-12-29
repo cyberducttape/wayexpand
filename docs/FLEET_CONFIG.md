@@ -195,8 +195,11 @@ it fails in exactly the same way afterwards, so an unrelated problem never
 blocks fixing it; a save that adds a different failure is refused.
 `wayexpand pack install` checks the staged pack the same way before
 activating it. These checks apply only to the default library the daemon
-serves with layers; a library named by `WAYEXPAND_CONFIG` or a path
-argument is served alone and checked alone.
+serves with layers; a library named by `WAYEXPAND_CONFIG`, or any file other
+than the default library, is served alone and checked alone. The daemon, the
+IBus engine, the CLI and the GUI decide this the same way: a path argument
+that names the default library (directly or through a symlink) still gets
+its layers, unless `WAYEXPAND_CONFIG` is set.
 
 **For Infrastructure:** Ensure distinct trigger/hotkey names across organizational, user, and pack layers. Validate `/etc/wayexpand/policy.toml` separately before deployment.
 

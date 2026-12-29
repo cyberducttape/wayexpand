@@ -7,7 +7,7 @@ use notify::{RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
     env,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -505,14 +505,6 @@ fn validate_config_for_policy(
     let mut effective = config.clone();
     effective.apply_administrator_policy(policy)?;
     Ok(Arc::new(effective.validate_snapshot()?))
-}
-
-/// The daemon merges the standard snippet layers (`snippets.d` next to the
-/// configuration, `/etc/wayexpand/snippets.d` and installed packs) only for
-/// the default configuration; an explicit path is served alone. The engine
-/// follows the same rule so both serve the same library.
-fn uses_fleet_layers(explicit_path: Option<&Path>) -> bool {
-    explicit_path.is_none() && env::var_os("WAYEXPAND_CONFIG").is_none()
 }
 
 const FLEET_CONSISTENCY_ATTEMPTS: usize = 3;
@@ -1443,8 +1435,11 @@ fn directory_identity(path: &std::path::Path) -> Option<(u64, u64)> {
 /// service. Managed Action Broker expansions remain available when the broker
 /// is configured and healthy; they fail closed when it is unavailable.
 pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusServiceError> {
-    let fleet = uses_fleet_layers(config_path.as_deref());
     let path = config_path.unwrap_or_else(default_config_path);
+    // The standard snippet layers (`snippets.d`, `/etc/wayexpand/snippets.d`
+    // and installed packs) belong to the default library only; the daemon,
+    // the CLI and the GUI decide with the same rule (WX-1229-05).
+    let fleet = wayexpand_core::serves_standard_layers(&path);
     let store = ConfigStore::load(&path)?;
     let policy =
         Arc::new(wayexpand_core::load_organization_policy().map_err(IbusServiceError::Policy)?);

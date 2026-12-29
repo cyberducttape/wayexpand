@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Every component decides the same way whether a library is served with
+  the standard snippet layers (`snippets.d`, organization snippets and
+  installed packs): exactly when it is the default library and
+  `WAYEXPAND_CONFIG` is unset. The daemon and the IBus engine used to serve
+  an explicitly passed path to the default library without its layers,
+  while `doctor`, `health` and the GUI inspected it with them, and
+  `wayexpand metrics` merged the standard layers into any library, a custom
+  path included.
 - The IBus engine now applies application profile assignments
   (`wayexpand profile assign-app`): each input field serves the profile
   assigned to its application, using the desktop's authenticated window

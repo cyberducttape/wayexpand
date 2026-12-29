@@ -15,9 +15,7 @@ pub(crate) type DaemonArgs = (
 );
 
 pub(crate) fn parse_args() -> Result<DaemonArgs> {
-    let env_path = env::var_os("WAYEXPAND_CONFIG").map(PathBuf::from);
-    let mut path = env_path.clone();
-    let mut explicit_path = env_path.is_some();
+    let mut path = env::var_os("WAYEXPAND_CONFIG").map(PathBuf::from);
     // A per-unit systemd drop-in uses an empty value to clear an older
     // explicit backend choice when switching back to automatic selection.
     let mut backend = env::var("WAYEXPAND_BACKEND")
@@ -61,15 +59,19 @@ pub(crate) fn parse_args() -> Result<DaemonArgs> {
         } else {
             path = Some(PathBuf::from(argument));
             path_argument = true;
-            explicit_path = true;
         }
     }
+    let path = path.unwrap_or_else(default_config_path);
+    // One rule for every component (WX-1229-05): the standard layers belong
+    // to the default library, whether its path was given or not, and never
+    // to a library chosen with WAYEXPAND_CONFIG or another path.
+    let use_fleet = wayexpand_core::serves_standard_layers(&path);
     Ok((
-        path.unwrap_or_else(default_config_path),
+        path,
         source,
         backend,
         allow_evdev_sensitive_fields,
-        !explicit_path,
+        use_fleet,
         terminal_apps_only,
         control_only,
     ))
