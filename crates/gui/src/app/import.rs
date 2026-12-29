@@ -30,7 +30,9 @@ impl GuiApp {
                 None,
             )
         } else {
-            let (merged, stats) = import::merge_imported_expansions(&self.config, &imported);
+            let layers = self.other_layer_expansions();
+            let (merged, stats) =
+                import::merge_imported_expansions(&self.config, &layers, &imported);
             (merged, Some(stats))
         };
         if let Err(error) = candidate.validate() {
@@ -57,6 +59,31 @@ impl GuiApp {
         if !self.queue_save_config(candidate, SaveIntent::Import(message)) {
             self.import_preview = Some((imported, report));
         }
+    }
+
+    /// Snippets the daemon serves from layers other than this library's
+    /// file. Empty when they cannot be determined: the save itself still
+    /// refuses a result the served library would not load with.
+    fn other_layer_expansions(&self) -> Vec<wayexpand_core::ExpansionConfig> {
+        let loaded_policy;
+        let policy = match self.administrator_policy.as_ref() {
+            Some(policy) => policy,
+            None => match wayexpand_core::load_organization_policy() {
+                Ok(policy) => {
+                    loaded_policy = policy;
+                    &loaded_policy
+                }
+                Err(_) => return Vec::new(),
+            },
+        };
+        wayexpand_core::EffectiveLibrary::with_primary_revision(
+            &self.path,
+            policy,
+            self.config.clone(),
+            &self.config_revision,
+        )
+        .map(|library| library.layer_expansions(&self.config))
+        .unwrap_or_default()
     }
 
     pub(crate) fn render_import_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {

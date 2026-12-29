@@ -4,18 +4,66 @@ use super::*;
 pub fn key_chord(keyboard_state: &State, key: u32) -> Option<KeyChord> {
     let keycode = key.checked_add(8)?;
     let keysym = keyboard_state.key_get_one_sym(keycode)?;
-    let key_name = keysym_get_name(&keysym)?;
-    let key = match key_name.to_ascii_uppercase().as_str() {
+    let key = chord_key_name(&keysym)?;
+    let modifiers = active_modifiers(keyboard_state);
+    let alternate_key = alternate_key_name(keyboard_state, keycode, keysym, modifiers.shift)
+        .filter(|alternate| *alternate != key);
+    Some(KeyChord {
+        modifiers,
+        key,
+        alternate_key,
+    })
+}
+
+/// Another name a configured chord may use for this key: its symbol in a
+/// Latin layout of the keymap when the active layout's symbol is not Latin
+/// (C on a Russian layout is Cyrillic_es), or else its unshifted symbol when
+/// Shift is held (Shift+1 on a US layout is exclam).
+fn alternate_key_name(
+    keyboard_state: &State,
+    keycode: u32,
+    keysym: xkeysym::Keysym,
+    shift: bool,
+) -> Option<String> {
+    let keymap = keyboard_state.get_keymap();
+    let level_one = |layout| match keymap
+        .key_get_syms_by_level(keycode, layout, 0)
+        .ok()?
+        .as_slice()
+    {
+        [only] => Some(*only),
+        _ => None,
+    };
+    if !is_latin_keysym(keysym) {
+        let latin = (0..keymap.num_layouts_for_key(keycode).unwrap_or(0))
+            .filter_map(level_one)
+            .find(|candidate| is_latin_keysym(*candidate));
+        if let Some(latin) = latin {
+            return chord_key_name(&latin);
+        }
+    }
+    if shift {
+        return chord_key_name(&level_one(keyboard_state.key_get_layout(keycode)?)?);
+    }
+    None
+}
+
+/// Latin-1 symbols and the function, cursor and keypad keys, which a
+/// configured chord names directly.
+fn is_latin_keysym(keysym: xkeysym::Keysym) -> bool {
+    let raw = keysym.raw();
+    raw < 0x100 || (0xff00..=0xffff).contains(&raw)
+}
+
+fn chord_key_name(keysym: &xkeysym::Keysym) -> Option<String> {
+    let key_name = keysym_get_name(keysym)?;
+    Some(match key_name.to_ascii_uppercase().as_str() {
         "RETURN" | "KP_ENTER" => "ENTER".to_string(),
         "BACKSPACE" => "BACKSPACE".to_string(),
         "ESCAPE" => "ESC".to_string(),
         "SPACE" => "SPACE".to_string(),
         "TAB" => "TAB".to_string(),
         name => name.to_string(),
-    };
-    Some(KeyChord {
-        modifiers: active_modifiers(keyboard_state),
-        key,
     })
 }
 

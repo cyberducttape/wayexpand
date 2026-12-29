@@ -60,7 +60,7 @@ impl EffectiveLibraryError {
             Self::Policy(error) => format!("organization policy could not be loaded: {error}"),
             Self::Primary(error) => error.safe_summary(),
             Self::Layers(error) => format!(
-                "the library does not load with its other layers (installed packs or organization snippets): {}",
+                "the library does not load with its other layers (snippets.d, installed packs or organization snippets): {}",
                 error.safe_summary()
             ),
             Self::AdministratorPolicy(error) => error.safe_summary(),
@@ -156,6 +156,34 @@ impl EffectiveLibrary {
         revision: &crate::ConfigRevision,
     ) -> Result<Self, EffectiveLibraryError> {
         Self::with_primary(path, policy, config, revision.source())
+    }
+
+    /// The served snippets that come from layers other than `primary`
+    /// (`snippets.d`, organization snippets, installed packs). An import
+    /// treats them as existing snippets, so a trigger another layer already
+    /// defines is skipped as a conflict instead of breaking the library.
+    /// Empty when the library is not layered.
+    pub fn layer_expansions(&self, primary: &Config) -> Vec<crate::ExpansionConfig> {
+        let Some(fleet) = self.fleet.as_ref() else {
+            return Vec::new();
+        };
+        // A layer entry sharing a primary entry's ID replaces it in place;
+        // that is the primary snippet's slot, not an extra one.
+        let primary_ids: std::collections::HashSet<&str> = primary
+            .expansion
+            .iter()
+            .map(|expansion| expansion.id.as_str())
+            .collect();
+        fleet
+            .config
+            .expansion
+            .iter()
+            .filter(|expansion| {
+                fleet.expansions_source.contains_key(&expansion.trigger)
+                    && !primary_ids.contains(expansion.id.as_str())
+            })
+            .cloned()
+            .collect()
     }
 
     /// One merge attempt; `None` when a layer changed during it.

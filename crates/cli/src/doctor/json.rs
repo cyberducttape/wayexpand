@@ -21,7 +21,7 @@ pub(crate) const GNOME_APP_FILTER_SUPPORT_DETAIL: &str = "Focused-window trackin
 /// fleet health checks. Probes are bounded and non-interactive; portal
 /// authorization and other state-changing checks are deliberately excluded.
 pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String>)> {
-    let config_result = Config::load_read_only(path).map(|loaded| loaded.config);
+    let config_result = crate::doctor::served_config(path);
     let config_ok = config_result.is_ok();
     let broker = broker_diagnostics(config_result.as_ref().ok());
     let socket_path = std::env::var_os("WAYEXPAND_SOCKET")
@@ -302,7 +302,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         "config": {
             "path": path,
             "valid": config_ok,
-            "error": config_result.err().map(|error| error.safe_summary()),
+            "error": config_result.err(),
         },
         "control_socket": {
             "path": socket_path,

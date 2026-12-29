@@ -4,6 +4,53 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A hotkey that adds Shift to a digit or punctuation key, such as
+  `Ctrl+Shift+1` or `Shift+Tab`, now fires, and so does a hotkey such as
+  `Ctrl+C` while a non-Latin layout (Russian, Greek, …) is active, when
+  the keymap also has a Latin layout. An `undo_chord` written that way is
+  now recognized. Captured keys arrived as their shifted or non-Latin
+  symbol (`exclam`, `ISO_Left_Tab`, `Cyrillic_es`), so such a chord passed
+  validation but never matched; the old spellings keep working.
+- A hotkey naming its key `Return`, `KP_Enter`, `Escape`, `Page_Up` or
+  `Page_Down` (or `PageUp`, `PgUp`, `PageDown`, `PgDn`) now fires, and an
+  `undo_chord` written that way is now recognized. Captured keys report
+  those as `Enter`, `Esc`, `Prior` and `Next`, so such a chord passed
+  validation but never matched. A configuration with two hotkeys on one such
+  pair (say `Ctrl+Return` and `Ctrl+Enter`) is now rejected as a duplicate;
+  see `UPGRADING.md`.
+- `wayexpand validate` notes triggers containing letters with combining
+  signs in Arabic, Hebrew, Armenian, Indic, Thai, Lao, Tibetan, Myanmar,
+  Khmer or Hangul jamo. Pango (GTK) deletes those one code point per
+  Backspace while WayExpand erases one whole letter, so part of such a
+  trigger can stay in front of the expansion. Documented in
+  `SUPPORT_MATRIX.md`.
+- `wayexpand profile switch` and `profile assign-app` refuse a profile
+  whose triggers clash with an installed pack or organization snippet. The
+  daemon merges those layers on top of a profile too, so such a profile
+  left it unable to load the library (or, for an assigned application,
+  paused matching whenever that application had focus). `assign-app` and
+  `profile create` no longer print a clashing trigger in their errors.
+- Security: with `require_signed_packs`, a pack is loaded only from the
+  directory named after its signed manifest `id`. `allowed_packs` matched
+  the directory name, which the signature does not cover, so any pack a
+  trusted signer had signed could be copied under an allowed pack's name.
+- The GUI's Espanso import merge skips a snippet whose trigger a pack,
+  `snippets.d` or an organization layer already defines, as
+  `wayexpand import --add` does. Before, one such clash made the save
+  refuse the whole import.
+- The GUI quick-insert picker and the diagnostics library summary follow
+  the daemon's rule for snippet layers. With `WAYEXPAND_CONFIG` set, the
+  daemon serves that file alone, but the picker also offered snippets from
+  `snippets.d`, installed packs and organization layers.
+- `wayexpand doctor`, `health` and `diagnostics` check the library the
+  daemon serves, not only the primary file. When a trigger was defined in
+  two layers (for example `snippets.d` and an installed pack), the daemon
+  could not load the library, yet doctor reported the configuration as
+  valid and health blamed an unreachable daemon.
+- `wayexpand shortcut` releases its edit lock explicitly. A process
+  started while the lock was held could keep it until that process ran
+  its program, so the next shortcut change was briefly refused as "in
+  progress". This also failed a Launchpad build.
 - `wayexpand stats` reports on the library the daemon serves. Snippets
   from `snippets.d`, installed packs and organization layers were counted
   but never shown among the most used or unused snippets, and trigger

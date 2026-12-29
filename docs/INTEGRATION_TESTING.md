@@ -753,7 +753,10 @@ toolkit application where available:
    shaping and direction in the target application; this does not certify active
    IME preedit or candidate selection.
 3. Backspace removes one extended grapheme cluster and selections are handled
-   correctly.
+   correctly. Pango-based (GTK) applications delete one code point per
+   Backspace in Arabic, Hebrew, Indic, Thai and similar scripts; see the
+   complex-script limitation in `SUPPORT_MATRIX.md`, and record what each
+   tested toolkit does with a trigger such as `;कि`.
 4. Return and Tab clear the pending trigger buffer.
 5. Password and hidden-text fields do not capture or expand.
 6. Unsupported non-text keys are not interpreted as text, clear the pending

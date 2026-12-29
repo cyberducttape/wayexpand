@@ -221,7 +221,9 @@ impl ConfigError {
             Self::InsecurePermissions { mode, .. } => {
                 format!("file permissions are insecure (mode {mode:04o})")
             }
-            Self::InsecureOwner { uid, .. } => format!("file owner is not trusted (uid {uid})"),
+            // The owner's uid is left out: `doctor` prints it beside the
+            // path, and summaries are logged.
+            Self::InsecureOwner { .. } => "file owner is not trusted".into(),
             Self::RootOwnedWriteRequiresAdmin { .. } => {
                 "replacing an administrator-owned config requires an administrative process".into()
             }
@@ -278,9 +280,7 @@ impl ConfigError {
                  configuration is writable by other users; remove that access with \
                  `chmod go-w` on it"
             ),
-            Self::InsecureParentOwner { uid, .. } => {
-                format!("parent directory owner is not trusted (uid {uid})")
-            }
+            Self::InsecureParentOwner { .. } => "parent directory owner is not trusted".into(),
             Self::InvalidUtf8 { source, .. } => {
                 format!(
                     "file is not valid UTF-8 (invalid at byte {})",

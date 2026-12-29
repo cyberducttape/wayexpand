@@ -221,6 +221,25 @@ shortcuts, focus changes, compositor restart, and configuration reload. Known
 limitations must be visible in `wayexpand doctor`, the GUI, and the release
 notes.
 
+## Known Limitation: Backspace in Complex Scripts
+
+WayExpand erases a trigger with one Backspace per letter (extended grapheme
+cluster), and tracks your own Backspaces the same way. Latin, Greek,
+Cyrillic and Kana letters with accents, emoji sequences and flags are deleted
+whole by Backspace in common toolkits. Pango, and so GTK, deletes **one code
+point** per Backspace for letters with combining signs in Arabic, Hebrew,
+Armenian, the Indic scripts (Devanagari to Sinhala), Thai, Lao, Tibetan,
+Myanmar, Khmer and Hangul jamo (measured with Pango 1.58). In such an
+application a trigger containing such a letter is only partly erased (the
+rest stays in front of the expansion). Your own Backspace inside such a
+letter leaves WayExpand's view of the text one or more code points behind the
+application's: a later trigger may then fail to match, or a word-boundary
+trigger may expand right after the sign or letter that remained. Text is never
+deleted beyond the trigger.
+`wayexpand validate` notes affected triggers. Other toolkits are not yet
+measured. Triggers made of base letters without combining signs, or of Latin
+punctuation and letters, are unaffected.
+
 ## Known Limitations: Active IME and Preedit Composition
 
 **WayExpand does not observe or expand inside another input method's active

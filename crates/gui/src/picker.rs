@@ -2005,6 +2005,16 @@ fn load_picker_config(
         .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
     let base_source = loaded.source().to_owned();
     let revision = loaded.revision;
+    if !wayexpand_core::serves_standard_layers(path) {
+        // `WAYEXPAND_CONFIG` or another explicit library: the daemon serves
+        // that file alone, so offering layer snippets would insert text it
+        // does not expand.
+        let mut config = loaded.config;
+        config
+            .apply_administrator_policy(policy)
+            .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+        return Ok((config, revision));
+    }
     let user_policy = loaded.config.organization.clone();
     let fleet = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
         loaded.config,
@@ -4440,6 +4450,40 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
             std::os::unix::fs::symlink(directory.path().join("missing-target"), &config).unwrap();
             assert!(!super::super::primary_config_is_missing(&config).unwrap());
+        }
+
+        #[test]
+        fn a_library_the_daemon_serves_alone_gets_no_layer_snippets() {
+            // Not the default library (as with `WAYEXPAND_CONFIG`): the
+            // daemon serves this file alone, so the picker must not offer
+            // whatever the standard layers on this machine hold.
+            let directory = tempfile::tempdir().unwrap();
+            // The loader refuses a group-writable parent (umask 002).
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let path = directory.path().join("explicit.toml");
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';only'\nreplacement = 'From this file'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            assert!(!wayexpand_core::serves_standard_layers(&path));
+            let (config, _) = super::super::load_picker_config(
+                &path,
+                &wayexpand_core::OrganizationPolicy::default(),
+            )
+            .unwrap();
+            let triggers: Vec<_> = config
+                .expansion
+                .iter()
+                .map(|expansion| expansion.trigger.as_str())
+                .collect();
+            assert_eq!(triggers, [";only"]);
         }
 
         #[test]

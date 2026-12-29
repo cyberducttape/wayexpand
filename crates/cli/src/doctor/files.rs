@@ -69,13 +69,15 @@ pub(crate) fn print_config_diagnostics(path: &Path) -> bool {
                 println!("Config warning: file is writable by group or other users");
             }
             print_config_parent_diagnostics(path);
-            match Config::load_read_only(path) {
+            // The library the daemon serves: the file with its snippet
+            // layers, installed packs and administrator policy.
+            match crate::doctor::served_config(path) {
                 Ok(_) => {
                     println!("Config validation: OK");
                     true
                 }
                 Err(error) => {
-                    println!("Config validation: FAILED ({})", error.safe_summary());
+                    println!("Config validation: FAILED ({error})");
                     false
                 }
             }

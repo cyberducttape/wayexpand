@@ -62,7 +62,9 @@ pub use autokey_import::{
     AutoKeyImportWarning,
 };
 pub use desktop_name::DesktopName;
-pub use import_merge::{merge_imported_expansions, ImportMergeStats};
+pub use import_merge::{
+    merge_imported_expansions, merge_imported_expansions_beside_layers, ImportMergeStats,
+};
 
 pub use backend::{
     configured_libei_socket, direct_libei_socket_discovered, discover_backends,

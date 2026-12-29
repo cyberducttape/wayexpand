@@ -342,6 +342,11 @@ does not alter an already-running daemon or IBus engine until the relevant
 WayExpand user service or IBus session is restarted. Invalid or insecure policy
 continues to fail closed at the next startup/diagnostic check.
 
+In safe mode with `require_signed_packs = true`, a pack is loaded only from
+the directory named after its signed manifest `id` (where `wayexpand pack
+install` puts it), so `allowed_packs` names refer to signed identities. A
+signed pack copied under another pack's directory name is excluded.
+
 When `require_signed_packs = true`, changes to the configured trusted signer
 file are part of the active fleet revision. Removing a signer or making the
 file unavailable causes signed packs to be revalidated and packs that no
