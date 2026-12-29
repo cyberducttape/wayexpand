@@ -73,6 +73,40 @@ fn the_served_library_matches_the_daemon() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), primary);
 
+    // WX-1229-08: an inherited setting comes from a layer only when the
+    // daemon serves the library with layers. The GUI resolves the edited
+    // library's inherited compatibility mode this way.
+    let compat = config_home.join("wayexpand/snippets.d/compat.toml");
+    private_file(
+        &compat,
+        "[settings]\ncompatibility_mode = \"tracked-focus\"\n",
+    );
+    let inherited =
+        EffectiveLibrary::with_primary(&path, &policy, Config::parse("").unwrap(), "").unwrap();
+    assert_eq!(
+        inherited.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::TrackedFocus
+    );
+    let provenance = inherited
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.effective_settings_sources.get("compatibility_mode"))
+        .unwrap();
+    assert_eq!(provenance.file, "compat.toml");
+    let standalone_dir = root.join("standalone");
+    private_dir(&standalone_dir);
+    let standalone = standalone_dir.join("expansions.toml");
+    private_file(&standalone, "");
+    let alone =
+        EffectiveLibrary::with_primary(&standalone, &policy, Config::parse("").unwrap(), "")
+            .unwrap();
+    assert!(!alone.layered && alone.fleet.is_none());
+    assert_eq!(
+        alone.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::Off
+    );
+    std::fs::remove_file(&compat).unwrap();
+
     // Under WAYEXPAND_CONFIG the daemon serves that file alone, even when
     // it names the default path.
     std::env::set_var("WAYEXPAND_CONFIG", &path);
