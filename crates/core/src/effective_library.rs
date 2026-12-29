@@ -60,7 +60,7 @@ impl EffectiveLibraryError {
             Self::Policy(error) => format!("organization policy could not be loaded: {error}"),
             Self::Primary(error) => error.safe_summary(),
             Self::Layers(error) => format!(
-                "the library does not load with its other layers (installed packs or organization snippets): {}",
+                "the library does not load with its other layers (snippets.d, installed packs or organization snippets): {}",
                 error.safe_summary()
             ),
             Self::AdministratorPolicy(error) => error.safe_summary(),

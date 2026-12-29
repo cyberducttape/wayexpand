@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor`, `health` and `diagnostics` check the library the
+  daemon serves, not only the primary file. When a trigger was defined in
+  two layers (for example `snippets.d` and an installed pack), the daemon
+  could not load the library, yet doctor reported the configuration as
+  valid and health blamed an unreachable daemon.
 - `wayexpand shortcut` releases its edit lock explicitly. A process
   started while the lock was held could keep it until that process ran
   its program, so the next shortcut change was briefly refused as "in

@@ -1119,12 +1119,8 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     let control_socket_ok = print_control_socket_diagnostics();
     let output_ok = crate::doctor::status::print_output_health_diagnostics();
     let policy_ok = print_policy_diagnostics();
-    let broker_ok = print_broker_diagnostics(
-        Config::load_read_only(&config_path)
-            .map(|loaded| loaded.config)
-            .ok()
-            .as_ref(),
-    );
+    let broker_ok =
+        print_broker_diagnostics(crate::doctor::served_config(&config_path).ok().as_ref());
     print_action_broker_resource_headroom();
     print_daemon_resource_headroom();
     let evdev_consent_ok = crate::doctor::backends::print_evdev_consent_diagnostics();

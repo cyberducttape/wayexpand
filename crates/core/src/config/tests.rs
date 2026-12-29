@@ -59,7 +59,10 @@ fn safe_summary_does_not_echo_untrusted_parent_path() {
         uid: 1234,
     };
     let summary = error.safe_summary();
-    assert!(summary.contains("1234"));
+    // Neither the path nor the owner's uid: summaries are logged, and
+    // `doctor` prints the uid beside the path itself.
+    assert!(summary.contains("parent directory owner is not trusted"));
+    assert!(!summary.contains("1234"));
     assert!(!summary.contains("secret-configs"));
 }
 
