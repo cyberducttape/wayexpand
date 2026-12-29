@@ -555,13 +555,27 @@ assert_engine_is_build_under_test() {
     while [ "$identity_tries" -gt 0 ]; do
         address_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
             "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
-        engines=$(ibus list-engine --name-only 2>/dev/null || true)
-        engine_pid= daemon_pid= parent_pid= engine_exe=
+        engine_pid= daemon_pid= parent_pid= engine_exe= engine_address= registry=
+        engines=
         # shellcheck disable=SC2046 # three whitespace-separated integers
         set -- $(engine_connection)
         if [ "$#" -eq 3 ]; then
             engine_pid=$1 daemon_pid=$2 parent_pid=$3
             engine_exe=$(readlink -f "/proc/$engine_pid/exe" 2>/dev/null || true)
+            # The daemon that launched the engine gave it its own address
+            # (IBUS_ADDRESS); query that daemon's registry, never the one the
+            # address file happens to name (WX-1229B-05).
+            engine_address=$(tr '\0' '\n' <"/proc/$engine_pid/environ" 2>/dev/null |
+                sed -n 's/^IBUS_ADDRESS=//p' | head -n 1)
+        fi
+        if [ -n "$engine_address" ]; then
+            registry="the engine's daemon ($engine_address)"
+            engines=$(IBUS_ADDRESS=$engine_address ibus list-engine --name-only 2>/dev/null || true)
+        elif [ -n "$daemon_pid" ] && [ "$address_pid" = "$daemon_pid" ]; then
+            # No address in the engine's environment: the ambient query is
+            # evidence only when the address file names the same daemon.
+            registry="the address file's daemon, which is the engine's"
+            engines=$(ibus list-engine --name-only 2>/dev/null || true)
         fi
         if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
             && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
@@ -570,7 +584,7 @@ assert_engine_is_build_under_test() {
             && [ "$(cat "/proc/$daemon_pid/comm" 2>/dev/null)" = ibus-daemon ]; then
             printf 'daemon=%s engine=%s engine_pid=%s address_file_daemon=%s\n' \
                 "$daemon_pid" "$engine_exe" "$engine_pid" "${address_pid:-none}" >"$identity_file"
-            log "pass $identity_label daemon $daemon_pid runs $engine_exe (pid $engine_pid) on its own connection"
+            log "pass $identity_label daemon $daemon_pid runs $engine_exe (pid $engine_pid) on its own connection; registry read from $registry"
             if [ -n "$address_pid" ] && [ "$address_pid" != "$daemon_pid" ]; then
                 log "note $identity_label competing ibus-daemons: the address file names $address_pid, keys reach WayExpand through $daemon_pid"
             fi
@@ -584,6 +598,8 @@ assert_engine_is_build_under_test() {
             "$expected_exe" "${address_pid:-none}"
         printf 'engine connection (pid daemon parent): %s\nengine executable: %s\n' \
             "$(engine_connection)" "${engine_exe:-none}"
+        printf 'engine IBUS_ADDRESS: %s\nregistry queried: %s\n' \
+            "${engine_address:-none}" "${registry:-none (no address for the engine's daemon)}"
         printf 'engines:\n%s\n' "$engines"
         printf 'ibus daemons and engines (pid ppid start args):\n'
         ps -u "$(id -u)" -o pid=,ppid=,lstart=,args= 2>/dev/null |
