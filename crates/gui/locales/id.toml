@@ -125,6 +125,10 @@ cursor_placement = "Posisi kursor: karakter {position}"
 template_error = "Kesalahan templat: {error}"
 ibus_route_not_ready = "Belum siap — perbaiki ini dulu: {failed_check}"
 ibus_field_counts = "{keys} tombol · {output_emissions} keluaran dikirim, belum terverifikasi"
+ibus_field_profile = "Profil: {name}"
+ibus_field_primary_library = "Pustaka utama"
+ibus_field_paused_unknown_application = "Dijeda: aplikasi tidak dikenali, jadi tidak ada profil yang dapat dipilih"
+ibus_field_paused_profile_unavailable = "Dijeda: profil aplikasi tidak tersedia"
 
 [diagnostics_ui]
 dg_in_inspect_the_field_where_you = "Di {}, periksa kolom tempat Anda mencoba mengetik {}. Jangan ketik pemicunya lagi."
@@ -401,6 +405,7 @@ save_continue = "Simpan dan lanjutkan"
 discard = "Buang"
 delete_button = "Hapus cuplikan"
 profile_automatic_active = "Profil yang dipilih aplikasi: {name}"
+profile_service_active = "Profil Quick Picker dan pintasan: {name}"
 
 [editor]
 trigger = "Pemicu"
