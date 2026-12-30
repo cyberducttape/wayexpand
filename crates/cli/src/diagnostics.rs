@@ -488,20 +488,14 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
                 ["Review the expected desktop portal prompt; run `wayexpand backend test --injection` to request a harmless test session."],
             ));
         }
-        // The IBus route's control companion never captures, so its
-        // "matching unavailable" says nothing about expansion: the IBus
-        // engine matches there, and the IBus findings above judge it
-        // (WX-1230B-08; doctor and health treat it the same way).
-        let ibus_companion = crate::doctor::status::is_ibus_control_companion(daemon);
-        if !ibus_companion
-            && (daemon
-                .get("route_available")
+        if daemon
+            .get("route_available")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            || daemon
+                .get("matching_available")
                 .and_then(serde_json::Value::as_bool)
                 == Some(false)
-                || daemon
-                    .get("matching_available")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false))
         {
             findings.push(finding(
                 "WX-INPUT-001",
