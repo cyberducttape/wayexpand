@@ -281,6 +281,10 @@ pub struct IbusEngineAdapter {
     /// The user's expansion pause (WX-1229D-01), separate from
     /// `profile_pause`.
     user_paused: bool,
+    /// The shared pause change count this context last applied.
+    user_pause_epoch: u64,
+    /// A pause change happened: commit held preedit before the next key.
+    release_held_before_next_key: bool,
     /// Matching is paused because the focused application's library cannot
     /// be chosen or loaded (WX-1229-02).
     profile_pause: Option<ProfilePause>,
@@ -426,6 +430,22 @@ impl IbusEngineAdapter {
         self.sync_pause();
     }
 
+    /// Apply the shared pause with its change count. A change this context
+    /// has not seen yet (even a pause already followed by a resume) first
+    /// passes the engine through a pause, which drops partial triggers and
+    /// retires asynchronous work started before it, and has held terminal
+    /// preedit committed unchanged before the next key.
+    pub(crate) fn set_user_pause(&mut self, epoch: u64, paused: bool) {
+        if epoch != self.user_pause_epoch {
+            self.user_pause_epoch = epoch;
+            if !self.engine.is_user_paused() {
+                self.engine.process(InputEvent::PauseChanged(true));
+            }
+            self.release_held_before_next_key = true;
+        }
+        self.set_user_paused(paused);
+    }
+
     /// Whether the user paused expansion in this context.
     pub fn user_paused(&self) -> bool {
         self.user_paused
@@ -501,6 +521,8 @@ impl IbusEngineAdapter {
             active_profile: None,
             profile_generation: 0,
             user_paused: false,
+            user_pause_epoch: 0,
+            release_held_before_next_key: false,
             profile_pause: None,
         }
     }
@@ -1230,7 +1252,19 @@ impl IbusEngineAdapter {
     /// only change modifiers keep it held.
     fn process_key_event_inner(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusKeyResult {
         self.held_settled = false;
+        let mut released = Vec::new();
+        if state & IBUS_RELEASE_MASK == 0
+            && std::mem::take(&mut self.release_held_before_next_key)
+            && !self.held.is_empty()
+        {
+            // The trigger the held text began was dropped by a pause.
+            released = self.release_held();
+        }
         let mut result = self.process_key_event_core(keyval, keycode, state);
+        if !released.is_empty() {
+            released.append(&mut result.actions);
+            result.actions = released;
+        }
         if state & IBUS_RELEASE_MASK == 0
             && !self.held_settled
             && !self.held.is_empty()
@@ -3666,6 +3700,30 @@ replacement = "Hello there"
         adapter.set_user_paused(false);
         terminal.type_text(&mut adapter, " :sig");
         assert_eq!(terminal.sent, "ls :sig :sig Best, Sam!");
+    }
+
+    /// WX-1229D-01: a pause and resume that both happened while this
+    /// context saw no event still drop the partial trigger, so work begun
+    /// before the pause cannot complete after it; held preedit is
+    /// committed unchanged before the next key.
+    #[test]
+    fn a_pause_missed_between_events_still_drops_the_partial_trigger() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "ls :si");
+        assert_eq!(terminal.preedit, ":si");
+        // Epoch 2: paused (1) and resumed (2) before this context ran.
+        adapter.set_user_pause(2, false);
+        assert!(!adapter.user_paused());
+        // The partial `:si` was dropped (the pause that bumps the engine
+        // generation ran), so `g` does not complete `:sig`.
+        terminal.type_text(&mut adapter, "g");
+        assert_eq!(terminal.sent, "ls :sig");
+        assert!(terminal.preedit.is_empty());
+        // Applying the same epoch again changes nothing; expansion works.
+        adapter.set_user_pause(2, false);
+        terminal.type_text(&mut adapter, " :sig");
+        assert_eq!(terminal.sent, "ls :sig Best, Sam!");
     }
 
     #[test]

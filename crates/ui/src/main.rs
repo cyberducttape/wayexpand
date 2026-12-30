@@ -871,12 +871,9 @@ fn update(app: &mut App, key: KeyEvent) -> Result<UiEffect> {
         KeyCode::Char('d') => app.request_delete(),
         KeyCode::Char('u') => app.undo_last(),
         KeyCode::Char('p') => {
-            let operation = if app.paused {
-                wayexpand_core::DaemonOperation::Resume
-            } else {
-                wayexpand_core::DaemonOperation::Pause
-            };
-            match control_command(operation) {
+            // Reaches the daemon and the IBus engine and succeeds only once
+            // the engine confirms; a refusal is an error (WX-1229D-01).
+            match wayexpand_backend_ibus::pause::set_expansion_paused(!app.paused) {
                 Ok(_) => {
                     app.paused = !app.paused;
                     app.daemon = if app.paused {

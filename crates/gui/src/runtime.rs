@@ -1111,7 +1111,15 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
             wayexpand_core::DaemonStatus::parse(&response).route_state(),
             wayexpand_core::DaemonStatus::parse(&response).bool_field("paused"),
         ),
-        Err(error) => (format!("Unavailable: {error}"), None, None, None),
+        // Without the daemon the IBus engine may still be paused through
+        // the shared marker; show what the live engine applies, so the
+        // button offers Resume when expansion is paused (WX-1229D-01).
+        Err(error) => (
+            format!("Unavailable: {error}"),
+            None,
+            None,
+            wayexpand_backend_ibus::pause::engine_paused(),
+        ),
     };
     let compositor_info = diagnostics::compositor_info();
     let ibus_route = wayexpand_backend_ibus::chain::diagnose();

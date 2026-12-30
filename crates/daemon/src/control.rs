@@ -1562,6 +1562,13 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         }
         "pause" | "resume" => {
             let paused = command.trim() == "pause";
+            // Requests run on separate threads: the marker and the flag
+            // change together, so concurrent pause and resume cannot leave
+            // the daemon and the IBus engine disagreeing.
+            static PAUSE_TRANSITION: Mutex<()> = Mutex::new(());
+            let _transition = PAUSE_TRANSITION
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Record the shared marker first: a pause the IBus engine
             // cannot see must not be acknowledged (WX-1229D-01).
             let recorded = pause_marker.as_deref().map_or(Ok(()), |marker| {

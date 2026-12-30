@@ -110,7 +110,7 @@ const EXPANSION_PAUSE_POLL: Duration = Duration::from_millis(100);
 /// set before the state is published, so once `wayexpand pause` sees the
 /// acknowledgement, every later key and completion is refused.
 fn spawn_expansion_pause_watcher(
-    pause: Arc<std::sync::atomic::AtomicBool>,
+    pause: Arc<super::profiles::UserPause>,
     telemetry: Arc<IbusTelemetry>,
 ) -> Result<(), IbusServiceError> {
     let marker = wayexpand_core::expansion_pause_path();
@@ -120,7 +120,7 @@ fn spawn_expansion_pause_watcher(
             .is_some_and(wayexpand_core::expansion_paused_at)
     };
     let mut last = read();
-    pause.store(last, Ordering::Release);
+    pause.set(last);
     telemetry.set_expansion_paused(last);
     std::thread::Builder::new()
         .name("wayexpand-ibus-pause".into())
@@ -128,7 +128,7 @@ fn spawn_expansion_pause_watcher(
             std::thread::sleep(EXPANSION_PAUSE_POLL);
             let paused = read();
             if paused != last {
-                pause.store(paused, Ordering::Release);
+                pause.set(paused);
                 telemetry.set_expansion_paused(paused);
                 last = paused;
             }
@@ -2959,10 +2959,7 @@ replacement = "signature"
             adapter.user_paused()
         };
 
-        harness
-            .profiles
-            .user_pause
-            .store(true, std::sync::atomic::Ordering::Release);
+        harness.profiles.user_pause.set(true);
         let (handled, commits) = expand();
         assert!(handled.iter().all(|handled| !handled), "{handled:?}");
         assert!(commits.is_empty(), "{commits:?}");
@@ -2970,10 +2967,7 @@ replacement = "signature"
         // library choice did not clear the user's pause.
         assert!(paused_in_adapter());
 
-        harness
-            .profiles
-            .user_pause
-            .store(false, std::sync::atomic::Ordering::Release);
+        harness.profiles.user_pause.set(false);
         harness.call_on(&harness.engine, "Reset", &());
         let (_, commits) = expand();
         assert_eq!(

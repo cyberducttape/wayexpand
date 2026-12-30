@@ -126,7 +126,32 @@ pub(crate) struct ProfileRouting {
     /// from the pause marker (WX-1229D-01). Applied with every routing
     /// decision, so it covers keys and asynchronous completions alike, and
     /// independent of the profile pause, which a library choice clears.
-    pub(crate) user_pause: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) user_pause: Arc<UserPause>,
+}
+
+/// The user's pause and how many times it changed, in one atomic word.
+/// A context applies the change count too: a pause followed by a resume
+/// that both happened between two of its events must still retire the work
+/// started before the pause, which the level alone would not show.
+#[derive(Default)]
+pub(crate) struct UserPause(std::sync::atomic::AtomicU64);
+
+impl UserPause {
+    /// Record `paused`; a repeated state is not a change.
+    pub(crate) fn set(&self, paused: bool) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                ((word & 1 == 1) != paused).then(|| (((word >> 1) + 1) << 1) | u64::from(paused))
+            });
+    }
+
+    /// The change count and the current level.
+    pub(crate) fn get(&self) -> (u64, bool) {
+        let word = self.0.load(std::sync::atomic::Ordering::Acquire);
+        (word >> 1, word & 1 == 1)
+    }
 }
 
 impl ProfileRouting {
@@ -138,8 +163,9 @@ impl ProfileRouting {
         }
     }
 
-    fn user_paused(&self) -> bool {
-        self.user_pause.load(std::sync::atomic::Ordering::Acquire)
+    fn apply_user_pause(&self, adapter: &mut super::IbusEngineAdapter) {
+        let (epoch, paused) = self.user_pause.get();
+        adapter.set_user_pause(epoch, paused);
     }
 
     /// Choose and apply the library for `adapter`'s focused application.
@@ -154,7 +180,7 @@ impl ProfileRouting {
             return match adapter.lock() {
                 Ok(mut adapter) => {
                     prepare(&mut adapter);
-                    adapter.set_user_paused(self.user_paused());
+                    self.apply_user_pause(&mut adapter);
                     true
                 }
                 Err(_) => false,
@@ -171,7 +197,7 @@ impl ProfileRouting {
             return false;
         };
         prepare(&mut adapter);
-        adapter.set_user_paused(self.user_paused());
+        self.apply_user_pause(&mut adapter);
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
         drop(primary);
         adapter.apply_profile_choice(choice);

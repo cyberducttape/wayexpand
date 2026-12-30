@@ -23,11 +23,17 @@ pub enum EnginePause {
     Unsupported,
     /// The engine did not confirm in time.
     NotApplied,
+    /// Whether an engine runs cannot be told: its status lives in
+    /// `XDG_RUNTIME_DIR`, which is not set here.
+    Unconfirmable,
 }
 
 /// The engine's answer, from its published status: `None` while the
 /// requested state is not yet visible.
 fn engine_pause_now(paused: bool) -> Option<EnginePause> {
+    if crate::telemetry::status_path().is_none() {
+        return Some(EnginePause::Unconfirmable);
+    }
     match crate::telemetry::read_status() {
         Some(reading) if reading.live => match reading.status.expansion_paused {
             None => Some(EnginePause::Unsupported),
@@ -36,6 +42,40 @@ fn engine_pause_now(paused: bool) -> Option<EnginePause> {
         },
         _ => Some(EnginePause::NotRunning),
     }
+}
+
+/// The pause the running IBus engine applies, for front ends that cannot
+/// ask the daemon; `None` without a live engine that reports it.
+pub fn engine_paused() -> Option<bool> {
+    crate::telemetry::read_status()
+        .filter(|reading| reading.live)
+        .and_then(|reading| reading.status.expansion_paused)
+}
+
+/// Whether `error` means no daemon is listening (as opposed to a live
+/// daemon that is busy or failed): only then may the marker be recorded
+/// without it.
+fn daemon_absent(error: &wayexpand_core::DaemonClientError) -> bool {
+    matches!(
+        error,
+        wayexpand_core::DaemonClientError::Connect { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+    )
+}
+
+/// The message of an `error=<kind>\nmessage=<text>` control reply.
+fn refusal(reply: &str) -> Option<String> {
+    let rest = reply.strip_prefix("error=")?;
+    Some(
+        rest.lines()
+            .find_map(|line| line.strip_prefix("message="))
+            .unwrap_or("the WayExpand service refused the request")
+            .trim()
+            .to_owned(),
+    )
 }
 
 /// Wait until the running IBus engine applies `paused`, or `timeout`.
@@ -62,19 +102,19 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
         wayexpand_core::DaemonOperation::Resume
     };
     let daemon = wayexpand_core::DaemonClient::from_environment()
-        .map_err(|error| error.to_string())
-        .and_then(|client| client.execute(operation).map_err(|error| error.to_string()));
+        .and_then(|client| client.execute(operation));
     let reply = match daemon {
         Ok(reply) => {
-            if let Some(message) = reply
-                .strip_prefix("error=policy\nmessage=")
-                .or_else(|| reply.strip_prefix("error=pause\nmessage="))
-            {
-                return Err(message.trim().to_owned());
+            if let Some(message) = refusal(&reply) {
+                return Err(message);
             }
             reply
         }
+        // A live daemon that is busy or failed keeps its own pause state;
+        // recording only the marker would leave the two disagreeing.
+        Err(error) if !daemon_absent(&error) => return Err(error.to_string()),
         Err(daemon_error) => {
+            let daemon_error = daemon_error.to_string();
             // No daemon: a running IBus engine still obeys the marker.
             if engine_pause_now(!paused) == Some(EnginePause::NotRunning)
                 && engine_pause_now(paused) == Some(EnginePause::NotRunning)
@@ -114,6 +154,9 @@ fn describe(paused: bool, reply: String, engine: EnginePause) -> Result<String, 
         EnginePause::Unsupported => Err(format!(
             "the running WayExpand IBus engine predates the shared pause and does not {what}; restart it with `wayexpand ibus restart`, then try again"
         )),
+        EnginePause::Unconfirmable => Err(format!(
+            "the {what} was sent, but whether the WayExpand IBus engine applied it cannot be confirmed because XDG_RUNTIME_DIR is not set; run this from your desktop session"
+        )),
         EnginePause::NotApplied => Err(format!(
             "the WayExpand IBus engine did not confirm the {what} within {} s; run `wayexpand ibus status`",
             ENGINE_PAUSE_TIMEOUT.as_secs()
@@ -133,5 +176,37 @@ mod tests {
         assert!(old.contains("ibus restart"), "{old}");
         let late = describe(false, "resumed\n".into(), EnginePause::NotApplied).unwrap_err();
         assert!(late.contains("did not confirm the resume"), "{late}");
+        assert!(describe(true, "paused\n".into(), EnginePause::Unconfirmable).is_err());
+    }
+
+    #[test]
+    fn only_an_absent_daemon_allows_the_marker_fallback() {
+        use wayexpand_core::DaemonClientError as E;
+        let connect = |kind| E::Connect {
+            path: "/run/user/1/wayexpand.sock".into(),
+            source: std::io::Error::from(kind),
+        };
+        assert!(daemon_absent(&connect(std::io::ErrorKind::NotFound)));
+        assert!(daemon_absent(&connect(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!daemon_absent(&connect(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!daemon_absent(&E::Busy));
+        assert!(!daemon_absent(&E::Read {
+            source: std::io::Error::from(std::io::ErrorKind::TimedOut)
+        }));
+    }
+
+    #[test]
+    fn every_control_refusal_is_an_error() {
+        assert_eq!(
+            refusal("error=pause\nmessage=could not record\n").as_deref(),
+            Some("could not record")
+        );
+        assert!(refusal("error=policy\nmessage=disabled by policy\n").is_some());
+        assert!(refusal("error=other\n").is_some());
+        assert_eq!(refusal("paused\n"), None);
     }
 }
