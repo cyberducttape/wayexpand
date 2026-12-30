@@ -192,7 +192,14 @@ impl Daemon {
             .engine
             .current_window()
             .and_then(|window| window.app_id.as_deref());
-        let profile = match self.profile_assignments.select(app_id) {
+        let selection = if self.profile_assignments_unavailable {
+            // No valid assignments yet: as for an unknown application,
+            // pause rather than guess which library this one gets.
+            ProfileSelection::UnknownApplication
+        } else {
+            self.profile_assignments.select(app_id)
+        };
+        let profile = match selection {
             ProfileSelection::UnknownApplication => {
                 if !self.profile_switch_pending {
                     process_event(
@@ -240,9 +247,21 @@ impl Daemon {
     pub(crate) fn reload_profile_assignments(&mut self) {
         let path = profile_assignments_path(&self.path);
         match wayexpand_core::ProfileAssignments::load(&path) {
-            Ok(assignments) => self.profile_assignments = assignments,
+            Ok(assignments) => {
+                self.profile_assignments = assignments;
+                if self.profile_assignments_unavailable {
+                    info!("application profile assignments repaired; matching resumes");
+                }
+                self.profile_assignments_unavailable = false;
+                crate::status::set_profile_assignments_unavailable(false);
+            }
             Err(error) => {
-                warn!(%error, "application profile assignments rejected; keeping the last valid assignments")
+                let error = error.safe_summary();
+                if self.profile_assignments_unavailable {
+                    warn!(%error, "application profile assignments still cannot be read; matching stays paused")
+                } else {
+                    warn!(%error, "application profile assignments rejected; keeping the last valid assignments")
+                }
             }
         }
     }

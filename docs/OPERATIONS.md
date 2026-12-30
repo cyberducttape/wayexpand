@@ -19,6 +19,16 @@ Use `wayexpand health --details` for backend and route-safety evidence; JSON
 always includes the complete monitoring report.
 An otherwise valid configuration with zero enabled expansions is reported as
 `configuration_problem` with stable error ID `WX-CONFIG-002` and exit code 3.
+A daemon that started without a readable application profile assignment
+file (`profile_assignments_unavailable` in its status) keeps running with
+matching paused in every application, and health reports
+`configuration_problem` with reason `profile_assignments_unavailable`, error
+ID `WX-IBUS-PROFILES-001` and exit code 3; its status also reports
+`matching_available=false` with reason `profile_assignments_unavailable`.
+`wayexpand profile reset-assignments` recovers. It requests the reload
+itself only when it moves a file aside for the default configuration; after
+a permission repair, a manual fix, or with a custom configuration, run
+`wayexpand reload` against the daemon serving that configuration.
 The daemon section reports loaded enabled and disabled expansion counts so an
 operator can distinguish an empty library from a matcher or output failure.
 When the daemon reports unhealthy configuration, health returns

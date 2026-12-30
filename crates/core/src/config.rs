@@ -331,6 +331,17 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
+    /// Parse `text` as a library, with `text` as its revision.
+    pub(crate) fn from_text(text: String) -> Result<Self, ConfigError> {
+        let config = Config::parse(&text)?;
+        let source: Arc<str> = Arc::from(text);
+        Ok(Self {
+            config,
+            revision: ConfigRevision(source.clone()),
+            source,
+        })
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
