@@ -946,20 +946,17 @@ impl IbusEngineAdapter {
     }
 
     /// Use preedit-owned literal triggers in normal fields. A client can
-    /// report a nonempty but stale surrounding snapshot, so there is no
-    /// reliable way to choose this mode only after discovering a mismatch:
-    /// the trigger would already have reached the client. Known selections
-    /// remain on the ordinary path.
+    /// report a nonempty but stale surrounding snapshot, including a stale
+    /// selection, so there is no reliable way to choose this mode only after
+    /// discovering a mismatch: the trigger would already have reached the
+    /// client. The preedit is committed through the active input context and
+    /// does not issue a surrounding-text deletion.
     fn missing_surrounding_preedit_active(&self) -> bool {
         self.engine.ibus_preedit_without_surrounding()
             && self
                 .content_type
                 .is_some_and(|(purpose, hints)| !content_type_is_sensitive(purpose, hints))
             && !self.is_terminal_field()
-            && self
-                .surrounding
-                .as_ref()
-                .is_none_or(SurroundingText::selection_is_collapsed)
     }
 
     fn preedit_active(&self) -> bool {
@@ -3687,12 +3684,12 @@ replacement = "Thanks for reaching out."
     }
 
     #[test]
-    fn contextless_preedit_does_not_bypass_a_known_selection() {
+    fn contextless_preedit_replaces_a_selected_range_without_surrounding_deletion() {
         let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
         adapter.set_surrounding_text("selected text", 13, 0);
         let mut client = Terminal::default();
         client.type_text(&mut adapter, ";chat");
-        assert_eq!(client.sent, ";chat");
+        assert_eq!(client.sent, "Thanks for reaching out.");
         assert!(client.preedit.is_empty());
     }
 

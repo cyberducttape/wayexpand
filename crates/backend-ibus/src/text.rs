@@ -103,10 +103,6 @@ impl SurroundingText {
         })
     }
 
-    pub(super) fn selection_is_collapsed(&self) -> bool {
-        self.anchor == self.cursor
-    }
-
     /// Adopt a new window size after a configuration reload, without
     /// waiting for the client to report its text again. A smaller window
     /// wipes and drops the oldest text at once. A larger one keeps all the
