@@ -1751,15 +1751,28 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     // IBus engines must connect to IBus' private bus, not the ordinary
-    // desktop session bus: IBUS_ADDRESS when set, else the bus of the
-    // ibus-daemon that launched this engine (WX-1230-06), else the bus the
-    // address file names (manual startup).
-    let builder = match env::var("IBUS_ADDRESS") {
-        Ok(address) => Builder::address(address.as_str())?,
-        Err(_) => match launcher_ibus_address() {
-            Some(address) => Builder::address(address.as_str())?,
-            None => Builder::ibus()?,
-        },
+    // desktop session bus. First choice is the bus of the ibus-daemon that
+    // launched this engine: it issued CreateEngine and forwards the input
+    // method's keys only to its own engine. An inherited IBUS_ADDRESS can
+    // name another daemon: GNOME Shell 46 started a second ibus-daemon
+    // ("-r --xim") in the same second as the first, the first launched
+    // the engine with the second's address, and the engine joined a daemon
+    // the Shell's input method never talks to (WX-1230-06). Then
+    // IBUS_ADDRESS, then the address file (manual startup).
+    let launcher = launcher_ibus_address();
+    let inherited = env::var("IBUS_ADDRESS").ok();
+    if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
+        if launcher != inherited {
+            warn!(
+                launcher = launcher.as_str(),
+                inherited = inherited.as_str(),
+                "IBUS_ADDRESS names another ibus-daemon than the one that launched this engine; connecting to the launcher"
+            );
+        }
+    }
+    let builder = match launcher.or(inherited) {
+        Some(address) => Builder::address(address.as_str())?,
+        None => Builder::ibus()?,
     };
     // Publish the factory connection before acquiring the well-known name.
     // IBus treats name ownership as the readiness signal and can call
@@ -1788,13 +1801,10 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
 /// restart. A single failed check can be a busy daemon, so the connection
 /// is treated as gone only after several in a row.
 /// The bus of the ibus-daemon that launched this engine, read from that
-/// daemon's own listening socket (WX-1230-06). ibus-daemon does not pass
-/// its address to the engines it starts, and the address file names the
-/// most recently started daemon: with two daemons in a session (one
-/// replacing the other at login), an engine following the file joined a
-/// daemon that never asked for it, while its launcher waited in vain.
-/// `None` when the parent is not ibus-daemon or its socket is not exactly
-/// one listening socket.
+/// daemon's own listening socket (WX-1230-06), so neither an inherited
+/// IBUS_ADDRESS nor the address file (both of which can name another
+/// daemon of the session) decides it. `None` when the parent is not
+/// ibus-daemon or does not hold exactly one listening socket.
 fn launcher_ibus_address() -> Option<String> {
     let parent = std::os::unix::process::parent_id();
     let comm = std::fs::read_to_string(format!("/proc/{parent}/comm")).ok()?;
