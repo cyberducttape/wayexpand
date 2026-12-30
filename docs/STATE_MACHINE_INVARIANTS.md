@@ -206,6 +206,25 @@ only across the final check and OS process creation; because spawn is a
 synchronous system call, the input reactor can wait briefly while that
 boundary is being established.
 
+In the IBus engine, a completed result also crosses a profile publication:
+it is admitted under the library `ProfileRouting::apply` chose for its
+context, and a publication that lands while the command runs decides it. A
+publication that changes the context's library, or makes its profile
+unavailable, retires the result; one that reuses the same library lets it
+through. Deterministic service tests drive each case
+(`a_publication_that_changes_the_library_retires_a_pending_result`,
+`a_profile_that_becomes_unavailable_retires_a_pending_result`,
+`a_publication_that_reuses_the_library_keeps_a_pending_result`), and
+`completed_results_fall_into_four_distinct_output_categories` checks that a
+completed result ends in exactly one of four distinct states: delivered
+(emitted, unverified), partial (uncertain, never retried), refused (the
+field's text no longer confirms the trigger) or retired (nothing emitted and
+nothing recorded, not a refusal). The IBus D-Bus handlers hold no
+`std::sync` lock across an `.await`: zbus requires their futures to be
+`Send`, which a held `MutexGuard` is not, so such code does not compile, and
+Clippy's default `await_holding_lock` lint (CI denies warnings) reports it
+too.
+
 ### Configuration reload
 
 - Only a fully validated, still-current configuration snapshot may replace the

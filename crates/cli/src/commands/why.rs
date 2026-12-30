@@ -1385,6 +1385,10 @@ fn verdict_text(
                     "This route types keystrokes and has not been allowed to replace typed text.",
                     "allow it with `compatibility_mode` (see `wayexpand doctor`), or run `wayexpand setup`",
                 ),
+                B::ProfileAssignmentsUnavailable => (
+                    "The application profile assignment file cannot be read, so matching is paused in every application.",
+                    "`wayexpand profile reset-assignments`",
+                ),
                 B::Other => (
                     "Matching is off for a reason this version of the CLI does not know.",
                     "`wayexpand doctor`",
