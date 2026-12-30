@@ -52,6 +52,8 @@ printf 'fail could not activate input source %s\n' "$3"
 exit 1
 STUB
 # The VTE introspection check passes unless a scenario says otherwise.
+# $STATE is expanded by the stub when it runs, not here.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\n[ ! -e "$STATE/no-vte" ]\n' >"$fake_bin/python3"
 # A clock that advances a second per reading, and a sleep that returns at
 # once: the deadlines expire after a few attempts, not after real seconds.
