@@ -2586,10 +2586,15 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
     // IBus terminal-preedit is a separate replacement contract: a terminal
     // does not expose surrounding text, so the engine holds a literal trigger
     // as preedit and commits the replacement without deleting client text.
-    // Treat that explicitly enabled path as configured for terminals only;
-    // target insertion remains a separate, unverified check below.
+    // Treat that explicitly enabled path as configured for terminals only,
+    // and only when its latest replacement was not refused: the same verdict
+    // `wayexpand why` and the GUI give (`TerminalFieldState`), so status
+    // never passes a terminal they report as refused. Target insertion
+    // remains a separate, unverified check below.
     if normal_fields.iter().any(|field| {
-        field.keys > 0 && field.terminal_purpose && field.terminal_preedit_active == Some(true)
+        field.keys > 0
+            && crate::telemetry::TerminalFieldState::of(field)
+                == Some(crate::telemetry::TerminalFieldState::PreeditReady)
     }) {
         return check(
             "surrounding-text",
@@ -3460,6 +3465,31 @@ mod tests {
         assert_eq!(
             surrounding_text_check(Some(&reading)).state,
             IbusCheckState::Fail
+        );
+
+        // A terminal whose latest preedit replacement was refused is not a
+        // ready replacement context, as `wayexpand why` reports it.
+        let refused = crate::telemetry::IbusTelemetry::new();
+        let field = refused.focus_in(None);
+        refused.content_type(Some(field), false);
+        refused.capabilities(Some(field), false);
+        refused.terminal_purpose(Some(field), true, true);
+        refused.key(Some(field), true);
+        refused.refusal(
+            Some(field),
+            crate::telemetry::IbusRefusal::SurroundingTextMismatch,
+        );
+        let reading = IbusStatusReading {
+            status: refused.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            crate::telemetry::TerminalFieldState::of(&reading.status.recent_fields[0]),
+            Some(crate::telemetry::TerminalFieldState::ReplacementRefused)
+        );
+        assert_ne!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
         );
     }
 

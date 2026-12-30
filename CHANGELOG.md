@@ -33,6 +33,12 @@ All notable changes to WayExpand are documented here.
   snippets and library settings. Previously, assigning Konsole to a profile
   written before IBus terminal support was set up turned that support off
   for Konsole. See docs/PROFILES.md.
+- IBus readiness counts a terminal using IBus terminal preedit as a
+  replacement context, though terminals share no surrounding text, so
+  `wayexpand ibus status` no longer fails such a terminal; a terminal whose
+  latest preedit replacement was refused still does not pass, matching
+  `wayexpand why`, and browsers stay fail-closed. Actual insertion remains
+  unverified.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,
