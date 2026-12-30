@@ -529,6 +529,10 @@ impl IbusEngineAdapter {
         let terminal = self.is_terminal_field();
         let preedit = self.engine.ibus_terminal_preedit();
         self.note(|telemetry, field| telemetry.terminal_purpose(field, terminal, preedit));
+        let contextless_preedit = self.missing_surrounding_preedit_active();
+        self.note(|telemetry, field| {
+            telemetry.preedit_without_surrounding(field, contextless_preedit)
+        });
     }
 
     fn advertises_surrounding_text(&self) -> bool {
@@ -3600,6 +3604,23 @@ mod terminal_preedit_tests {
         adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
         let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
         assert_eq!(field.terminal_preedit_active, Some(true));
+
+        let config = Config::parse(
+            "[settings]\nibus_preedit_without_surrounding = true\n[[expansion]]\ntrigger = \";a\"\nreplacement = \"b\"\n",
+        )
+        .unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_content_type(0, 0);
+        let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
+        assert!(!field.terminal_purpose);
+        assert_eq!(field.preedit_without_surrounding_active, Some(true));
+
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_PASSWORD, 0);
+        let field = telemetry.snapshot().recent_fields.last().unwrap().clone();
+        assert_eq!(field.preedit_without_surrounding_active, Some(false));
     }
 
     fn terminal_adapter(toml: &str, capabilities: u32) -> IbusEngineAdapter {

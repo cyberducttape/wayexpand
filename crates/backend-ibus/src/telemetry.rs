@@ -108,6 +108,11 @@ pub struct IbusFieldActivity {
     /// already be on.
     #[serde(default)]
     pub terminal_preedit_active: Option<bool>,
+    /// Whether the configured normal-field preedit fallback was active for
+    /// this field. This records the decision only; it never records text or
+    /// application identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preedit_without_surrounding_active: Option<bool>,
     pub surrounding_capability: bool,
     pub surrounding_reports: u64,
     pub surrounding_nonempty: bool,
@@ -656,6 +661,20 @@ impl IbusTelemetry {
             }
             field.terminal_purpose = terminal;
             field.terminal_preedit_active = preedit;
+        });
+    }
+
+    /// Record whether normal-field preedit was actually enabled for the
+    /// current field, separate from the persisted setting value.
+    pub fn preedit_without_surrounding(&self, field: Option<u64>, active: bool) {
+        self.update_field(field, |field| {
+            let active = Some(active);
+            if field.preedit_without_surrounding_active != active {
+                field.latest_match = IbusLatestMatch::Unknown;
+                field.latest_match_cleared = true;
+                field.last_refusal = None;
+            }
+            field.preedit_without_surrounding_active = active;
         });
     }
 
