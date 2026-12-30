@@ -14,6 +14,32 @@ wayexpand profile switch work
 `switch` activates a profile as the primary configuration. The current active
 library is checkpointed back to its profile before switching.
 
+### Which settings a profile controls
+
+A profile is a snippet library. Its snippets and its library settings are its
+own: `max_buffer_chars`, `undo_chord`, `template_env`, `allow_clipboard`,
+`clipboard_mode` and `disabled_groups`.
+
+The other settings describe the installation rather than a library: how keys
+are captured and output (`libei_token_persistence`, `fcitx5_direct_commit`,
+`raw_capture_apps`, `raw_capture_fallback_enabled`), which applications are
+terminals and how text reaches them (`terminal_apps`, `terminal_paste*`,
+`ibus_terminal_preedit`, `keystroke_max_chars`, `ibus_commit_max_chars`), the
+`compatibility_mode`, and preferences (`font_scale`, `usage_stats`,
+`refusal_notifications`). `wayexpand setup` writes them to the primary
+library, and they always come from there:
+
+- an application assigned to a profile is served with the primary library's
+  values, whatever the profile file says, and the profile follows when they
+  change;
+- `profile switch` replaces them in the activated text with the primary's
+  values (a key the primary leaves unset is removed), so switching to a
+  profile written before a setup does not undo it.
+
+So assigning Konsole to a profile created before IBus terminal support was set
+up keeps that support, and a profile cannot lower the compatibility mode or
+widen raw capture.
+
 ## Application defaults
 
 Use an exact desktop application ID to select a profile automatically:

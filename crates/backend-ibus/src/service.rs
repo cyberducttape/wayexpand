@@ -525,13 +525,26 @@ pub(crate) type EffectiveConfig = Result<(Arc<ValidatedConfig>, u64), String>;
 /// layers merged on top when `fleet` is set, then administrator policy. A
 /// layer that changes during the merge is retried rather than served as a
 /// mixed snapshot.
+///
+/// `installation` is given for an application profile: the primary
+/// library's installation settings replace the profile's own, after the
+/// layers are merged and before validation (WX-1229C-05).
 pub(crate) fn build_effective_config(
     snapshot: &ConfigSnapshot,
     fleet: bool,
     policy: &OrganizationPolicy,
+    installation: Option<&wayexpand_core::InstallationSettings>,
 ) -> EffectiveConfig {
     if !fleet {
-        return validate_config_for_policy(&snapshot.config, policy)
+        let validated = match installation {
+            Some(installation) => {
+                let mut config = (*snapshot.config).clone();
+                installation.apply_to(&mut config.settings);
+                validate_config_for_policy(&config, policy)
+            }
+            None => validate_config_for_policy(&snapshot.config, policy),
+        };
+        return validated
             .map(|validated| (validated, 0))
             .map_err(|error| error.safe_summary());
     }
@@ -555,6 +568,10 @@ pub(crate) fn build_effective_config(
         let after = FleetConfig::standard_source_signature_for_policy(policy);
         if before != after {
             continue;
+        }
+        let mut merged = merged;
+        if let Some(installation) = installation {
+            installation.apply_to(&mut merged.config.settings);
         }
         for violation in &merged.policy_violations {
             warn!(
@@ -1482,7 +1499,8 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let telemetry = Arc::new(IbusTelemetry::new());
     telemetry.set_config_active_path(&path);
     let (initial_validated, initial_fleet_signature) = if fleet {
-        build_effective_config(&initial_snapshot, true, &policy).map_err(IbusServiceError::Fleet)?
+        build_effective_config(&initial_snapshot, true, &policy, None)
+            .map_err(IbusServiceError::Fleet)?
     } else {
         (
             validate_config_for_policy(&initial_snapshot.config, &policy)?,
@@ -1654,7 +1672,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                 let snapshot = reload_store.snapshot();
                 let next_generation = generation.wrapping_add(1);
                 let validated =
-                    match build_effective_config(&snapshot, fleet, &reload_policy) {
+                    match build_effective_config(&snapshot, fleet, &reload_policy, None) {
                         Ok((validated, signature)) => {
                             fleet_signature = signature;
                             validated

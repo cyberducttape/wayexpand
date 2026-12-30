@@ -157,6 +157,10 @@ fn record_reload_failure(error: &anyhow::Error) {
 
 pub struct ReloadableConfig {
     path: PathBuf,
+    /// The primary library: the path the daemon started with. While an
+    /// application profile is served (`path` differs), the profile inherits
+    /// the primary's installation settings (WX-1229C-05).
+    primary_path: PathBuf,
     /// Latest immutable revision observed by the configuration worker. The
     /// reactor compares this token only; it never enumerates fleet paths.
     source_revision: Option<SourceRevision>,
@@ -212,6 +216,9 @@ struct InFlightReload {
 struct SourceRevision {
     primary: Option<FileStamp>,
     fleet: u64,
+    /// While a profile is served: the primary library it inherits its
+    /// installation settings from, so editing them rebuilds the profile.
+    inherited: Option<Option<FileStamp>>,
 }
 
 enum ConfigWorkResult {
@@ -301,14 +308,33 @@ struct RetiredEngine {
     waker: Option<crate::waker::Waker>,
 }
 
-fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildResult {
+/// `inherit_from` is the primary library while `path` is an application
+/// profile: the profile is served with the primary's installation settings,
+/// applied before validation (WX-1229C-05). A primary that cannot be loaded
+/// fails the build, so the profile's applications pause rather than run
+/// with settings the installation never chose.
+fn build_config(
+    path: &Path,
+    inherit_from: Option<&Path>,
+    fleet: bool,
+    policy: &OrganizationPolicy,
+) -> BuildResult {
     for attempt in 0..MAX_CONSISTENCY_ATTEMPTS {
         let fleet_before = if fleet {
             standard_fleet_signature(policy)
         } else {
             0
         };
-        let loaded = load_for_mode(path, fleet, policy);
+        let loaded = load_for_mode(path, fleet, policy).and_then(|(mut config, stamp)| {
+            if let Some(primary) = inherit_from {
+                let (primary, _) = load_for_mode(primary, fleet, policy).map_err(|error| {
+                    error.context("the primary library, whose installation settings the profile inherits, could not be loaded")
+                })?;
+                wayexpand_core::InstallationSettings::of(&primary.settings)
+                    .apply_to(&mut config.settings);
+            }
+            Ok((config, stamp))
+        });
         let fleet_after = if fleet {
             standard_fleet_signature(policy)
         } else {
@@ -363,8 +389,14 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
     wayexpand_core::config_fingerprint(config).map_err(anyhow::Error::from)
 }
 
-fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {
+fn source_revision(
+    path: &Path,
+    inherit_from: Option<&Path>,
+    fleet: bool,
+    policy: &OrganizationPolicy,
+) -> SourceRevision {
     SourceRevision {
+        inherited: inherit_from.map(file_stamp),
         primary: file_stamp(path),
         fleet: if fleet {
             standard_fleet_signature(policy)
@@ -378,17 +410,18 @@ fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> Sou
 /// The reactor receives only the immutable source revision and prepared build.
 fn config_work(
     path: &Path,
+    inherit_from: Option<&Path>,
     fleet: bool,
     policy: &OrganizationPolicy,
     known_revision: Option<SourceRevision>,
     force: bool,
 ) -> ConfigWorkResult {
-    let before = source_revision(path, fleet, policy);
+    let before = source_revision(path, inherit_from, fleet, policy);
     if !force && known_revision == Some(before) {
         return ConfigWorkResult::Unchanged(before);
     }
-    let built = build_config(path, fleet, policy);
-    let after = source_revision(path, fleet, policy);
+    let built = build_config(path, inherit_from, fleet, policy);
+    let after = source_revision(path, inherit_from, fleet, policy);
     if before != after {
         return ConfigWorkResult::Stale;
     }
@@ -441,7 +474,7 @@ impl ReloadableConfig {
         // changes during startup, the first integrity scan will see it rather
         // than accepting a post-load signature for an engine built from older
         // contents.
-        let initial_revision = source_revision(&path, fleet, &policy);
+        let initial_revision = source_revision(&path, None, fleet, &policy);
         let (config, _stamp) = load_for_mode(&path, fleet, &policy)?;
         let enabled_expansions = config
             .expansion
@@ -492,6 +525,7 @@ impl ReloadableConfig {
             .is_none_or(|watcher| !watcher.complete)
             .then(|| Instant::now() + WATCHER_RETRY_INTERVAL);
         Ok(Self {
+            primary_path: path.clone(),
             path,
             source_revision: Some(initial_revision),
             retry_state: ReloadRetryState::default(),
@@ -830,6 +864,7 @@ impl ReloadableConfig {
         let (sender, result) = mpsc::sync_channel(1);
         let path = self.path.clone();
         let in_flight_path = path.clone();
+        let inherit_from = (self.path != self.primary_path).then(|| self.primary_path.clone());
         let fleet = self.fleet;
         let policy = self.policy.clone();
         let known_revision = self.source_revision;
@@ -838,7 +873,14 @@ impl ReloadableConfig {
             .name("wayexpand-config-worker".into())
             .spawn(move || {
                 // A dropped receiver (daemon stopping) just discards it.
-                let work = config_work(&path, fleet, &policy, known_revision, force);
+                let work = config_work(
+                    &path,
+                    inherit_from.as_deref(),
+                    fleet,
+                    &policy,
+                    known_revision,
+                    force,
+                );
                 let _ = sender.send(work);
                 if let Some(waker) = waker {
                     waker.wake();

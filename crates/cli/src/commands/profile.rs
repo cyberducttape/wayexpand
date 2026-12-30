@@ -155,6 +155,17 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
             let target = root.join(format!("{name}.toml"));
             let selected = Config::load_read_only(&target)
                 .map_err(|error| config_load_error(&target, error))?;
+            let current = Config::load_versioned(&config_path)
+                .map_err(|error| config_load_error(&config_path, error))?;
+            // WX-1229C-05: the installation settings `wayexpand setup` chose
+            // stay; the profile brings its snippets and library settings.
+            let selected = wayexpand_core::InstallationSettings::carry_into(&selected, &current)
+                .map_err(|error| {
+                    config_error(format!(
+                        "profile library is invalid: {}",
+                        error.safe_summary()
+                    ))
+                })?;
             wayexpand_core::FleetConfig::validate_library(
                 selected.config.clone(),
                 config_path.parent().unwrap_or_else(|| Path::new(".")),
@@ -165,8 +176,6 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     error.safe_summary()
                 ))
             })?;
-            let current = Config::load_versioned(&config_path)
-                .map_err(|error| config_load_error(&config_path, error))?;
             ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
             if let Some(active_profile) = active.as_deref() {
                 let previous = root.join(format!("{active_profile}.toml"));

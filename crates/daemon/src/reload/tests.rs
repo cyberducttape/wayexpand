@@ -449,6 +449,7 @@ fn applying_reload_records_the_worker_source_revision() {
     let revision = SourceRevision {
         primary: file_stamp(&path),
         fleet: 0x51_7a_9e,
+        inherited: None,
     };
 
     config.apply_reload(
@@ -1603,4 +1604,73 @@ fn a_partial_configuration_watcher_is_retried_until_complete() {
     assert_eq!(config.watcher_retry_at, None);
     drop(config);
     let _ = fs::remove_dir_all(base);
+}
+
+/// WX-1229C-05: a profile is served with the primary library's
+/// installation settings, so a profile written before IBus terminal
+/// support or terminal paste was set up cannot turn them off for its
+/// applications; the profile's own snippets and library settings stay.
+/// Editing the primary's installation settings rebuilds the served profile.
+#[test]
+fn a_profile_inherits_the_primary_installation_settings() {
+    let (directory, base_path) = isolated_temporary_config();
+    let profiles = directory.join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = profiles.join("work.toml");
+    write_config(
+        &base_path,
+        &format!(
+            "[settings]\nibus_terminal_preedit = true\nterminal_paste = \"always\"\nmax_buffer_chars = 64\n{}",
+            config_text("base")
+        ),
+    );
+    write_config(
+        &profile,
+        &format!(
+            "[settings]\nibus_terminal_preedit = false\nterminal_paste = \"off\"\nmax_buffer_chars = 96\n{}",
+            config_text("work")
+        ),
+    );
+    let mut config =
+        ReloadableConfig::load_with_policy(&base_path, OrganizationPolicy::default()).unwrap();
+    config.switch_path(profile.clone());
+    config.finish_pending_reload();
+    assert!(config.healthy());
+    assert!(config.engine.ibus_terminal_preedit());
+    assert_eq!(
+        config.engine.terminal_paste(),
+        wayexpand_core::TerminalPaste::Always
+    );
+    // Library settings and snippets are the profile's own.
+    assert_eq!(config.engine.max_buffer_chars(), 96);
+    let result = config
+        .engine
+        .process(InputEvent::Text(":x".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert, "work");
+
+    // The primary's installation settings change: the profile follows.
+    write_config(
+        &base_path,
+        &format!(
+            "[settings]\nibus_terminal_preedit = false\nterminal_paste = \"off\"\n{}",
+            config_text("base")
+        ),
+    );
+    config.reload_now();
+    config.finish_pending_reload();
+    assert!(!config.engine.ibus_terminal_preedit());
+    assert_eq!(
+        config.engine.terminal_paste(),
+        wayexpand_core::TerminalPaste::Off
+    );
+
+    // A primary that cannot be loaded fails the profile closed.
+    write_config(&base_path, "not valid = [toml");
+    config.reload_now();
+    config.finish_pending_reload();
+    assert_eq!(config.status_state(), "reload-rejected");
+    fs::remove_dir_all(directory).unwrap();
 }

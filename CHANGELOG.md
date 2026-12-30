@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Application profiles no longer override installation settings. Capture
+  and output routing, terminal handling (`ibus_terminal_preedit`,
+  `terminal_apps`, `terminal_paste*`), `compatibility_mode` and front-end
+  preferences always come from the primary library, both while an assigned
+  application is served and after `profile switch`; a profile keeps its
+  snippets and library settings. Previously, assigning Konsole to a profile
+  written before IBus terminal support was set up turned that support off
+  for Konsole. See docs/PROFILES.md.
 - An edit to an application profile of the default library is checked
   against the shared snippet layers, as the default library is; it was
   checked alone although the daemon and the IBus engine serve profiles with
