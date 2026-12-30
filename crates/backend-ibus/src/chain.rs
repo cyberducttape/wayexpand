@@ -2583,6 +2583,22 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             None,
         );
     }
+    // IBus terminal-preedit is a separate replacement contract: a terminal
+    // does not expose surrounding text, so the engine holds a literal trigger
+    // as preedit and commits the replacement without deleting client text.
+    // Treat that explicitly enabled path as configured for terminals only;
+    // target insertion remains a separate, unverified check below.
+    if normal_fields.iter().any(|field| {
+        field.keys > 0 && field.terminal_purpose && field.terminal_preedit_active == Some(true)
+    }) {
+        return check(
+            "surrounding-text",
+            "Replacement context observed",
+            IbusCheckState::Pass,
+            "a recent terminal field used enabled IBus preedit; terminal replacement does not rely on surrounding text, and actual insertion remains unverified",
+            None,
+        );
+    }
     if normal_fields.iter().any(|field| field.keys > 0) {
         let detail = if normal_fields
             .iter()
@@ -3411,6 +3427,40 @@ mod tests {
         let unknown = surrounding_text_check(Some(&no_field_activity));
         assert_eq!(unknown.state, IbusCheckState::Unknown);
         assert_eq!(unknown.problem_id, None);
+    }
+
+    #[test]
+    fn enabled_terminal_preedit_is_a_terminal_only_replacement_context() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.capabilities(Some(field), false);
+        telemetry.terminal_purpose(Some(field), true, true);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+
+        let terminal = surrounding_text_check(Some(&reading));
+        assert_eq!(terminal.state, IbusCheckState::Pass);
+        assert!(terminal.detail.contains("terminal field"));
+        assert!(terminal.detail.contains("unverified"));
+
+        let browser = crate::telemetry::IbusTelemetry::new();
+        let field = browser.focus_in(None);
+        browser.content_type(Some(field), false);
+        browser.capabilities(Some(field), false);
+        browser.terminal_purpose(Some(field), false, true);
+        browser.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: browser.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Fail
+        );
     }
 
     #[test]
