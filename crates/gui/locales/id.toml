@@ -405,6 +405,7 @@ save_continue = "Simpan dan lanjutkan"
 discard = "Buang"
 delete_button = "Hapus cuplikan"
 profile_automatic_active = "Profil yang dipilih aplikasi: {name}"
+profile_service_active = "Profil Quick Picker dan pintasan: {name}"
 
 [editor]
 trigger = "Pemicu"

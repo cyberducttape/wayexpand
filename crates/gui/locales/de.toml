@@ -405,6 +405,7 @@ save_continue = "Speichern und fortfahren"
 discard = "Verwerfen"
 delete_button = "Snippet löschen"
 profile_automatic_active = "Von der App ausgewähltes Profil: {name}"
+profile_service_active = "Profil für Schnellwähler und Tastenkürzel: {name}"
 
 [editor]
 trigger = "Auslöser"

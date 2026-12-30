@@ -408,6 +408,7 @@ save_continue = "Save and continue"
 discard = "Discard"
 delete_button = "Delete snippet"
 profile_automatic_active = "Application-selected profile: {name}"
+profile_service_active = "Quick Picker and hotkey profile: {name}"
 
 [editor]
 trigger = "Trigger"
