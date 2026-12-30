@@ -33,6 +33,13 @@ All notable changes to WayExpand are documented here.
   snippets and library settings. Previously, assigning Konsole to a profile
   written before IBus terminal support was set up turned that support off
   for Konsole. See docs/PROFILES.md.
+- A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
+  in its plan, every choice recorded before the logout that it does not
+  repeat (a raw-keyboard fallback recorded by an earlier release, which is
+  not repeated because app-scoped evdev beside IBus is currently
+  unavailable; a changed compatibility mode; an updated build) instead of
+  finishing silently with a different plan. Showing that plan reads the
+  configuration without migrating it.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,
