@@ -93,6 +93,10 @@ case "${WX_GNOME_VTE_PROBE_ROUNDS:-3}" in
         exit 2
         ;;
 esac
+# The VTE checks' order and failure paths, driven by stand-in commands in a
+# second, before any GNOME starts: a stand-in probe failure must never keep
+# the required WayExpand terminal checks from running (WX-1230-01).
+sh "$project_dir/scripts/test-gnome-e2e-vte.sh"
 if [ -z "$only" ]; then
     if [ -z "$browser_bin" ] || [ ! -x "$browser_bin" ]; then
         printf '%s\n' "error: Google Chrome is required (or set E2E_BROWSER_BIN)" >&2
@@ -215,6 +219,8 @@ cat >"$work/session.sh" <<'EOF'
 set -eu
 . "$E2E_STATE_HELPER"
 . "$E2E_DBUS_HELPER"
+# shellcheck source=scripts/gnome-e2e-vte.sh
+. "$E2E_VTE_HELPER"
 browser_bin=${E2E_BROWSER_BIN:?E2E_BROWSER_BIN must identify the browser executable}
 display=wayexpand-gnome-e2e
 log() { printf '%s\n' "$*"; }
@@ -608,12 +614,12 @@ assert_engine_is_build_under_test() {
         fi
         if [ -n "$engine_address" ]; then
             registry="the engine's daemon ($engine_address)"
-            engines=$(IBUS_ADDRESS=$engine_address ibus list-engine --name-only 2>/dev/null || true)
+            engines=$(IBUS_ADDRESS=$engine_address timeout 10 ibus list-engine --name-only 2>/dev/null || true)
         elif [ -n "$daemon_pid" ] && [ "$address_pid" = "$daemon_pid" ]; then
             # No address in the engine's environment: the ambient query is
             # evidence only when the address file names the same daemon.
             registry="the address file's daemon, which is the engine's"
-            engines=$(ibus list-engine --name-only 2>/dev/null || true)
+            engines=$(timeout 10 ibus list-engine --name-only 2>/dev/null || true)
         fi
         if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
             && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
@@ -648,93 +654,6 @@ assert_engine_is_build_under_test() {
     log "fail $identity_label no live WayExpand engine from this build is connected to the ibus-daemon that launched it, with the private components registered"
     cat "$identity_file"
     exit 1
-}
-
-# Measure whether an IBus engine can replace a trigger in a VTE terminal,
-# which reports no surrounding text: forwarded BackSpaces, then the
-# replacement as CommitText or as forwarded keys, through GTK's IBus module
-# and through GNOME's own input method (GTK's Wayland module). The results are
-# reported as "probe" lines; they decide the design and fail nothing yet.
-run_vte_probe() {
-    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Vte", "3.91")' \
-        >/dev/null 2>&1; then
-        if [ "${E2E_REQUIRE_VTE:-0}" = 1 ]; then
-            log "fail gnome-vte-dependencies E2E_REQUIRE_VTE=1, but the GTK 4 VTE introspection data (gir1.2-vte-3.91 / vte291-gtk4) is not installed"
-        else
-            log "probe gnome-vte skipped: the GTK 4 VTE introspection data is not installed"
-        fi
-        return 0
-    fi
-    if ! ibus list-engine --name-only 2>/dev/null | grep -Fx wxprobe-commit >/dev/null; then
-        log "fail gnome-vte-terminal-preedit IBus did not load the stand-in probe engine"
-        return 0
-    fi
-    saved_sources=$(gsettings get org.gnome.desktop.input-sources sources)
-    gsettings set org.gnome.desktop.input-sources sources \
-        "$(printf '%s' "$saved_sources" | sed "s/]\$/, ('ibus', 'wxprobe-commit'), ('ibus', 'wxprobe-keys')]/")"
-    for probe_engine in commit keys; do
-        tries=50
-        until "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus "wxprobe-$probe_engine" \
-            >"$E2E_WORK/vte-probe-activate-$probe_engine.log" 2>&1; do
-            tries=$((tries - 1))
-            if [ "$tries" -le 0 ]; then
-                log "probe gnome-vte-$probe_engine error: GNOME could not activate the probe engine: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-activate-$probe_engine.log")"
-                continue 2
-            fi
-            sleep 0.1
-        done
-        tries=100
-        until ibus engine 2>/dev/null | grep -Fx "wxprobe-$probe_engine" >/dev/null; do
-            tries=$((tries - 1))
-            if [ "$tries" -le 0 ]; then
-                log "probe gnome-vte-$probe_engine error: IBus did not switch to the probe engine"
-                continue 2
-            fi
-            sleep 0.1
-        done
-        probe_rounds=${E2E_VTE_PROBE_ROUNDS:-3}
-        for probe_run in $(seq "$probe_rounds" | sed 's/^/ibus:/; p; s/^ibus:/wayland:/'); do
-            probe_im=${probe_run%%:*}
-            probe_case="vte-$probe_im-$probe_engine-${probe_run#*:}"
-            rm -f "$XDG_RUNTIME_DIR/wxprobe-contexts.log"
-            run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"
-            log "probe gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
-            log "probe gnome-$probe_case-context $(grep -F trigger "$XDG_RUNTIME_DIR/wxprobe-contexts.log" 2>/dev/null | tail -n 1)"
-            if ! grep -q '^probe-result' "$E2E_WORK/vte-probe-$probe_case.log"; then
-                tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
-            fi
-        done
-    done
-    gsettings set org.gnome.desktop.input-sources sources "$saved_sources"
-    if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus wayexpand \
-        >"$E2E_WORK/vte-probe-restore.log" 2>&1; then
-        log "fail gnome-vte-terminal-preedit GNOME could not reactivate WayExpand: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-restore.log")"
-        return 0
-    fi
-    tries=100
-    until ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; do
-        tries=$((tries - 1))
-        if [ "$tries" -le 0 ]; then
-            log "fail gnome-vte-terminal-preedit IBus did not switch back to WayExpand"
-            return 0
-        fi
-        sleep 0.1
-    done
-    # WayExpand's own engine with ibus_terminal_preedit: the trigger is held
-    # as preedit and replaced, so the terminal receives only the replacement.
-    for probe_run in $(seq "$probe_rounds" | sed 's/^/ibus:/; p; s/^ibus:/wayland:/'); do
-        probe_im=${probe_run%%:*}
-        probe_case="vte-wayexpand-$probe_im-${probe_run#*:}"
-        run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im"
-        if vte_received_exactly "$probe_case" expanded; then
-            log "pass gnome-$probe_case the terminal received only the replacement"
-        else
-            log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
-            tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
-        fi
-    done
-    run_vte_preedit_off_cases
-    run_vte_restart_cases
 }
 
 # The IBus engine's published configuration generation and key count, from
@@ -837,37 +756,67 @@ wayexpand_engine_pid() {
     printf '%s' "$1"
 }
 
+# The PID of the ibus-daemon that the ambient "ibus" command reaches for this
+# session's display, from its bus address file.
+session_ibus_daemon_pid() {
+    sed -n 's/^IBUS_DAEMON_PID=//p' \
+        "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1
+}
+
 # Restart the session's ibus-daemon with "ibus restart", then wait until a new
 # engine process of this build serves WayExpand as the active engine.
 # "ibus restart" re-executes the daemon under the same PID, so the engine's
-# PID is what proves the restart happened.
+# PID is what proves the restart happened. The restart must reach the daemon
+# that serves WayExpand, and a GNOME Shell that exits meanwhile is reported
+# as such, not as a WayExpand result.
 restart_ibus_daemon() {
     restart_case=$1
+    restart_log="$E2E_WORK/ibus-restart-$restart_case.log"
     old_engine=$(wayexpand_engine_pid) || {
         log "fail gnome-$restart_case no WayExpand engine process ran before the restart"
         return 1
     }
-    if ! ibus restart >"$E2E_WORK/ibus-restart-$restart_case.log" 2>&1; then
-        log "fail gnome-$restart_case ibus restart failed: $(tr '\n' ' ' <"$E2E_WORK/ibus-restart-$restart_case.log")"
+    # shellcheck disable=SC2046 # three whitespace-separated integers
+    old_daemon=$(set -- $(engine_connection) && printf '%s' "${2:-}")
+    ambient_daemon=$(session_ibus_daemon_pid)
+    printf 'engine %s served by ibus-daemon %s; ibus reaches ibus-daemon %s\n' \
+        "$old_engine" "${old_daemon:-unknown}" "${ambient_daemon:-unknown}" >"$restart_log"
+    if [ -z "$old_daemon" ] || [ "$old_daemon" != "$ambient_daemon" ]; then
+        log "fail gnome-$restart_case harness: ibus would restart ibus-daemon ${ambient_daemon:-unknown}, but WayExpand is served by ${old_daemon:-unknown}"
         return 1
     fi
-    restart_tries=300
+    # Send the restart to the socket that daemon itself listens on, never to
+    # whatever an address file or an inherited IBUS_ADDRESS names
+    # (WX-1230B-05), under one deadline for the whole recovery.
+    restart_address=$(daemon_listen_address "$old_daemon")
+    if [ -z "$restart_address" ]; then
+        log "fail gnome-$restart_case harness: the listening socket of ibus-daemon $old_daemon could not be read"
+        return 1
+    fi
+    restart_deadline=$(($(now_seconds) + 40))
+    if ! IBUS_ADDRESS=$restart_address timeout 30 ibus restart >>"$restart_log" 2>&1; then
+        log "fail gnome-$restart_case ibus restart failed: $(tr '\n' ' ' <"$restart_log")"
+        return 1
+    fi
     while :; do
         new_engine=$(wayexpand_engine_pid || true)
         if [ -n "$new_engine" ] && [ "$new_engine" != "$old_engine" ] \
             && ! kill -0 "$old_engine" 2>/dev/null \
-            && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
+            && active_ibus_engine_is wayexpand; then
             break
         fi
-        restart_tries=$((restart_tries - 1))
-        if [ "$restart_tries" -le 0 ]; then
-            log "fail gnome-$restart_case IBus did not serve WayExpand from a new engine process (engine $old_engine -> ${new_engine:-none}, active $(ibus engine 2>&1 | head -n 1))"
+        if ! kill -0 "$shell_pid" 2>/dev/null; then
+            log "fail gnome-$restart_case infrastructure: GNOME Shell exited during the IBus restart (engine $old_engine -> ${new_engine:-none}); this is no WayExpand result, see the Shell's log"
+            return 1
+        fi
+        if [ "$(now_seconds)" -ge "$restart_deadline" ]; then
+            log "fail gnome-$restart_case IBus did not serve WayExpand from a new engine process (engine $old_engine -> ${new_engine:-none}, ibus-daemon $old_daemon -> $(session_ibus_daemon_pid), active $(timeout 5 ibus engine 2>&1 | head -n 1))"
             return 1
         fi
         sleep 0.1
     done
     assert_engine_is_build_under_test "engine-identity-$restart_case"
-    printf 'engine %s -> %s\n' "$old_engine" "$new_engine" >>"$E2E_WORK/ibus-restart-$restart_case.log"
+    printf 'engine %s -> %s\n' "$old_engine" "$new_engine" >>"$restart_log"
 }
 
 # A trigger prefix held as preedit when ibus-daemon restarts (WX-1226C-06):
@@ -2312,6 +2261,7 @@ env -i \
     E2E_CONTROLLER_UUID="$controller_uuid" \
     E2E_STATE_HELPER="$project_dir/scripts/gnome-extension-state.sh" \
     E2E_DBUS_HELPER="$project_dir/scripts/gnome-extension-dbus.sh" \
+    E2E_VTE_HELPER="$project_dir/scripts/gnome-e2e-vte.sh" \
     dbus-run-session -- "$work/session.sh" >"$work/results.txt" 2>"$work/session.log" || status=$?
 # The runtime-version check ran before the private session. Add its saved
 # result after the session log has been collected for the checkpoint gate.
