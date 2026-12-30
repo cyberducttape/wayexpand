@@ -487,6 +487,17 @@ fn health_report(
     health_report_for_route(config_path, config_valid, daemon, None)
 }
 
+/// Whether the daemon's status fields may be trusted: not when its protocol
+/// or build differs from this CLI's or cannot be verified.
+fn daemon_status_trusted(daemon: Option<&serde_json::Value>) -> bool {
+    // Judged as if the configuration were valid: an invalid one must not
+    // hide a daemon of another build.
+    !matches!(
+        classify_health(true, daemon).2,
+        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
+    )
+}
+
 fn health_report_for_route(
     config_path: &std::path::Path,
     config_valid: bool,
@@ -497,10 +508,10 @@ fn health_report_for_route(
         Some(ibus) => classify_ibus_health(config_valid, ibus),
         None => classify_health(config_valid, daemon),
     };
-    let status_trusted = !matches!(
-        reason,
-        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
-    );
+    // Whether the daemon's own fields may be read depends on the daemon,
+    // even when the IBus engine decides health: a companion of another
+    // build or protocol is never trusted.
+    let status_trusted = daemon_status_trusted(daemon);
     let trusted_daemon = daemon.filter(|_| status_trusted);
     let safety = route_safety(trusted_daemon);
     let integrity = output_integrity(trusted_daemon);
@@ -723,10 +734,7 @@ pub(crate) fn health_command(args: Args) -> Result<()> {
     let (mut report, state, code, reason, matching_available) =
         health_report_for_route(&config_path, config_valid, daemon.as_ref(), ibus.as_ref());
     crate::commands::make_report_actions_runnable(&mut report);
-    let daemon_status_trusted = !matches!(
-        reason,
-        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
-    );
+    let daemon_status_trusted = daemon_status_trusted(daemon.as_ref());
     let safety = &report["route_safety"];
 
     if json {
@@ -1287,6 +1295,13 @@ mod tests {
             classify_ibus_health(false, &ready).2,
             "configuration_invalid"
         );
+        // A companion of another build is not trusted for its own fields,
+        // although the engine decides health.
+        let mut mismatched = companion.clone();
+        mismatched["daemon_commit"] = "0000000".into();
+        mismatched["daemon_version"] = "0.0.1".into();
+        assert!(!super::daemon_status_trusted(Some(&mismatched)));
+        assert!(super::daemon_status_trusted(Some(&companion)));
     }
 
     #[test]
