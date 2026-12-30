@@ -238,10 +238,17 @@ fn build_libraries(
     fleet: bool,
     policy: &OrganizationPolicy,
     installation: Option<&InstallationSettings>,
+    reuse: &dyn Fn(&str) -> Option<Arc<ValidatedConfig>>,
 ) -> HashMap<String, Option<Arc<ValidatedConfig>>> {
     let mut libraries = HashMap::new();
     for profile in assignments.applications.values() {
         if libraries.contains_key(profile) {
+            continue;
+        }
+        // WX-1229C-09: a profile whose sources did not change keeps its
+        // validated library; only changed profiles are loaded again.
+        if let Some(unchanged) = reuse(profile) {
+            libraries.insert(profile.clone(), Some(unchanged));
             continue;
         }
         let path = profile_library_path(primary_path, Some(profile));
@@ -272,8 +279,37 @@ fn build_libraries(
     libraries
 }
 
+/// The library `previous` serves for `profile`, when it was built from
+/// exactly the sources `current` records for it: the same profile file
+/// stamp, snippet layers and inherited installation settings.
+fn reusable_library(
+    previous: Option<&ProfileLibraries>,
+    previous_sources: Option<&SourceSignature>,
+    current: &SourceSignature,
+    profile: &str,
+) -> Option<Arc<ValidatedConfig>> {
+    let previous_sources = previous_sources?;
+    if previous_sources.layers != current.layers
+        || previous_sources.installation != current.installation
+    {
+        return None;
+    }
+    let stamp_of = |sources: &SourceSignature| {
+        sources
+            .profiles
+            .iter()
+            .find(|(name, _)| name == profile)
+            .map(|(_, stamp)| *stamp)
+    };
+    let stamp = stamp_of(current)?;
+    if stamp.is_none() || stamp_of(previous_sources) != Some(stamp) {
+        return None;
+    }
+    previous?.libraries.get(profile).cloned().flatten()
+}
+
 /// Everything a rebuild depends on.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SourceSignature {
     assignments: FileStamp,
     /// Why the assignments could not be read, if they could not. A repair
@@ -449,6 +485,10 @@ fn refresh_with(
         .lock()
         .map(|slot| slot.generation)
         .unwrap_or_default();
+    // The last coherent publication and the sources it was built from:
+    // `built` is recorded only with a coherent publication.
+    let previous_published = libraries.lock().ok().map(|slot| Arc::clone(&slot));
+    let previous_sources = built.clone();
     let mut published = None;
     for attempt in 0..BUILD_ATTEMPTS {
         let (assignments, assignments_error, before) =
@@ -468,12 +508,21 @@ fn refresh_with(
             ));
             break;
         };
+        let reuse = |profile: &str| {
+            reusable_library(
+                previous_published.as_deref(),
+                previous_sources.as_ref(),
+                &before,
+                profile,
+            )
+        };
         let profile_libraries = build_libraries(
             primary_path,
             &assignments,
             fleet,
             policy,
             before.installation.as_ref(),
+            &reuse,
         );
         after_build(attempt);
         // Read with the same fallback, so a rejected file still being
@@ -576,6 +625,64 @@ mod tests {
         }
     }
 
+    /// WX-1229C-09: a rebuild keeps the validated library of every profile
+    /// whose file did not change and loads only the changed one.
+    #[test]
+    fn a_rebuild_reuses_unchanged_profiles() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-profile-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        private_dir(&root);
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        private_file(
+            &profiles.join("applications.toml"),
+            "[applications]\n\"org.example.a\" = \"a\"\n\"org.example.b\" = \"b\"\n",
+        );
+        let library =
+            |text: &str| format!("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"{text}\"\n");
+        private_file(&profiles.join("a.toml"), &library("A"));
+        private_file(&profiles.join("b.toml"), &library("B v1"));
+        let primary = validated(&library("Home"));
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        let mut served = || {
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let libraries = Arc::clone(&slot.lock().unwrap());
+            let get = |name: &str| libraries.libraries.get(name).cloned().flatten().unwrap();
+            (get("a"), get("b"))
+        };
+        let (a1, b1) = served();
+        private_file(&profiles.join("b.toml"), &library("B v2 edited"));
+        let (a2, b2) = served();
+        assert!(Arc::ptr_eq(&a1, &a2), "unchanged profile was rebuilt");
+        assert!(!Arc::ptr_eq(&b1, &b2), "changed profile was not rebuilt");
+        let slot_now = Arc::clone(&slot.lock().unwrap());
+        assert_eq!(
+            replacement(slot_now.choose(Some("org.example.b"), &primary)).as_deref(),
+            Some("B v2 edited")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// WX-1229C-09: cost of one loader rebuild and of an unchanged poll
     /// for 1, 10, 50 and 100 assigned profiles of 50 snippets each. Run with
     /// `cargo test -p wayexpand-backend-ibus --release loader_cost -- --ignored --nocapture`.
@@ -635,7 +742,25 @@ mod tests {
                 );
             }
             let poll = started.elapsed() / 10;
-            eprintln!("profiles={count:>3} rebuild={rebuild:?} unchanged_poll={poll:?}");
+            private_file(
+                &profiles.join("p0.toml"),
+                "[[expansion]]\ntrigger = \";edited\"\nreplacement = \"Edited profile\"\n",
+            );
+            let started = std::time::Instant::now();
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let one_edit = started.elapsed();
+            eprintln!(
+                "profiles={count:>3} rebuild={rebuild:?} one_profile_edited={one_edit:?} unchanged_poll={poll:?}"
+            );
             std::fs::remove_dir_all(&root).unwrap();
         }
     }
