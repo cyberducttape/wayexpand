@@ -296,8 +296,10 @@ pub fn current_pause_agreement(
     applied: Option<bool>,
     applied_operation: Option<&str>,
 ) -> PauseAgreement {
+    // Without a pause path nothing can be recorded, and the engine reads
+    // the state as absent then; agree with it rather than claim a pause.
     let recorded = wayexpand_core::expansion_pause_path()
-        .map_or(ExpansionPauseReading::Unknown, |path| {
+        .map_or(ExpansionPauseReading::Absent, |path| {
             wayexpand_core::read_expansion_pause_at(&path)
         });
     pause_agreement(&recorded, applied, applied_operation)
