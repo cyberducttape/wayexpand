@@ -9,6 +9,12 @@ All notable changes to WayExpand are documented here.
   repeat (a raw-keyboard fallback from `--evdev-apps`, which needs its own
   approval; a changed compatibility mode; an updated build) instead of
   finishing silently with a different plan.
+- Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
+  (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
+  program off from the bus, exhaust its memory, or panic it). The
+  RUSTSEC-2026-0724 exception is dropped from deny.toml now that the
+  advisory's patched ranges (`^5.19.1` and `>= 6.9.0`) cover both zbus
+  versions in use.
 - An edit to an application profile of the default library is checked
   against the shared snippet layers, as the default library is; it was
   checked alone although the daemon and the IBus engine serve profiles with

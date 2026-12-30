@@ -15,19 +15,13 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # zbus 5. ashpd 0.14 already uses zbus 6. Drop these exceptions after the
 # workspace integrations and AT-SPI stack move to zbus 6.
 #
-# RUSTSEC-2026-0724 (zbus stops reading at an unknown header field) lists only
-# zbus >= 6.9.0 as patched, but zbus 5.19.1, which Cargo.lock pins, carries the
-# same fix (its release notes name the advisory; upstream #2264). zbus 6 is
-# already at 6.9.0. Drop this exception once advisory-db lists 5.19.1 as
-# patched.
-# scripts/check-zbus-advisory-exception.py (run in CI) keeps it version-specific:
-# it fails if Cargo.lock or fuzz/Cargo.lock resolves a zbus below 5.19.1 or
-# 6.9.0, a prerelease, a malformed version, or a non-crates.io source.
+# RUSTSEC-2026-0724 needs no exception any more: advisory-db now lists zbus
+# ^5.19.1 as patched, and Cargo.lock resolves zbus 5.19.2 and 6.11.0 (which
+# also fix RUSTSEC-2026-0740; zvariant 5.15.2 fixes RUSTSEC-2026-0741).
 ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
-    "RUSTSEC-2026-0724",
 ]
 
 [licenses]
