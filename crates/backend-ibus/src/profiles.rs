@@ -272,23 +272,38 @@ impl ProfileRouting {
         prepare(&mut adapter);
         self.apply_user_pause(&mut adapter);
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
+        adapter.profile_primary = Some(Arc::clone(&primary));
         drop(primary);
         adapter.apply_profile_choice(choice);
         adapter.profile_generation = libraries.generation;
         true
     }
 
-    /// Whether `adapter` serves the latest published profile generation.
-    /// Called with the adapter locked, so the libraries are only tried: a
-    /// publication in progress counts as not current (the caller retries).
+    /// Whether `adapter` serves the latest published profile generation and
+    /// the primary library (with the installation's safety settings) now in
+    /// effect. Called with the adapter locked, so both slots are only tried:
+    /// a publication in progress counts as not current (the caller routes
+    /// again). Together with the pause check of [`Self::admit_output`] this
+    /// is the one authorization boundary for automatic output: profile
+    /// generation, safety settings and the user's pause are all checked
+    /// with the adapter locked, just before matching or emitting
+    /// (WX-1230B-01).
     pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
-        if self.primary.is_none() {
+        let Some(primary_slot) = &self.primary else {
             return true;
-        }
-        match self.libraries.try_lock() {
-            Ok(libraries) => libraries.generation == adapter.profile_generation,
+        };
+        let primary_current = match primary_slot.try_lock() {
+            Ok(primary) => adapter
+                .profile_primary
+                .as_ref()
+                .is_some_and(|applied| Arc::ptr_eq(applied, &primary)),
             Err(_) => false,
-        }
+        };
+        primary_current
+            && match self.libraries.try_lock() {
+                Ok(libraries) => libraries.generation == adapter.profile_generation,
+                Err(_) => false,
+            }
     }
 }
 

@@ -65,9 +65,14 @@ struct App {
     undo: Option<Config>,
     external_edit: bool,
     last_status_poll: Instant,
-    status_requests: Option<SyncSender<()>>,
-    status_results: Option<Receiver<StatusSummary>>,
+    /// Status polls carry the generation they were asked in; a sample
+    /// from before the latest pause or resume (started or confirmed) is
+    /// discarded, so it never overwrites the state that operation set
+    /// (WX-1230B-06).
+    status_requests: Option<SyncSender<u64>>,
+    status_results: Option<Receiver<(u64, StatusSummary)>>,
     status_in_flight: bool,
+    status_generation: u64,
     /// A pause or resume running in the background: the state asked for
     /// and where its outcome arrives. It may wait seconds for the IBus
     /// engine, which must not freeze the screen.
@@ -129,6 +134,7 @@ impl App {
             status_requests: None,
             status_results: None,
             status_in_flight: false,
+            status_generation: 0,
             pause_request: None,
             visible_cache: None,
             preview_cache: None,
@@ -632,6 +638,7 @@ impl App {
         match spawned {
             Ok(_) => {
                 self.pause_request = Some((paused, receiver));
+                self.status_generation += 1;
                 self.say(
                     Tone::Info,
                     if paused {
@@ -659,6 +666,10 @@ impl App {
             }
         };
         self.pause_request = None;
+        // Samples asked before now may predate the outcome: discard them,
+        // and ask for a fresh one at once.
+        self.status_generation += 1;
+        self.last_status_poll = Instant::now() - Duration::from_secs(1);
         match outcome {
             Ok(_) => {
                 self.paused = paused;
@@ -685,8 +696,15 @@ impl App {
         self.finish_pause_request();
         if let Some(results) = self.status_results.as_ref() {
             match results.try_recv() {
-                Ok(summary) => {
-                    if let Some(paused) = summary.paused {
+                Ok((generation, _)) if generation != self.status_generation => {
+                    // Asked before the latest pause or resume: stale.
+                    self.status_in_flight = false;
+                    self.last_status_poll = Instant::now() - Duration::from_secs(1);
+                }
+                Ok((_, summary)) => {
+                    // While an operation is being confirmed, the screen
+                    // keeps the confirmed state; the outcome decides.
+                    if let (Some(paused), None) = (summary.paused, &self.pause_request) {
                         self.paused = paused;
                     }
                     self.daemon = match (summary.reachable, self.paused) {
@@ -713,7 +731,7 @@ impl App {
             return;
         }
         if let Some(requests) = self.status_requests.as_ref() {
-            if requests.try_send(()).is_ok() {
+            if requests.try_send(self.status_generation).is_ok() {
                 self.status_in_flight = true;
             }
         }
@@ -725,7 +743,7 @@ impl App {
         std::thread::Builder::new()
             .name("wayexpand-tui-status".into())
             .spawn(move || {
-                while request_receiver.recv().is_ok() {
+                while let Ok(generation) = request_receiver.recv() {
                     let summary = control_command(wayexpand_core::DaemonOperation::Status)
                         .ok()
                         .map_or_else(standalone_engine_summary, |status| StatusSummary {
@@ -733,7 +751,7 @@ impl App {
                             paused: paused_from_status(&status),
                             insertion: insertion_from_status(&status),
                         });
-                    if result_sender.send(summary).is_err() {
+                    if result_sender.send((generation, summary)).is_err() {
                         break;
                     }
                 }

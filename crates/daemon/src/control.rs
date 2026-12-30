@@ -332,7 +332,12 @@ impl ControlServer {
         let reload_requested = Arc::new(AtomicBool::new(false));
         let stop_requested = Arc::new(AtomicBool::new(false));
         // A pause recorded before this daemon started (by an earlier daemon
-        // of this session) still holds (WX-1229D-01).
+        // of this session) still holds (WX-1229D-01). Read only now, with
+        // the socket already listening (WX-1230B-02): a client that found
+        // no daemon and recorded an operation directly either did so before
+        // this read, which then sees it, or after the socket was bound, in
+        // which case its re-check reaches this daemon and repeats the
+        // operation through it.
         let pause_marker = Arc::new(wayexpand_core::expansion_pause_path_for(&path));
         let pause_requested = Arc::new(AtomicBool::new(wayexpand_core::expansion_paused_at(
             &pause_marker,
