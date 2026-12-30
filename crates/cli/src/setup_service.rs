@@ -1164,7 +1164,7 @@ pub(crate) fn login_route_action(
     }
 }
 
-fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
+pub(crate) fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
     crate::route_topology::TOPOLOGY_UNITS
         .iter()
         .map(|unit| {

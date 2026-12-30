@@ -1342,6 +1342,7 @@ fn stable_cli_shape_fixture_is_valid_and_includes_status_contract() {
             "application_coverage",
             "route_safety",
             "configuration",
+            "route",
             "daemon",
             "output_integrity",
         ]

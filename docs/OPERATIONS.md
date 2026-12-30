@@ -7,7 +7,7 @@
 `wayexpand health` reports whether the local configuration and live daemon can
 currently match expansions and whether the output worker is healthy. Its
 versioned JSON contract is available with `wayexpand health --json`
-(`schema_version: 8`). Its `application_coverage.focused_app_scope_state`
+(`schema_version: 9`). Its `application_coverage.focused_app_scope_state`
 reports `allowed`, `outside_allowlist`, `unknown`, or `unrestricted` without
 exposing the focused application's identity. Exit codes are stable for monitoring: 0 operationally
 ready, 1 degraded, 2 daemon unavailable, 3 invalid configuration, 4
@@ -25,7 +25,14 @@ When the daemon reports unhealthy configuration, health returns
 `WX-CONFIG-001`; paused matching returns `WX-INPUT-001`; and a replacement
 refused by the safety policy returns `WX-POLICY-001`. These findings include
 subsystem-specific next steps instead of attributing every matching failure to
-the output backend. If the CLI and daemon status schemas differ, health returns
+the output backend. When setup selected the IBus route, the IBus engine
+matches and replaces, and the daemon (if any) is only its control companion,
+which never captures: health is then decided by the engine's own checks and
+by the pause both recorded and applied (`route.decided_by: "ibus_engine"`,
+with `ibus_configuration`, `ibus_operational` and `expansion_pause_state`),
+not by the companion's capture state. A failing IBus check returns
+`ibus_not_ready` with `WX-IBUS-001`; a recorded or pending pause returns
+`paused`. Schema 9 adds `route`. If the CLI and daemon status schemas differ, health returns
 `WX-VERSION-001` and points to `wayexpand upgrade --check` before recommending
 any restart or upgrade.
 Each item in `errors` has stable `id`, `component`, `message`,
