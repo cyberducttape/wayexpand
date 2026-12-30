@@ -75,6 +75,12 @@ fn classify_health(
         .get("capture_app_scope_state")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
+    // WX-1229C-06: the daemon runs, but pauses every application until the
+    // assignment file can be read.
+    let profile_assignments_unavailable = snapshot
+        .get("profile_assignments_unavailable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let schema_compatible = snapshot
         .get("status_schema")
         .and_then(serde_json::Value::as_u64)
@@ -96,6 +102,13 @@ fn classify_health(
             4,
             "authorization_required",
             matching,
+        )
+    } else if profile_assignments_unavailable {
+        (
+            "configuration_problem",
+            3,
+            "profile_assignments_unavailable",
+            false,
         )
     } else if matching && output_health == "ok" && enabled_expansions == Some(0) {
         (
@@ -126,6 +139,7 @@ fn classify_health(
                 "replacement_not_admitted" => "replacement_not_admitted",
                 "application_scope_unknown" => "focus_identity_unavailable",
                 "application_scope_denied" => "application_scope_denied",
+                "profile_assignments_unavailable" => "profile_assignments_unavailable",
                 "none" => "output_not_healthy",
                 _ => "status_incomplete",
             }
@@ -429,6 +443,7 @@ fn health_report(
             "configuration_invalid" => ("WX-CONFIG-001", "configuration", false),
             "configuration_unhealthy" => ("WX-CONFIG-001", "configuration", true),
             "no_enabled_expansions" => ("WX-CONFIG-002", "configuration", false),
+            "profile_assignments_unavailable" => ("WX-IBUS-PROFILES-001", "configuration", true),
             "daemon_unreachable" => ("WX-SERVICE-001", "control-service", true),
             "authorization_required" => ("WX-PORTAL-001", "input-backend", false),
             "daemon_protocol_incompatible"
@@ -453,6 +468,7 @@ fn health_report(
             "component":component,
             "message":match reason {
                 "no_enabled_expansions" => "No enabled expansions are loaded by the daemon",
+                "profile_assignments_unavailable" => "The application profile assignment file cannot be read, so matching is paused in every application",
                 "configuration_unhealthy" => "The daemon rejected or has not loaded the active configuration",
                 "paused" => "Expansion matching is paused",
                 "replacement_not_admitted" => "Automatic replacement is refused by the active safety policy",
@@ -466,6 +482,7 @@ fn health_report(
             "repair_available":repair_available,
             "suggested_action":match reason {
                 "no_enabled_expansions" => "Enable or add an expansion, then run `wayexpand reload`",
+                "profile_assignments_unavailable" => "Run `wayexpand profile reset-assignments` (it shows the problem, names a permission repair, or moves an unusable file aside and keeps it), or fix the file by hand and run `wayexpand reload`",
                 "configuration_unhealthy" => "Run `wayexpand status --json` and `wayexpand validate`, correct configuration errors, then run `wayexpand reload`",
                 "paused" => "Run `wayexpand resume`, then check `wayexpand health` again",
                 "replacement_not_admitted" => "Run `wayexpand policy check --json` and inspect `wayexpand status`; authorize non-atomic replacement only if you explicitly accept its risks",
@@ -1333,6 +1350,32 @@ mod tests {
             classify_health(true, Some(&snapshot)),
             ("degraded", 1, "application_scope_denied", false)
         );
+    }
+
+    #[test]
+    fn unreadable_profile_assignments_are_a_configuration_problem() {
+        let status = serde_json::json!({
+            "matching_available": false,
+            "matching_unavailable_reason": "paused",
+            "output_health": "ok",
+            "state": "connected",
+            "status_schema": crate::CONTROL_STATUS_SCHEMA,
+            "config_enabled_expansions": 3,
+            "profile_assignments_unavailable": true
+        });
+        let (report, state, exit_code, reason, _) = health_report(
+            std::path::Path::new("/tmp/wayexpand/expansions.toml"),
+            true,
+            Some(&status),
+        );
+        assert_eq!(state, "configuration_problem");
+        assert_eq!(exit_code, 3);
+        assert_eq!(reason, "profile_assignments_unavailable");
+        assert_eq!(report["errors"][0]["id"], "WX-IBUS-PROFILES-001");
+        assert!(report["errors"][0]["suggested_action"]
+            .as_str()
+            .unwrap()
+            .contains("reset-assignments"));
     }
 
     #[test]

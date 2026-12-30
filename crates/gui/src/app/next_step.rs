@@ -66,6 +66,9 @@ pub(crate) enum Problem {
     TerminalCompositorIdentity,
     StatusUnknown,
     RouteStatusUnknown,
+    /// The application profile assignment file cannot be read, so every
+    /// application is paused until it is repaired (WX-1229D-06).
+    ProfileAssignmentsUnavailable,
 }
 
 /// The one thing to do about it.
@@ -613,6 +616,11 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
             | wayexpand_core::MatchingBlock::ConfigurationUnhealthy
             | wayexpand_core::MatchingBlock::Other,
         ) => return Some((Problem::RouteFailed, Action::RunSetup)),
+        // Not a route fault: setup would not repair the assignment file.
+        // The diagnostics explain it and name the repair command.
+        Some(wayexpand_core::MatchingBlock::ProfileAssignmentsUnavailable) => {
+            return Some((Problem::ProfileAssignmentsUnavailable, Action::CheckAgain));
+        }
         Some(wayexpand_core::MatchingBlock::Paused) | None => {}
     }
     // This route limitation is now read only after the daemon build has been
