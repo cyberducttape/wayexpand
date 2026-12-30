@@ -130,6 +130,9 @@ pub(crate) struct DiagnosticsSnapshot {
     pub daemon_reachable: Option<bool>,
     pub route_state: Option<RouteState>,
     pub paused: Option<bool>,
+    /// When sampling began: a pause sampled before the latest pause or
+    /// resume was asked for or confirmed is stale (WX-1230B-06).
+    pub sampled_at: Instant,
     pub ibus_route: wayexpand_backend_ibus::chain::IbusChainReport,
     pub picker_shortcut: Option<PickerShortcut>,
     pub announce: bool,
@@ -1053,6 +1056,7 @@ pub(crate) fn load_config_snapshot(path: PathBuf) -> Result<ReloadSnapshot, Stri
 }
 
 fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot {
+    let sampled_at = Instant::now();
     // This subprocess is bounded but can take several seconds on a cold
     // install. Run it alongside the session probes so one slow file audit
     // does not delay every route and permission result.
@@ -1150,6 +1154,7 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
         daemon_reachable,
         route_state,
         paused,
+        sampled_at,
         ibus_route,
         picker_shortcut: read_picker_shortcut(),
         announce,

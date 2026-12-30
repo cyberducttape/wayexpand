@@ -59,11 +59,19 @@ impl GuiApp {
                     self.picker_shortcut = snapshot.picker_shortcut;
                     self.diagnostics_checked_at = Some(Instant::now());
                     let continuing_guided_setup = self.guided_setup_waiting_for_route;
-                    if let Some(paused) = snapshot.paused {
+                    // A pause sampled before the latest pause or resume is
+                    // not shown; a fresh sample is asked for at once.
+                    let stale_pause = snapshot.paused.is_some()
+                        && !self.pause_sample_is_current(snapshot.sampled_at);
+                    if let (Some(paused), false) = (snapshot.paused, stale_pause) {
                         self.paused = paused;
                     }
                     self.diagnostics_running = false;
-                    self.next_status_poll = Instant::now() + Duration::from_secs(2);
+                    self.next_status_poll = if stale_pause {
+                        Instant::now()
+                    } else {
+                        Instant::now() + Duration::from_secs(2)
+                    };
                     if self.guided_setup_waiting_for_route {
                         self.guided_setup_waiting_for_route = false;
                         if self.recommended_route.is_some()
@@ -144,6 +152,8 @@ impl GuiApp {
                         },
                         runtime::Operation::Pause { paused } => match result {
                             Ok(_) => {
+                                self.pause_pending = false;
+                                self.pause_changed_at = Some(Instant::now());
                                 self.daemon_reachable = Some(true);
                                 self.paused = paused;
                                 self.status = Status::success(if paused {
@@ -152,8 +162,13 @@ impl GuiApp {
                                     self.strings.status_resumed()
                                 });
                             }
+                            // Not confirmed is not unreachable: the service
+                            // may have recorded it. Keep reachability, and
+                            // take the next status sample as it comes.
                             Err(error) => {
-                                self.daemon_reachable = Some(false);
+                                self.pause_pending = false;
+                                self.pause_changed_at = Some(Instant::now());
+                                self.next_status_poll = Instant::now();
                                 self.status = Status::error(
                                     self.strings.status_control_unavailable(error.to_string()),
                                 )
@@ -167,7 +182,12 @@ impl GuiApp {
                                 self.daemon_reachable = Some(true);
                                 let status = wayexpand_core::DaemonStatus::parse(&response);
                                 self.route_state = status.route_state();
-                                if let Some(paused) = status.bool_field("paused") {
+                                // Status runs on the control thread, after any
+                                // pause queued before it; only a pause still
+                                // pending makes it stale.
+                                if let (Some(paused), false) =
+                                    (status.bool_field("paused"), self.pause_pending)
+                                {
                                     self.paused = paused;
                                 }
                             }
