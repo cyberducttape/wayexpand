@@ -64,7 +64,18 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         .join("profiles");
     // Listing only inspects (WX-1230-09): it never creates the directory
     // or repairs its permissions, as the commands that change profiles do.
-    let root_present = std::fs::symlink_metadata(&root).is_ok();
+    // Only a missing directory counts as no profiles; any other failure to
+    // inspect it is reported, never taken for absence (WX-1230B-09).
+    let root_present = match std::fs::symlink_metadata(&root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(config_error(format!(
+                "the profile directory {} could not be inspected: {error}",
+                root.display()
+            )))
+        }
+    };
     if action != "list" {
         prepare_profile_root(&root)?;
     } else if root_present {
@@ -894,6 +905,15 @@ mod profile_tests {
         std::fs::rename(&root, dir.join("real")).unwrap();
         std::os::unix::fs::symlink(dir.join("real"), &root).unwrap();
         assert!(list(&config).is_err());
+
+        // A directory that cannot be inspected (here, its parent is a file)
+        // is reported, not listed as having no profiles (WX-1230B-09).
+        let not_a_dir = dir.join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let error = list(&not_a_dir.join("expansions.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not be inspected"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
