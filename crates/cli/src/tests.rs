@@ -2475,3 +2475,159 @@ fn a_setup_plan_does_not_migrate_a_legacy_config() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `wayexpand status` at a terminal answers in words: running, expanding or
+/// why not, which library, and where to look next.
+#[test]
+fn human_status_says_whether_and_why_not_expanding() {
+    let paused = serde_json::json!({
+        "state": "running", "source": "input-method", "backend": "input-method-v2",
+        "paused": true, "matching_available": false,
+        "config": "/home/u/.config/wayexpand/expansions.toml", "config_state": "ok",
+        "config_enabled_expansions": 3
+    });
+    let text = crate::commands::daemon::human_status(&paused);
+    assert!(text.starts_with("WayExpand is running."), "{text}");
+    assert!(text.contains("Expanding: no, paused"), "{text}");
+    assert!(text.contains("3 snippet(s) enabled"), "{text}");
+    assert!(text.contains("wayexpand debug"), "{text}");
+
+    let disconnected = serde_json::json!({
+        "state": "running", "source": "evdev", "backend": "libei",
+        "paused": false, "matching_available": false,
+        "matching_unavailable_reason": "capture_disconnected", "config_state": "reload-rejected",
+        "config": "/x.toml"
+    });
+    let text = crate::commands::daemon::human_status(&disconnected);
+    assert!(text.contains("no keyboard capture is connected"), "{text}");
+    assert!(text.contains("last edit rejected"), "{text}");
+
+    let ready =
+        serde_json::json!({"state": "running", "paused": false, "matching_available": true});
+    assert!(crate::commands::daemon::human_status(&ready).contains("Expanding: yes"));
+    // WX-1229D-12: policy refusals are explained; a pending library load
+    // is not a rejected edit.
+    let policy = serde_json::json!({
+        "state": "running", "paused": false, "matching_available": false,
+        "matching_unavailable_reason": "organization_policy_route_incompatible",
+        "config": "/x.toml", "config_state": "loading"
+    });
+    let text = crate::commands::daemon::human_status(&policy);
+    assert!(text.contains("organization's policy"), "{text}");
+    assert!(text.contains("— loading"), "{text}");
+    assert!(!text.contains("rejected"), "{text}");
+    let loading = serde_json::json!({
+        "state": "running", "paused": false, "matching_available": false,
+        "matching_unavailable_reason": "configuration_unhealthy",
+        "config": "/x.toml", "config_state": "loading"
+    });
+    let text = crate::commands::daemon::human_status(&loading);
+    assert!(
+        text.contains("waiting for the snippet library to load"),
+        "{text}"
+    );
+    assert!(!text.contains("did not load"), "{text}");
+}
+
+/// `wayexpand debug` on the IBus route: the control companion's missing
+/// capture is by design, not a WX-INPUT-001 fault.
+#[test]
+fn the_ibus_companion_is_not_a_capture_fault() {
+    let companion = serde_json::json!({
+        "source": "stdin", "state": "running",
+        "route_available": false, "matching_available": false
+    });
+    assert!(!crate::diagnostics::daemon_cannot_match(&companion, true));
+    assert!(crate::diagnostics::daemon_cannot_match(&companion, false));
+    let healthy = serde_json::json!({"route_available": true, "matching_available": true});
+    assert!(!crate::diagnostics::daemon_cannot_match(&healthy, false));
+}
+
+/// A bare `wayexpand` starts with where you stand and one next command.
+#[test]
+fn bare_wayexpand_says_where_you_stand() {
+    use crate::where_you_stand_line as line;
+    assert!(line(false, None, false).contains("wayexpand setup"));
+    assert!(line(true, None, false).contains("not running"));
+    let paused = serde_json::json!({"paused": true, "matching_available": false});
+    assert!(line(true, Some(&paused), false).contains("wayexpand resume"));
+    let off = serde_json::json!({"paused": false, "matching_available": false});
+    assert!(line(true, Some(&off), false).contains("not expanding"));
+    assert!(line(true, Some(&off), true).contains("wayexpand why"));
+    let on = serde_json::json!({"paused": false, "matching_available": true});
+    assert!(line(true, Some(&on), false).contains("wayexpand why"));
+    // WX-1229D-12: a live daemon serving a custom configuration outranks
+    // the missing default file.
+    assert!(line(false, Some(&on), false).contains("running"));
+    // On the IBus route the service's pause is not the engine's.
+    let companion_paused = line(true, Some(&paused), true);
+    assert!(
+        companion_paused.contains("ibus status"),
+        "{companion_paused}"
+    );
+    assert!(!companion_paused.starts_with("WayExpand is paused"));
+}
+
+/// WX-1229D-12: `why` takes a trigger after `--` (so it may start with
+/// `-`), and a trigger check has no JSON form.
+#[test]
+fn why_accepts_dash_triggers_after_the_terminator() {
+    use crate::commands::why::parse_why_args as parse;
+    let args = |list: &[&str]| {
+        list.iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(parse(args(&[])).unwrap(), (false, None));
+    assert_eq!(parse(args(&["--json"])).unwrap(), (true, None));
+    assert_eq!(
+        parse(args(&[";sig"])).unwrap(),
+        (false, Some(";sig".into()))
+    );
+    assert_eq!(
+        parse(args(&["--", "-sig"])).unwrap(),
+        (false, Some("-sig".into()))
+    );
+    assert_eq!(
+        parse(args(&["--", "--json"])).unwrap(),
+        (false, Some("--json".into()))
+    );
+    for refused in [
+        &["-sig"][..],
+        &[";sig", "--json"],
+        &["--json", "--", "-sig"],
+        &["--", "a", "b"],
+        &[";a", ";b"],
+    ] {
+        assert!(parse(args(refused)).is_err(), "{refused:?}");
+    }
+}
+
+/// WX-1229D-11: with IBus selected, a refused consent is an error finding in
+/// the default `debug` report even though the control companion is healthy;
+/// with IBus not the route, the same check is not a finding.
+#[test]
+fn debug_reports_ibus_consent_refusals_only_on_the_ibus_route() {
+    use wayexpand_backend_ibus::chain;
+    let report = chain::IbusChainReport {
+        desktop: chain::IbusDesktop::Gnome,
+        checks: vec![chain::IbusCheck {
+            id: "consent",
+            title: "Replacements are allowed",
+            state: chain::IbusCheckState::Fail,
+            problem_id: None,
+            detail: "compatibility_mode is \"off\"".into(),
+            fix: Some("run `wayexpand setup --backend ibus`".into()),
+            remediation: None,
+        }],
+        activity: None,
+    };
+    let findings = crate::diagnostics::ibus_route_findings(&report, true);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].id, "WX-POLICY-001");
+    assert!(matches!(
+        findings[0].severity,
+        crate::diagnostics::Severity::Error
+    ));
+    assert!(crate::diagnostics::ibus_route_findings(&report, false).is_empty());
+}
