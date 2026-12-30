@@ -1751,11 +1751,15 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     // IBus engines must connect to IBus' private bus, not the ordinary
-    // desktop session bus. The daemon supplies IBUS_ADDRESS when launching
-    // an engine; the command fallback also supports manual startup.
+    // desktop session bus: IBUS_ADDRESS when set, else the bus of the
+    // ibus-daemon that launched this engine (WX-1230-06), else the bus the
+    // address file names (manual startup).
     let builder = match env::var("IBUS_ADDRESS") {
         Ok(address) => Builder::address(address.as_str())?,
-        Err(_) => Builder::ibus()?,
+        Err(_) => match launcher_ibus_address() {
+            Some(address) => Builder::address(address.as_str())?,
+            None => Builder::ibus()?,
+        },
     };
     // Publish the factory connection before acquiring the well-known name.
     // IBus treats name ownership as the readiness signal and can call
@@ -1783,6 +1787,57 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
 /// nothing; it used to stay parked forever, one more stale process per IBus
 /// restart. A single failed check can be a busy daemon, so the connection
 /// is treated as gone only after several in a row.
+/// The bus of the ibus-daemon that launched this engine, read from that
+/// daemon's own listening socket (WX-1230-06). ibus-daemon does not pass
+/// its address to the engines it starts, and the address file names the
+/// most recently started daemon: with two daemons in a session (one
+/// replacing the other at login), an engine following the file joined a
+/// daemon that never asked for it, while its launcher waited in vain.
+/// `None` when the parent is not ibus-daemon or its socket is not exactly
+/// one listening socket.
+fn launcher_ibus_address() -> Option<String> {
+    let parent = std::os::unix::process::parent_id();
+    let comm = std::fs::read_to_string(format!("/proc/{parent}/comm")).ok()?;
+    if comm.trim_end() != "ibus-daemon" {
+        return None;
+    }
+    let mut inodes = HashSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{parent}/fd")).ok()? {
+        let Ok(entry) = entry else { continue };
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if let Some(inode) = target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|target| target.strip_suffix(']'))
+            {
+                inodes.insert(inode.to_owned());
+            }
+        }
+    }
+    listening_address(&std::fs::read_to_string("/proc/net/unix").ok()?, &inodes)
+}
+
+/// The D-Bus address of the one listening Unix socket among `inodes` in a
+/// `/proc/net/unix` table.
+fn listening_address(table: &str, inodes: &HashSet<String>) -> Option<String> {
+    /// `__SO_ACCEPTCON`: the socket listens.
+    const LISTENING: u32 = 0x0001_0000;
+    let mut found = table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let flags = u32::from_str_radix(fields.get(3)?, 16).ok()?;
+        if flags & LISTENING == 0 || !inodes.contains(*fields.get(6)?) {
+            return None;
+        }
+        let path = fields.get(7..).filter(|rest| !rest.is_empty())?.join(" ");
+        Some(match path.strip_prefix('@') {
+            Some(name) => format!("unix:abstract={name}"),
+            None => format!("unix:path={path}"),
+        })
+    });
+    let address = found.next()?;
+    found.next().is_none().then_some(address)
+}
+
 fn watch_ibus_connection(connection: &Connection) {
     const CHECK_INTERVAL: Duration = Duration::from_secs(5);
     const FAILURES_BEFORE_EXIT: u32 = 3;
@@ -2877,6 +2932,34 @@ replacement = "signature"
             profile_of().1,
             Some(crate::ProfilePause::UnknownApplication)
         );
+    }
+
+    /// WX-1230-06: the launcher's bus is its one listening socket, as a
+    /// path or an abstract name; connected or foreign sockets do not count,
+    /// and two listening sockets are ambiguous.
+    #[test]
+    fn the_launchers_bus_is_its_one_listening_socket() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 101 /home/u/.cache/ibus/dbus-AbC\n\
+            0000000000000000: 00000003 00000000 00000000 0001 03 102\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 103 @/tmp/dbus-other\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 104 /run/user/1/with space\n";
+        let set = |inodes: &[&str]| inodes.iter().map(|inode| inode.to_string()).collect();
+        assert_eq!(
+            listening_address(table, &set(&["101", "102"])).as_deref(),
+            Some("unix:path=/home/u/.cache/ibus/dbus-AbC")
+        );
+        assert_eq!(
+            listening_address(table, &set(&["103"])).as_deref(),
+            Some("unix:abstract=/tmp/dbus-other")
+        );
+        assert_eq!(
+            listening_address(table, &set(&["104"])).as_deref(),
+            Some("unix:path=/run/user/1/with space")
+        );
+        assert_eq!(listening_address(table, &set(&["102"])), None);
+        assert_eq!(listening_address(table, &set(&["999"])), None);
+        assert_eq!(listening_address(table, &set(&["101", "103"])), None);
     }
 
     /// WX-1229-02: each IBus context serves its focused application's
