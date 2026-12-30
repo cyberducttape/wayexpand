@@ -3,6 +3,8 @@
 
 mod command_editor;
 mod diagnostics;
+#[cfg(test)]
+pub(crate) use diagnostics::field_profile_line;
 mod dialogs;
 mod editor;
 pub(crate) use editor::FormFieldError;
