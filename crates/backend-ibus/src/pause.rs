@@ -251,6 +251,12 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
                     ))
                 }
             }
+            // With neither the daemon nor an IBus engine running there is
+            // nothing to pause: report the daemon's error rather than
+            // record a pause a service started later would silently obey.
+            if matches!(engine_processes(), Ok(engines) if engines.is_empty()) {
+                return Err(daemon_error.to_string());
+            }
             // No daemon: a running IBus engine still obeys the state, and
             // one started later reads it.
             wayexpand_core::record_expansion_pause(paused).map_err(|error| {
