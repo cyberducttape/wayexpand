@@ -67,6 +67,19 @@ All notable changes to WayExpand are documented here.
   - `wayexpand setup --check` says "Not set up yet" and sends a first-time
     user to `wayexpand setup --apply` rather than to one of its repair
     steps, and says "Set up and running" once it is.
+- Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
+  daemon is only a control service and the IBus engine, a separate process,
+  matches triggers, so the pause stayed in the daemon. The pause is now a
+  private state file in the runtime directory that the daemon and the IBus
+  engine both obey; the engine applies it to every field, keeps held terminal
+  preedit intact, drops pending command results, publishes the pause it
+  applied in its status, and an application-profile change no longer clears
+  it. Each pause and resume is its own operation, confirmed only by the
+  daemon's reactor and the running engine applying that very operation, never
+  by another request's acknowledgement or by a missing engine status; a key
+  or command result admitted after the pause changed is refused, and the
+  pause is confirmed only after an edit already under way has finished
+  (WX-1229D-01, WX-1230-02 to -05).
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,

@@ -674,6 +674,35 @@ stopping the daemon. `wayexpand resume` re-enables matching. The current pause
 state is included in `wayexpand status`, which makes this useful as an
 emergency privacy control before handling sensitive text.
 
+The pause reaches every process that expands triggers. The daemon records it
+in a small state file beside its socket (`wayexpand.sock.paused` in the same
+private runtime directory) and applies it to its own capture route; the
+WayExpand IBus engine, a separate process on the IBus route, watches that
+file and applies it to every input field. Every pause and every resume is
+its own operation with its own revision, and each process publishes the
+operation it has applied, so a request is confirmed only by its own
+operation: if another pause or resume is recorded before yours is confirmed,
+yours is reported as superseded rather than confirmed by the other one. A
+state file that is unreadable, malformed or not private to you counts as
+paused.
+
+A trigger prefix held as terminal preedit is committed unchanged before the
+next key, and pending command-backed results are discarded. An edit that had
+already been authorized when the pause arrived finishes whole, and the pause
+is confirmed only after it has; no new expansion is authorized once the
+pause is confirmed. `wayexpand pause` and `wayexpand resume` (and the GUI's
+and TUI's pause controls) report success only when the daemon has applied
+the operation and the running IBus engine has confirmed it, or when no
+WayExpand IBus engine process runs for your user. A running engine whose
+status is missing or stale, several running engines, or an engine that
+predates the shared pause are reported as not confirmed, with what to do
+next. `wayexpand ibus status` shows `Expansion: PAUSED` while paused, and its
+`--json` form includes `expansion_paused` and `expansion_pause_operation`.
+The pause lasts for the login session, survives a daemon or IBus restart,
+and is never cleared by an application-profile change, a configuration
+reload, or a sensitive field. Resuming does not override a sensitive field
+or an organization policy.
+
 Machine-readable list, preview, and status forms are available with `--json`.
 They are intended for desktop UI integrations and scripts; status values such
 as `paused` and booleans are emitted as typed JSON values rather than parsed

@@ -235,6 +235,8 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "config_reload_failures": reading.status.config_reload_failures,
             "config_reload_error": reading.status.config_reload_error,
             "config_watcher": reading.status.config_watcher,
+            "expansion_paused": reading.status.expansion_paused,
+            "expansion_pause_operation": reading.status.expansion_pause_operation,
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,
@@ -363,6 +365,17 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
         report.operational_readiness().label(),
         stages.join(" · ")
     );
+    if let Some(reading) = report.activity.as_ref().filter(|reading| reading.live) {
+        match reading.status.expansion_paused {
+            Some(true) => println!(
+                "Expansion: PAUSED by the user in every field; `wayexpand resume` resumes it."
+            ),
+            Some(false) => {}
+            None => println!(
+                "Expansion pause: NOT SUPPORTED by this IBus engine, which predates the shared pause; `wayexpand ibus restart` loads the installed one."
+            ),
+        }
+    }
     if report.activity.as_ref().is_some_and(|reading| {
         reading.live && reading.status.config_watcher.as_deref() == Some("polling")
     }) {

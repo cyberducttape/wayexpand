@@ -652,7 +652,7 @@ impl App {
                 while request_receiver.recv().is_ok() {
                     let summary = control_command(wayexpand_core::DaemonOperation::Status)
                         .ok()
-                        .map_or_else(StatusSummary::default, |status| StatusSummary {
+                        .map_or_else(standalone_engine_summary, |status| StatusSummary {
                             reachable: true,
                             paused: paused_from_status(&status),
                             insertion: insertion_from_status(&status),
@@ -871,12 +871,9 @@ fn update(app: &mut App, key: KeyEvent) -> Result<UiEffect> {
         KeyCode::Char('d') => app.request_delete(),
         KeyCode::Char('u') => app.undo_last(),
         KeyCode::Char('p') => {
-            let operation = if app.paused {
-                wayexpand_core::DaemonOperation::Resume
-            } else {
-                wayexpand_core::DaemonOperation::Pause
-            };
-            match control_command(operation) {
+            // Reaches the daemon and the IBus engine and succeeds only once
+            // the engine confirms; a refusal is an error (WX-1229D-01).
+            match wayexpand_backend_ibus::pause::set_expansion_paused(!app.paused) {
                 Ok(_) => {
                     app.paused = !app.paused;
                     app.daemon = if app.paused {
@@ -1120,6 +1117,15 @@ fn control_command(operation: wayexpand_core::DaemonOperation) -> Result<String>
 
 fn paused_from_status(response: &str) -> Option<bool> {
     DaemonStatus::parse(response).bool_field("paused")
+}
+
+/// Without a daemon, a running IBus engine still obeys the shared pause:
+/// show its state, so `p` toggles from what the engine applies.
+fn standalone_engine_summary() -> StatusSummary {
+    StatusSummary {
+        paused: wayexpand_backend_ibus::pause::engine_paused(),
+        ..StatusSummary::default()
+    }
 }
 
 /// What one daemon status poll reports to the TUI.

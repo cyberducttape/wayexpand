@@ -14,6 +14,18 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
     if args.next().is_some() {
         usage_bail!("usage: wayexpand {requested} [--json]");
     }
+    if matches!(requested, "pause" | "resume") {
+        // Reaches the daemon and the IBus engine, and succeeds only once
+        // the engine (when one runs) confirms (WX-1229D-01).
+        let reply = wayexpand_backend_ibus::pause::set_expansion_paused(requested == "pause")
+            .map_err(daemon_error)?;
+        if requested_json {
+            println!("{}", status_as_json(&reply)?);
+        } else {
+            print!("{reply}");
+        }
+        return Ok(());
+    }
     let operation = match requested {
         "status" => wayexpand_core::DaemonOperation::Status,
         "focus" => wayexpand_core::DaemonOperation::Focus,
