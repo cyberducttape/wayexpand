@@ -8,7 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 /// Manage named offline workspaces as independently validated full libraries.
 /// Switching atomically replaces the active primary config; shared fleet
 /// layers remain attached to the config directory and are validated normally.
-pub(crate) fn profile_command(mut args: Args) -> Result<()> {
+pub(crate) fn profile_command(args: Args) -> Result<()> {
+    profile_command_with(args)
+}
+
+fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
@@ -58,8 +62,13 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("profiles");
-    if action != "list" || root.exists() {
+    // Listing only inspects (WX-1230-09): it never creates the directory
+    // or repairs its permissions, as the commands that change profiles do.
+    let root_present = std::fs::symlink_metadata(&root).is_ok();
+    if action != "list" {
         prepare_profile_root(&root)?;
+    } else if root_present {
+        validate_profile_root(&root)?;
     }
     // WX-1229C-03: create, switch and remove check and write under one
     // hold on the profiles directory; the state below is read under it.
@@ -76,7 +85,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
     }
     let active = read_profile_active(&active_path)?;
     let assignments_path = root.join("applications.toml");
-    let assignments = if action == "list" && !root.exists() {
+    let assignments = if action == "list" && !root_present {
         wayexpand_core::ProfileAssignments::default()
     } else {
         wayexpand_core::ProfileAssignments::load(&assignments_path)
@@ -84,7 +93,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
     };
     match action.as_str() {
         "list" => {
-            if !root.exists() {
+            if !root_present {
                 println!("No profiles yet. Create one with `wayexpand profile create personal`.");
                 return Ok(());
             }
@@ -591,6 +600,28 @@ fn lock_profiles(root: &Path) -> Result<wayexpand_core::ProfileDirectoryLock> {
     })
 }
 
+/// The checks of [`prepare_profile_root`] without creating or repairing
+/// anything, for read-only inspection: a real directory of this user that
+/// only this user can use.
+fn validate_profile_root(root: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| config_error(format!("could not inspect profiles directory: {error}")))?;
+    if !metadata.file_type().is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        bail!("profiles path must be a real directory owned by the current user");
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(config_error(format!(
+            "the profiles directory {} can be used by other users; run `chmod 700 {}` (any `wayexpand profile` change also secures it), then list again",
+            root.display(),
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 fn prepare_profile_root(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)
         .map_err(|error| config_error(format!("could not create profiles directory: {error}")))?;
@@ -780,6 +811,90 @@ mod profile_tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    /// WX-1230-09: listing profiles changes nothing: no directory is
+    /// created, no permission repaired, no file or timestamp touched.
+    #[test]
+    fn listing_profiles_never_changes_the_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let list = |config: &Path| {
+            profile_command_with(["list".to_owned(), config.display().to_string()].into_iter())
+        };
+        let snapshot = |dir: &Path| {
+            let mut entries: Vec<_> = walk(dir)
+                .into_iter()
+                .map(|path| {
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    (
+                        path,
+                        metadata.mode(),
+                        metadata.uid(),
+                        metadata.size(),
+                        metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+                        metadata.ctime_nsec() + metadata.ctime() * 1_000_000_000,
+                    )
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        fn walk(dir: &Path) -> Vec<PathBuf> {
+            let mut paths = vec![dir.to_path_buf()];
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    paths.extend(walk(&path));
+                } else {
+                    paths.push(path);
+                }
+            }
+            paths
+        }
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        std::fs::write(&config, "").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // No profiles directory: listing does not create one.
+        let before = snapshot(&dir);
+        list(&config).unwrap();
+        assert_eq!(snapshot(&dir), before);
+        assert!(!dir.join("profiles").exists());
+
+        // A private profiles directory with a profile, an active profile and
+        // assignments: listed, and left exactly as it was.
+        let root = dir.join("profiles");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, text) in [
+            (
+                "work.toml",
+                "[[expansion]]\ntrigger = ';w'\nreplacement = 'work'\n",
+            ),
+            ("active", "work"),
+            ("applications.toml", ""),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let before = snapshot(&dir);
+        list(&config).unwrap();
+        assert_eq!(snapshot(&dir), before);
+
+        // A directory others can use is refused with guidance, not repaired.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = snapshot(&dir);
+        let error = list(&config).unwrap_err().to_string();
+        assert!(error.contains("chmod 700"), "{error}");
+        assert_eq!(snapshot(&dir), before);
+        // A symlink in its place is refused too.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&root, dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), &root).unwrap();
+        assert!(list(&config).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
