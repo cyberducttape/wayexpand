@@ -217,6 +217,79 @@ pub fn engine_paused() -> Option<bool> {
         .flatten()
 }
 
+/// The user's pause as asked for and as the IBus engine applies it, in one
+/// verdict (WX-1230B-08): front ends must not show a pause that is only
+/// requested as in effect, nor a running engine as expanding while a pause
+/// is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseAgreement {
+    /// Neither recorded nor applied.
+    Running,
+    /// Recorded and applied by the engine, this very operation.
+    Paused,
+    /// A pause is recorded, but the engine has not applied it: expansion
+    /// may still happen.
+    PausePending,
+    /// A resume is recorded, but the engine still applies a pause.
+    ResumePending,
+    /// The recorded state cannot be read; it counts as paused, but the
+    /// engine's own state decides what happens.
+    Unknown,
+    /// The engine predates the shared pause.
+    Unsupported,
+}
+
+impl PauseAgreement {
+    /// Stable machine-readable name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::PausePending => "pause_pending",
+            Self::ResumePending => "resume_pending",
+            Self::Unknown => "unknown",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Compare the recorded pause with what the engine reports it applied.
+pub fn pause_agreement(
+    recorded: &ExpansionPauseReading,
+    applied: Option<bool>,
+    applied_operation: Option<&str>,
+) -> PauseAgreement {
+    let Some(applied) = applied else {
+        return PauseAgreement::Unsupported;
+    };
+    match recorded {
+        ExpansionPauseReading::Unknown => PauseAgreement::Unknown,
+        ExpansionPauseReading::Absent if applied => PauseAgreement::ResumePending,
+        ExpansionPauseReading::Absent => PauseAgreement::Running,
+        ExpansionPauseReading::State(state) => {
+            let this_operation = applied_operation == Some(state.token().as_str());
+            match (state.paused, applied) {
+                (true, true) if this_operation => PauseAgreement::Paused,
+                (true, _) => PauseAgreement::PausePending,
+                (false, true) => PauseAgreement::ResumePending,
+                (false, false) => PauseAgreement::Running,
+            }
+        }
+    }
+}
+
+/// [`pause_agreement`] for this route's recorded state.
+pub fn current_pause_agreement(
+    applied: Option<bool>,
+    applied_operation: Option<&str>,
+) -> PauseAgreement {
+    let recorded = wayexpand_core::expansion_pause_path()
+        .map_or(ExpansionPauseReading::Unknown, |path| {
+            wayexpand_core::read_expansion_pause_at(&path)
+        });
+    pause_agreement(&recorded, applied, applied_operation)
+}
+
 /// Whether `error` means no daemon is listening (as opposed to a live
 /// daemon that is busy or failed): only then may the state be recorded
 /// without it.
@@ -606,6 +679,37 @@ mod tests {
             reply_operation(&format!("paused\npause_operation={INSTANCE}:x\n"), true),
             None
         );
+    }
+
+    /// WX-1230B-08: a pause shows as in effect only when the engine applied
+    /// the recorded operation; anything else is pending, unknown or running.
+    #[test]
+    fn the_pause_shown_is_the_one_both_recorded_and_applied() {
+        use PauseAgreement as A;
+        let paused = state(3, true);
+        let token = operation(3, true).token();
+        let older = operation(2, true).token();
+        assert_eq!(
+            pause_agreement(&paused, Some(true), Some(&token)),
+            A::Paused
+        );
+        assert_eq!(
+            pause_agreement(&paused, Some(true), Some(&older)),
+            A::PausePending
+        );
+        assert_eq!(pause_agreement(&paused, Some(false), None), A::PausePending);
+        let resumed = state(4, false);
+        assert_eq!(
+            pause_agreement(&resumed, Some(true), Some(&token)),
+            A::ResumePending
+        );
+        assert_eq!(pause_agreement(&resumed, Some(false), None), A::Running);
+        let absent = ExpansionPauseReading::Absent;
+        assert_eq!(pause_agreement(&absent, Some(false), None), A::Running);
+        assert_eq!(pause_agreement(&absent, Some(true), None), A::ResumePending);
+        let unknown = ExpansionPauseReading::Unknown;
+        assert_eq!(pause_agreement(&unknown, Some(false), None), A::Unknown);
+        assert_eq!(pause_agreement(&paused, None, None), A::Unsupported);
     }
 
     /// WX-1230B-03: only an engine with this route's runtime directory and
