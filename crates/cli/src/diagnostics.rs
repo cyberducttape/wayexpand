@@ -51,9 +51,6 @@ fn finding(
     }
 }
 
-/// Whether the daemon's own route is a fault worth reporting: it reports
-/// that it cannot match, and it is not the IBus control companion, which
-/// captures no typing by design.
 /// Faults of the IBus engine that only matter while IBus is the selected
 /// route: replacement consent refused, or profile assignments unavailable
 /// in the live engine. The consent check also runs when IBus
@@ -107,6 +104,9 @@ pub(crate) fn ibus_route_findings(
     findings
 }
 
+/// Whether the daemon's own route is a fault worth reporting: it reports
+/// that it cannot match, and it is not the IBus control companion, which
+/// captures no typing by design.
 pub(crate) fn daemon_cannot_match(daemon: &serde_json::Value, ibus_companion: bool) -> bool {
     let unavailable =
         |key: &str| daemon.get(key).and_then(serde_json::Value::as_bool) == Some(false);
