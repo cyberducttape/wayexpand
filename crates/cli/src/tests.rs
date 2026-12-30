@@ -2430,6 +2430,37 @@ fn doctor_describes_the_control_service_beside_ibus_by_what_each_part_does() {
 
 /// `wayexpand status` at a terminal answers in words: running, expanding or
 /// why not, which library, and where to look next.
+/// WX-1230B-08: on the IBus route the status states the pause the engine
+/// is actually under, not only that the control service is paused.
+#[test]
+fn the_ibus_route_status_states_the_pause_in_effect() {
+    use crate::commands::daemon::companion_pause_line as line;
+    use wayexpand_backend_ibus::pause::PauseAgreement as A;
+    assert_eq!(line(Some(A::Running), true), None);
+    assert!(line(Some(A::Paused), false)
+        .unwrap()
+        .contains("paused everywhere"));
+    assert!(line(Some(A::PausePending), true)
+        .unwrap()
+        .contains("may still expand"));
+    assert!(line(Some(A::ResumePending), false)
+        .unwrap()
+        .contains("still applies the pause"));
+    assert!(line(Some(A::Unknown), false)
+        .unwrap()
+        .contains("counts as paused"));
+    assert!(line(Some(A::Unsupported), false)
+        .unwrap()
+        .contains("predates"));
+    assert!(line(None, true).unwrap().contains("reports no status yet"));
+    assert_eq!(line(None, false), None);
+    for agreement in [A::Paused, A::PausePending, A::ResumePending, A::Unknown] {
+        assert!(!line(Some(agreement), true)
+            .unwrap()
+            .contains("this service is paused"));
+    }
+}
+
 #[test]
 fn human_status_says_whether_and_why_not_expanding() {
     let paused = serde_json::json!({
