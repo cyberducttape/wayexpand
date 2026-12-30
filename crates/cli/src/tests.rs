@@ -2425,3 +2425,19 @@ fn doctor_describes_the_control_service_beside_ibus_by_what_each_part_does() {
     let report = crate::doctor::status::session_capabilities_with(&down, &services, &|| true);
     assert!(report.get("service_role").is_none());
 }
+
+/// WX-1229C-08: a run finishing a GNOME setup paused for logout names each
+/// recorded choice it does not repeat, instead of silently finishing with
+/// a different plan.
+#[test]
+fn a_finishing_run_names_the_choices_it_does_not_repeat() {
+    use wayexpand_core::{gnome_setup_plan, CompatibilityMode::TrackedFocus};
+    let paused = gnome_setup_plan(TrackedFocus, true, true, "1.0+abc");
+    let changes = crate::commands::system::describe_plan_changes(
+        &paused,
+        &gnome_setup_plan(TrackedFocus, true, false, "1.0+abc"),
+    );
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].contains("--evdev-apps") && changes[0].contains("not repeated"));
+    assert!(crate::commands::system::describe_plan_changes(&paused, &paused).is_empty());
+}

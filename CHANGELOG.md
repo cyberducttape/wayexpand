@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
+  in its plan, every choice recorded before the logout that it does not
+  repeat (a raw-keyboard fallback from `--evdev-apps`, which needs its own
+  approval; a changed compatibility mode; an updated build) instead of
+  finishing silently with a different plan.
 - An edit to an application profile of the default library is checked
   against the shared snippet layers, as the default library is; it was
   checked alone although the daemon and the IBus engine serve profiles with

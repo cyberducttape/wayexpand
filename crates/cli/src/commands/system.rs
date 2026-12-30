@@ -834,7 +834,18 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         && wayexpand_core::gnome_ibus_setup_resume_plan(&config_path)
             .is_some_and(|plan| wayexpand_core::gnome_setup_plan_terminals(&plan));
     let terminals = backend == "ibus" && (terminals || terminals_replayed);
+    // WX-1229C-08: name every recorded choice this run does not repeat,
+    // instead of silently finishing with a different plan. Only
+    // `--terminals` is replayed; `--evdev-apps` needs its own approval.
+    let paused_plan_changes = if backend == "ibus" && resume_pending {
+        paused_plan_changes(&config_path, terminals, evdev_apps)
+    } else {
+        Vec::new()
+    };
     println!("\nSetup plan (read-only):");
+    for change in &paused_plan_changes {
+        println!("  Changed since the logout: {change}");
+    }
     if let Some(blocker) = &gnome_shell_blocker {
         println!("GNOME setup requirement: {blocker}");
     }
@@ -1964,4 +1975,36 @@ mod existing_route_tests {
             Some("evdev")
         );
     }
+}
+
+/// How this finishing run differs from the setup paused for the logout, in
+/// words, one entry per recorded option. Empty when nothing was recorded.
+fn paused_plan_changes(config_path: &Path, terminals: bool, evdev_apps: bool) -> Vec<String> {
+    let Some(paused) = wayexpand_core::gnome_ibus_setup_resume_plan(config_path) else {
+        return Vec::new();
+    };
+    let mode = Config::load_versioned(config_path)
+        .map(|loaded| loaded.config.settings.compatibility_mode)
+        .unwrap_or_default();
+    let build = wayexpand_core::setup_build_identity(
+        env!("WAYEXPAND_BUILD_VERSION"),
+        env!("WAYEXPAND_COMMIT"),
+    )
+    .unwrap_or_default();
+    let current = wayexpand_core::gnome_setup_plan(mode, terminals, evdev_apps, &build);
+    describe_plan_changes(&paused, &current)
+}
+
+pub(crate) fn describe_plan_changes(paused: &str, current: &str) -> Vec<String> {
+    wayexpand_core::gnome_setup_plan_differences(paused, current)
+        .into_iter()
+        .map(|option| match option {
+            "evdev-apps" if !current.contains("evdev-apps=true") => "the raw-keyboard fallback for selected applications (`--evdev-apps`) is not repeated, because it needs its own approval; add `--evdev-apps` to include it".to_owned(),
+            "evdev-apps" => "the raw-keyboard fallback for selected applications (`--evdev-apps`) is new in this run".to_owned(),
+            "terminals" => "terminal support through IBus (`--terminals`) differs from the choice made before the logout".to_owned(),
+            "compatibility-mode" => "the compatibility mode in your settings changed".to_owned(),
+            "build" => "WayExpand was updated or rebuilt".to_owned(),
+            other => format!("{other} changed"),
+        })
+        .collect()
 }
