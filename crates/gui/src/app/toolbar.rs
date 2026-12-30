@@ -297,9 +297,19 @@ impl GuiApp {
             self.start_profile_operation(ProfileOperation::List);
         }
         let runtime_profile = runtime_selected_profile(&self.daemon_status);
-        let active_profile_label = runtime_profile
-            .as_deref()
-            .map(|name| self.strings.profile_automatic_active(name))
+        // On the IBus route the service only types Quick Picker and hotkey
+        // output; the IBus engine picks each field's profile itself (shown
+        // in IBus diagnostics), so the service's profile is not presented as
+        // the one typing uses (WX-1229D-13).
+        let runtime_profile_line = runtime_profile.as_deref().map(|name| {
+            if self.control_only_service() {
+                self.strings.profile_service_active(name)
+            } else {
+                self.strings.profile_automatic_active(name)
+            }
+        });
+        let active_profile_label = runtime_profile_line
+            .clone()
             .or_else(|| {
                 self.active_profile
                     .as_deref()
@@ -318,8 +328,8 @@ impl GuiApp {
                         ui.label(self.strings.profile_loading());
                     });
                 }
-                if let Some(name) = runtime_profile.as_deref() {
-                    ui.label(self.strings.profile_automatic_active(name));
+                if let Some(line) = runtime_profile_line.as_deref() {
+                    ui.label(line);
                 }
                 for profile in self.profiles.clone() {
                     let active = self.active_profile.as_deref() == Some(&profile.name);

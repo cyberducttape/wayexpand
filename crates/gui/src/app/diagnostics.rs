@@ -3160,7 +3160,16 @@ impl GuiApp {
             .filter(|reading| reading.live)
             .map(|reading| reading.status.recent_fields.clone())
             .unwrap_or_default();
-        let typed: Vec<_> = fields.iter().filter(|field| field.keys > 0).collect();
+        let profiles_reported = report
+            .activity
+            .as_ref()
+            .is_some_and(|reading| reading.live && reading.status.application_profiles.is_some());
+        // A field paused by profile selection is shown before it counts a
+        // key: a paused key is refused before it is counted (WX-1229C-07).
+        let typed: Vec<_> = fields
+            .iter()
+            .filter(|field| field.keys > 0 || field.profile_pause.is_some())
+            .collect();
         if !typed.is_empty() {
             ui.label(
                 RichText::new(self.strings.ibus_recent_fields())
@@ -3194,6 +3203,15 @@ impl GuiApp {
                         .small()
                         .color(palette.muted),
                 );
+                if let Some((text, paused)) =
+                    field_profile_line(&self.strings, field, profiles_reported)
+                {
+                    ui.label(RichText::new(text).small().color(if paused {
+                        palette.warning
+                    } else {
+                        palette.muted
+                    }));
+                }
                 if wayexpand_backend_ibus::TerminalFieldState::of(field)
                     == Some(wayexpand_backend_ibus::TerminalFieldState::PreeditOff)
                 {
@@ -3739,5 +3757,30 @@ mod route_scope_tests {
             "state=connected · source=ibus · terminal_apps_only=false"
         ));
         assert!(!terminal_only_route("state=connected · source=ibus"));
+    }
+}
+
+/// Which library served an IBus field, or why profile selection paused
+/// it; `None` for an engine from before profile support, which says
+/// nothing about the library. The flag marks a pause.
+pub(crate) fn field_profile_line(
+    strings: &crate::lang::Strings,
+    field: &wayexpand_backend_ibus::telemetry::IbusFieldActivity,
+    profiles_reported: bool,
+) -> Option<(String, bool)> {
+    match (field.profile_pause.as_deref(), field.profile.as_deref()) {
+        (Some("paused-unknown-application"), _) => Some((
+            strings.ibus_field_paused_unknown_application().to_owned(),
+            true,
+        )),
+        (Some(_), _) => Some((
+            strings.ibus_field_paused_profile_unavailable().to_owned(),
+            true,
+        )),
+        (None, Some(name)) => Some((strings.ibus_field_profile(name), false)),
+        (None, None) if profiles_reported => {
+            Some((strings.ibus_field_primary_library().to_owned(), false))
+        }
+        (None, None) => None,
     }
 }

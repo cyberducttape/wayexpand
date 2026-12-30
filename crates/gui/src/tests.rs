@@ -7221,3 +7221,29 @@ fn the_guide_finds_a_tutorial_trigger_screening_alone_would_refuse() {
     );
     let _ = fs::remove_file(path);
 }
+
+/// WX-1229C-07: the diagnostics page names the library an IBus field was
+/// served from, or why profile selection paused it, and says nothing for
+/// an engine from before profile support.
+#[test]
+fn ibus_fields_show_the_served_profile_or_the_pause() {
+    use crate::app::field_profile_line;
+    let strings = crate::lang::Strings::new(Language::English);
+    let mut field = wayexpand_backend_ibus::telemetry::IbusFieldActivity::default();
+    assert_eq!(field_profile_line(&strings, &field, false), None);
+    assert_eq!(
+        field_profile_line(&strings, &field, true),
+        Some(("Primary library".to_owned(), false))
+    );
+    field.profile = Some("work".into());
+    assert_eq!(
+        field_profile_line(&strings, &field, true),
+        Some(("Profile: work".to_owned(), false))
+    );
+    field.profile_pause = Some("paused-unknown-application".into());
+    let (text, paused) = field_profile_line(&strings, &field, true).unwrap();
+    assert!(paused && text.contains("not identified"));
+    field.profile_pause = Some("paused-profile-unavailable".into());
+    let (text, paused) = field_profile_line(&strings, &field, true).unwrap();
+    assert!(paused && text.contains("unavailable"));
+}

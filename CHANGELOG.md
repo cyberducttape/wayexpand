@@ -13,6 +13,16 @@ All notable changes to WayExpand are documented here.
   `expansion_paused` in its status, and an application-profile change no
   longer clears it. `wayexpand pause`/`resume` and the GUI report success
   only after the running engine confirms (WX-1229D-01).
+- `wayexpand ibus status` names the application profile each recent field
+  served, or why profile selection paused it, and `--json` (also in doctor
+  and the support bundle) includes the engine's profile state: counts,
+  publication generation, and whether every field pauses because the
+  assignment file is unavailable or the profile files keep changing.
+  A field the primary library served says so, while status from an engine
+  without profile support names no library; `wayexpand ibus watch` notices
+  an engine restart instead of comparing the new engine's fields with the old one's.
+  The GUI's IBus diagnostics show the same profile or pause for each field,
+  including paused fields that have not counted a key.
 - Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
   (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
   program off from the bus, exhaust its memory, or panic it). The
