@@ -10,8 +10,8 @@ All notable changes to WayExpand are documented here.
   publication generation, and whether every field pauses because the
   assignment file is unavailable or the profile files keep changing.
   A field the primary library served says so, while status from an engine
-  without profile support names no library; `--watch` notices an engine
-  restart instead of comparing the new engine's fields with the old one's.
+  without profile support names no library; `wayexpand ibus watch` notices
+  an engine restart instead of comparing the new engine's fields with the old one's.
   The GUI's IBus diagnostics show the same profile or pause for each field,
   including paused fields that have not counted a key.
 - Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2

@@ -302,7 +302,7 @@ fn describe_field(field: &IbusFieldActivity, profiles_reported: bool) -> String 
     )
 }
 
-/// Whether `ibus status --watch` prints a line for `field`: when anything
+/// Whether `wayexpand ibus watch` prints a line for `field`: when anything
 /// its line shows changed, the served profile and a profile pause
 /// included. A paused field is shown even before it counts a key, since a
 /// paused key is refused before it is counted, and so is its recovery.
