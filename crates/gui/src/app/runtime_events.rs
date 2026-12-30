@@ -246,6 +246,11 @@ impl GuiApp {
             self.diagnostics_sender = None;
             self.diagnostics_running = false;
             self.pending_control = 0;
+            // A pause lost with the worker is no longer pending: without
+            // this, every later status sample would count as stale and the
+            // shown pause would never update again.
+            self.pause_pending = false;
+            self.pause_changed_at = Some(Instant::now());
             self.pending_reload_revision = None;
             // A dead GUI worker cannot establish whether the separate daemon
             // is reachable. Keep that state unknown instead of reporting it
