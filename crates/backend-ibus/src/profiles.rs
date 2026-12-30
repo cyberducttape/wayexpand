@@ -576,6 +576,70 @@ mod tests {
         }
     }
 
+    /// WX-1229C-09: cost of one loader rebuild and of an unchanged poll
+    /// for 1, 10, 50 and 100 assigned profiles of 50 snippets each. Run with
+    /// `cargo test -p wayexpand-backend-ibus --release loader_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; prints timings"]
+    fn loader_cost_by_profile_count() {
+        for count in [1usize, 10, 50, 100] {
+            let root = std::env::temp_dir().join(format!(
+                "wayexpand-ibus-profile-bench-{}-{count}",
+                std::process::id()
+            ));
+            private_dir(&root);
+            let primary_path = root.join("expansions.toml");
+            private_file(&primary_path, "");
+            let profiles = root.join("profiles");
+            private_dir(&profiles);
+            let mut map = String::from("[applications]\n");
+            for n in 0..count {
+                map.push_str(&format!("\"org.example.app{n}\" = \"p{n}\"\n"));
+                let mut library = String::new();
+                for s in 0..50 {
+                    library.push_str(&format!(
+                        "[[expansion]]\ntrigger = \";t{s}x{n}\"\nreplacement = \"Profile {n} snippet {s}\"\n"
+                    ));
+                }
+                private_file(&profiles.join(format!("p{n}.toml")), &library);
+            }
+            private_file(&profiles.join("applications.toml"), &map);
+            let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+            let telemetry = IbusTelemetry::new();
+            let policy = OrganizationPolicy::default();
+            let (mut last, mut built) = (None, None);
+            let started = std::time::Instant::now();
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let rebuild = started.elapsed();
+            assert_eq!(slot.lock().unwrap().libraries.len(), count);
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                refresh(
+                    &slot,
+                    None,
+                    &primary_path,
+                    false,
+                    &policy,
+                    &telemetry,
+                    &mut last,
+                    &mut built,
+                );
+            }
+            let poll = started.elapsed() / 10;
+            eprintln!("profiles={count:>3} rebuild={rebuild:?} unchanged_poll={poll:?}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// WX-1229C-05: a profile is served with the primary library's
     /// installation settings (Konsole assigned to a profile written before
     /// IBus terminal support was set up keeps that support), keeps its own
