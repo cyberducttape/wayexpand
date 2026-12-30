@@ -2582,3 +2582,52 @@ fn debug_reports_ibus_consent_refusals_only_on_the_ibus_route() {
     ));
     assert!(crate::diagnostics::ibus_route_findings(&report, false).is_empty());
 }
+
+/// WX-1229C-08: a run finishing a GNOME setup paused for logout names each
+/// recorded choice it does not repeat, instead of silently finishing with
+/// a different plan.
+#[test]
+fn a_finishing_run_names_the_choices_it_does_not_repeat() {
+    use wayexpand_core::{gnome_setup_plan, CompatibilityMode::TrackedFocus};
+    let paused = gnome_setup_plan(TrackedFocus, true, true, "1.0+abc");
+    let changes = crate::commands::system::describe_plan_changes(
+        &paused,
+        &gnome_setup_plan(TrackedFocus, true, false, "1.0+abc"),
+    );
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].contains("not repeated") && changes[0].contains("currently unavailable"));
+    // IBus setup refuses `--evdev-apps`, so the advice must not suggest it.
+    assert!(!changes[0].contains("--evdev-apps"), "{}", changes[0]);
+    assert!(crate::commands::system::describe_plan_changes(&paused, &paused).is_empty());
+}
+
+/// WX-1229D-09: reading the plan's compatibility mode leaves a legacy
+/// configuration (snippets without IDs) byte for byte unchanged.
+#[test]
+fn a_setup_plan_does_not_migrate_a_legacy_config() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = wayexpand_core::short_temp_dir().join(format!("wayexpand-plan-legacy-{suffix}"));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let legacy = "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+                  [[expansion]]\ntrigger = ';sig'\nreplacement = 'Best'\n";
+    std::fs::write(&path, legacy).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    if let Err(error) = Config::load_read_only(&path) {
+        panic!("{}", error.safe_summary());
+    }
+    assert_eq!(
+        crate::commands::system::plan_compatibility_mode(&path),
+        wayexpand_core::CompatibilityMode::TrackedFocus
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no backup or sidecar was written"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -834,7 +834,18 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         && wayexpand_core::gnome_ibus_setup_resume_plan(&config_path)
             .is_some_and(|plan| wayexpand_core::gnome_setup_plan_terminals(&plan));
     let terminals = backend == "ibus" && (terminals || terminals_replayed);
+    // WX-1229C-08: name every recorded choice this run does not repeat,
+    // instead of silently finishing with a different plan. Only
+    // `--terminals` is replayed; `--evdev-apps` needs its own approval.
+    let paused_plan_changes = if backend == "ibus" && resume_pending {
+        paused_plan_changes(&config_path, terminals, evdev_apps)
+    } else {
+        Vec::new()
+    };
     println!("\nSetup plan (read-only):");
+    for change in &paused_plan_changes {
+        println!("  Changed since the logout: {change}");
+    }
     if let Some(blocker) = &gnome_shell_blocker {
         println!("GNOME setup requirement: {blocker}");
     }
@@ -1965,4 +1976,45 @@ mod existing_route_tests {
             Some("evdev")
         );
     }
+}
+
+/// How this finishing run differs from the setup paused for the logout, in
+/// words, one entry per recorded option. Empty when nothing was recorded.
+fn paused_plan_changes(config_path: &Path, terminals: bool, evdev_apps: bool) -> Vec<String> {
+    let Some(paused) = wayexpand_core::gnome_ibus_setup_resume_plan(config_path) else {
+        return Vec::new();
+    };
+    let mode = plan_compatibility_mode(config_path);
+    let build = wayexpand_core::setup_build_identity(
+        env!("WAYEXPAND_BUILD_VERSION"),
+        env!("WAYEXPAND_COMMIT"),
+    )
+    .unwrap_or_default();
+    let current = wayexpand_core::gnome_setup_plan(mode, terminals, evdev_apps, &build);
+    describe_plan_changes(&paused, &current)
+}
+
+/// The compatibility mode the plan would use, read without side effects:
+/// showing a plan, or a declined setup, must not persist the legacy
+/// snippet-ID migration that `Config::load_versioned` performs
+/// (WX-1229D-09).
+pub(crate) fn plan_compatibility_mode(config_path: &Path) -> wayexpand_core::CompatibilityMode {
+    Config::load_read_only(config_path)
+        .map(|loaded| loaded.config.settings.compatibility_mode)
+        .unwrap_or_default()
+}
+
+pub(crate) fn describe_plan_changes(paused: &str, current: &str) -> Vec<String> {
+    wayexpand_core::gnome_setup_plan_differences(paused, current)
+        .into_iter()
+        .map(|option| match option {
+            // App-scoped evdev beside IBus is refused until the handoff
+            // between the two is coordinated, so it is never offered here.
+            "evdev-apps" => "the raw-keyboard fallback for selected applications recorded before the logout is not repeated: app-scoped evdev beside IBus is currently unavailable".to_owned(),
+            "terminals" => "terminal support through IBus (`--terminals`) differs from the choice made before the logout".to_owned(),
+            "compatibility-mode" => "the compatibility mode in your settings changed".to_owned(),
+            "build" => "WayExpand was updated or rebuilt".to_owned(),
+            other => format!("{other} changed"),
+        })
+        .collect()
 }

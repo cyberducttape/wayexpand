@@ -31,6 +31,13 @@ All notable changes to WayExpand are documented here.
   - `wayexpand setup --check` says "Not set up yet" and sends a first-time
     user to `wayexpand setup --apply` rather than to one of its repair
     steps, and says "Set up and running" once it is.
+- A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
+  in its plan, every choice recorded before the logout that it does not
+  repeat (a raw-keyboard fallback recorded by an earlier release, which is
+  not repeated because app-scoped evdev beside IBus is currently
+  unavailable; a changed compatibility mode; an updated build) instead of
+  finishing silently with a different plan. Showing that plan reads the
+  configuration without migrating it.
 - Profiles (WX-1229D-02..07, 14): `profile reset-assignments` inspects the
   moved-aside file through one non-blocking, no-follow descriptor with a
   size limit (a FIFO, symlink or oversized file no longer blocks or misleads
