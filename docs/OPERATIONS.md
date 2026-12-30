@@ -696,8 +696,13 @@ the operation and the running IBus engine has confirmed it, or when no
 WayExpand IBus engine process runs for your user. A running engine whose
 status is missing or stale, several running engines, or an engine that
 predates the shared pause are reported as not confirmed, with what to do
-next. `wayexpand ibus status` shows `Expansion: PAUSED` while paused, and its
-`--json` form includes `expansion_paused` and `expansion_pause_operation`.
+next. Only engines that use the same runtime directory and control socket
+count. `wayexpand ibus status` compares the recorded pause with the one the
+engine applies: it shows `Expansion: PAUSED` only when the engine applied
+the recorded pause itself, and `PAUSE REQUESTED` or `RESUME REQUESTED` while
+the engine lags behind. Its `--json` form includes `expansion_paused`,
+`expansion_pause_operation` and `expansion_pause_state` (`running`,
+`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`).
 The pause lasts for the login session, survives a daemon or IBus restart,
 and is never cleared by an application-profile change, a configuration
 reload, or a sensitive field. Resuming does not override a sensitive field
