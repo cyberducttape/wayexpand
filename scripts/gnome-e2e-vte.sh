@@ -52,13 +52,24 @@ run_vte_standin_probes() {
         log "probe gnome-vte-standin error: IBus did not load the stand-in probe engines"
         return 0
     fi
-    saved_sources=$(gsettings get org.gnome.desktop.input-sources sources)
-    gsettings set org.gnome.desktop.input-sources sources \
-        "$(printf '%s' "$saved_sources" | sed "s/]\$/, ('ibus', 'wxprobe-commit'), ('ibus', 'wxprobe-keys')]/")"
+    # Every step below is checked explicitly: under the session's "set -eu"
+    # an unchecked failure here would end the run before the required
+    # WayExpand checks (WX-1230B-04). The private session's settings are
+    # in-memory and end with it, so an interrupted run leaves nothing.
+    if ! saved_sources=$(timeout 10 gsettings get org.gnome.desktop.input-sources sources 2>&1); then
+        log "probe gnome-vte-standin error: the configured input sources could not be read: $saved_sources"
+        return 0
+    fi
+    if ! standin_error=$(timeout 10 gsettings set org.gnome.desktop.input-sources sources \
+        "$(printf '%s' "$saved_sources" | sed "s/]\$/, ('ibus', 'wxprobe-commit'), ('ibus', 'wxprobe-keys')]/")" 2>&1); then
+        log "probe gnome-vte-standin error: the stand-in input sources could not be added: $standin_error"
+        restore_input_sources "$saved_sources"
+        return 0
+    fi
     for probe_engine in commit keys; do
         if ! retry_until 10 activate_ibus_source "wxprobe-$probe_engine" \
             "$E2E_WORK/vte-probe-activate-$probe_engine.log"; then
-            log "probe gnome-vte-$probe_engine error: GNOME could not activate the probe engine: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-activate-$probe_engine.log")"
+            log "probe gnome-vte-$probe_engine error: GNOME could not activate the probe engine: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-activate-$probe_engine.log" 2>/dev/null)"
             continue
         fi
         if ! retry_until 10 active_ibus_engine_is "wxprobe-$probe_engine"; then
@@ -68,16 +79,31 @@ run_vte_standin_probes() {
         for probe_run in $(vte_rounds "$1"); do
             probe_im=${probe_run%%:*}
             probe_case="vte-$probe_im-$probe_engine-${probe_run#*:}"
+            probe_log="$E2E_WORK/vte-probe-$probe_case.log"
             rm -f "$XDG_RUNTIME_DIR/wxprobe-contexts.log"
-            run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"
-            log "probe gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+            if ! run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"; then
+                log "probe gnome-$probe_case error: the stand-in terminal case did not complete"
+            fi
+            if [ ! -f "$probe_log" ]; then
+                log "probe gnome-$probe_case error: the probe terminal left no log"
+                continue
+            fi
+            log "probe gnome-$probe_case $(grep -E '^probe-(result|error)' "$probe_log" | tail -n 1)"
             log "probe gnome-$probe_case-context $(grep -F trigger "$XDG_RUNTIME_DIR/wxprobe-contexts.log" 2>/dev/null | tail -n 1)"
-            if ! grep -q '^probe-result' "$E2E_WORK/vte-probe-$probe_case.log"; then
-                tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
+            if ! grep -q '^probe-result' "$probe_log"; then
+                tail -n 5 "$probe_log" | sed 's/^/  /'
             fi
         done
     done
-    gsettings set org.gnome.desktop.input-sources sources "$saved_sources"
+    restore_input_sources "$saved_sources"
+}
+
+# Put the input sources back as they were read; a failure is reported, and
+# the required checks that follow establish WayExpand's activation anyway.
+restore_input_sources() {
+    if ! restore_error=$(timeout 10 gsettings set org.gnome.desktop.input-sources sources "$1" 2>&1); then
+        log "probe gnome-vte-standin error: the input sources could not be restored: $restore_error"
+    fi
 }
 
 # The VTE terminal checks: the stand-in probes above, then WayExpand's own

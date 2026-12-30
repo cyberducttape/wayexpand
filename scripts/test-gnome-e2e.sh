@@ -614,12 +614,12 @@ assert_engine_is_build_under_test() {
         fi
         if [ -n "$engine_address" ]; then
             registry="the engine's daemon ($engine_address)"
-            engines=$(IBUS_ADDRESS=$engine_address ibus list-engine --name-only 2>/dev/null || true)
+            engines=$(IBUS_ADDRESS=$engine_address timeout 10 ibus list-engine --name-only 2>/dev/null || true)
         elif [ -n "$daemon_pid" ] && [ "$address_pid" = "$daemon_pid" ]; then
             # No address in the engine's environment: the ambient query is
             # evidence only when the address file names the same daemon.
             registry="the address file's daemon, which is the engine's"
-            engines=$(ibus list-engine --name-only 2>/dev/null || true)
+            engines=$(timeout 10 ibus list-engine --name-only 2>/dev/null || true)
         fi
         if printf '%s\n' "$engines" | grep -Fx wayexpand >/dev/null \
             && printf '%s\n' "$engines" | grep -Fx wxprobe-commit >/dev/null \
@@ -785,11 +785,19 @@ restart_ibus_daemon() {
         log "fail gnome-$restart_case harness: ibus would restart ibus-daemon ${ambient_daemon:-unknown}, but WayExpand is served by ${old_daemon:-unknown}"
         return 1
     fi
-    if ! timeout 30 ibus restart >>"$restart_log" 2>&1; then
+    # Send the restart to the socket that daemon itself listens on, never to
+    # whatever an address file or an inherited IBUS_ADDRESS names
+    # (WX-1230B-05), under one deadline for the whole recovery.
+    restart_address=$(daemon_listen_address "$old_daemon")
+    if [ -z "$restart_address" ]; then
+        log "fail gnome-$restart_case harness: the listening socket of ibus-daemon $old_daemon could not be read"
+        return 1
+    fi
+    restart_deadline=$(($(now_seconds) + 40))
+    if ! IBUS_ADDRESS=$restart_address timeout 30 ibus restart >>"$restart_log" 2>&1; then
         log "fail gnome-$restart_case ibus restart failed: $(tr '\n' ' ' <"$restart_log")"
         return 1
     fi
-    restart_deadline=$(($(now_seconds) + 30))
     while :; do
         new_engine=$(wayexpand_engine_pid || true)
         if [ -n "$new_engine" ] && [ "$new_engine" != "$old_engine" ] \
