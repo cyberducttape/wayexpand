@@ -137,8 +137,11 @@ fn run() -> Result<()> {
     if let Some(command) = known {
         let _ = CURRENT_COMMAND.set(command.name);
     }
+    // Arguments after `--` are values (`wayexpand why -- '-h'` checks the
+    // trigger `-h`), never a help request.
     if env::args()
         .skip(2)
+        .take_while(|argument| argument != "--")
         .any(|argument| argument == "--help" || argument == "-h")
     {
         match known {

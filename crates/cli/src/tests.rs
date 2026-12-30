@@ -2466,6 +2466,17 @@ fn human_status_says_whether_and_why_not_expanding() {
     assert!(text.contains("organization's policy"), "{text}");
     assert!(text.contains("— loading"), "{text}");
     assert!(!text.contains("rejected"), "{text}");
+    let loading = serde_json::json!({
+        "state": "running", "paused": false, "matching_available": false,
+        "matching_unavailable_reason": "configuration_unhealthy",
+        "config": "/x.toml", "config_state": "loading"
+    });
+    let text = crate::commands::daemon::human_status(&loading);
+    assert!(
+        text.contains("waiting for the snippet library to load"),
+        "{text}"
+    );
+    assert!(!text.contains("did not load"), "{text}");
 }
 
 /// `wayexpand debug` on the IBus route: the control companion's missing

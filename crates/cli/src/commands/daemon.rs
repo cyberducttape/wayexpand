@@ -98,6 +98,10 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
                     "replacement_route_unavailable" =>
                         "no way to type the replacement is connected",
                     "replacement_not_admitted" => "the safety setting refuses replacing text here",
+                    // The daemon reports this reason while the library is
+                    // still loading too; only a finished load can have failed.
+                    "configuration_unhealthy" if text("config_state") == Some("loading") =>
+                        "waiting for the snippet library to load",
                     "configuration_unhealthy" => "the snippet library did not load",
                     "organization_policy_route_incompatible" =>
                         "your organization's policy does not allow this typing route",

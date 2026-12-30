@@ -1316,10 +1316,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
         awaiting_logout: wayexpand_core::gnome_ibus_setup_resume_pending(
             &wayexpand_core::default_config_path(),
         ),
-        ibus_registered: {
-            let readiness = ibus_report.readiness();
-            readiness.registered && readiness.component_installed
-        },
+        ibus_registered: ibus_user_setup_evidence(&ibus_report),
     };
     let (next_action, next_action_reason) = setup_next_action(
         &integration,
@@ -1621,6 +1618,24 @@ impl PersistentSetup {
     }
 }
 
+/// Whether this user set the IBus route up, as opposed to a package having
+/// installed the component system-wide. On GNOME that is WayExpand in the
+/// user's input sources; elsewhere the registered component is all there is.
+fn ibus_user_setup_evidence(report: &wayexpand_backend_ibus::chain::IbusChainReport) -> bool {
+    use wayexpand_backend_ibus::chain::IbusCheckState;
+    match report
+        .check("gnome-source-registered")
+        .map(|check| check.state)
+    {
+        Some(IbusCheckState::Pass) => true,
+        Some(IbusCheckState::Skip) | None => {
+            let readiness = report.readiness();
+            readiness.registered && readiness.component_installed
+        }
+        Some(_) => false,
+    }
+}
+
 fn concise_setup_check(
     next_action: &str,
     reason: &str,
@@ -1628,9 +1643,19 @@ fn concise_setup_check(
     running: bool,
     setup: SetupState,
 ) -> String {
+    // A pending continuation does not show whether the logout already
+    // happened (it records the configuration, not a login), so the message
+    // covers both stages and `wayexpand setup` resumes it either way.
+    let next_action = if matches!(setup, SetupState::AwaitingLogout) && !(ready && running) {
+        "wayexpand setup"
+    } else {
+        next_action
+    };
     let state = match setup {
         _ if ready && running => "Set up and running — try a snippet to confirm",
-        SetupState::AwaitingLogout => "Set up — log out and back in to finish",
+        SetupState::AwaitingLogout => {
+            "Almost set up — log out and back in if you have not yet, then run the command below to finish"
+        }
         SetupState::NotSetUp if !running => "Not set up yet — the command below does it",
         SetupState::ConfiguredInactive if !running => {
             "Set up before, but not active now — the command below turns it back on"
@@ -2077,10 +2102,15 @@ mod tests {
         );
         assert!(inactive.contains("not active now"), "{inactive}");
         assert!(!inactive.contains("Not set up"));
-        assert!(
-            check("wayexpand setup", "logout", false, false, AwaitingLogout)
-                .contains("log out and back in")
+        let waiting = check(
+            "wayexpand ibus select",
+            "logout",
+            false,
+            false,
+            AwaitingLogout,
         );
+        assert!(waiting.contains("if you have not yet"), "{waiting}");
+        assert!(waiting.contains("Next: wayexpand setup\n"), "{waiting}");
         assert!(summary.contains("Needs attention"));
         assert!(summary.contains("Next: wayexpand upgrade --check"));
         assert!(summary.contains("did not insert text"));
