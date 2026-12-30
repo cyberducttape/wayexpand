@@ -52,14 +52,30 @@ enum Observation {
     Pending(EnginePause),
 }
 
-/// The user's processes whose command is `wayexpand-ibus`.
+/// Environment variables that choose an engine's status file and pause
+/// state: an engine with other values serves another route and neither
+/// reads this operation nor publishes where it is confirmed.
+const ROUTE_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "WAYEXPAND_SOCKET"];
+
+/// The user's processes whose command is `wayexpand-ibus` and that serve
+/// this route (WX-1230B-03). Only a process that is gone (exited during
+/// the scan) is skipped; any other failure to inspect one is an error,
+/// never taken for absence. A process whose environment cannot be read is
+/// counted as serving this route.
 fn engine_processes() -> std::io::Result<Vec<u32>> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
+    let gone = |error: &std::io::Error| {
+        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    };
+    let ours: Vec<Option<std::ffi::OsString>> = ROUTE_VARIABLES
+        .iter()
+        .map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .collect();
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
-        let Ok(entry) = entry else { continue };
+        let entry = entry?;
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -67,15 +83,42 @@ fn engine_processes() -> std::io::Result<Vec<u32>> {
         else {
             continue;
         };
-        // A process that exits meanwhile is simply skipped.
-        let owned = entry.metadata().is_ok_and(|metadata| metadata.uid() == uid);
-        let engine = std::fs::read_to_string(entry.path().join("comm"))
-            .is_ok_and(|comm| comm.trim_end() == "wayexpand-ibus");
-        if owned && engine {
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.uid() != uid {
+            continue;
+        }
+        match std::fs::read_to_string(entry.path().join("comm")) {
+            Ok(comm) if comm.trim_end() == "wayexpand-ibus" => {}
+            Ok(_) => continue,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        }
+        let serves_this_route = std::fs::read(entry.path().join("environ"))
+            .map_or(true, |environ| same_route(&environ, &ours));
+        if serves_this_route {
             pids.push(pid);
         }
     }
     Ok(pids)
+}
+
+/// Whether a process environment (`/proc/<pid>/environ`) has the same
+/// [`ROUTE_VARIABLES`] as `ours` (an empty value counts as unset).
+fn same_route(environ: &[u8], ours: &[Option<std::ffi::OsString>]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    ROUTE_VARIABLES.iter().zip(ours).all(|(name, ours)| {
+        let prefix = format!("{name}=");
+        let theirs = environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+            .filter(|value| !value.is_empty())
+            .map(|value| std::ffi::OsStr::from_bytes(value).to_os_string());
+        theirs == *ours
+    })
 }
 
 /// Judge one look. `operation` is what was requested, `current` the shared
@@ -163,11 +206,15 @@ pub fn await_engine_pause(operation: &ExpansionPauseState, timeout: Duration) ->
 }
 
 /// The pause the running IBus engine applies, for front ends that cannot
-/// ask the daemon; `None` without a live engine that reports it.
+/// ask the daemon; `None` unless exactly one engine serves this route and
+/// the status is its own (the same evidence a pause confirmation needs,
+/// WX-1230B-03).
 pub fn engine_paused() -> Option<bool> {
-    crate::telemetry::read_status()
-        .filter(|reading| reading.live)
-        .and_then(|reading| reading.status.expansion_paused)
+    let reading = crate::telemetry::read_status()?;
+    let single = matches!(engine_processes().as_deref(), Ok([pid]) if *pid == reading.status.pid);
+    (reading.live && single)
+        .then_some(reading.status.expansion_paused)
+        .flatten()
 }
 
 /// Whether `error` means no daemon is listening (as opposed to a live
@@ -559,6 +606,35 @@ mod tests {
             reply_operation(&format!("paused\npause_operation={INSTANCE}:x\n"), true),
             None
         );
+    }
+
+    /// WX-1230B-03: only an engine with this route's runtime directory and
+    /// socket (an empty value is unset) can read this operation, so only
+    /// such engines count; another session's route does not block it.
+    #[test]
+    fn only_engines_of_this_route_count() {
+        let ours = |runtime: Option<&str>, socket: Option<&str>| {
+            vec![runtime.map(Into::into), socket.map(Into::into)]
+        };
+        let plain = b"HOME=/home/u\0XDG_RUNTIME_DIR=/run/user/1\0LANG=C\0";
+        assert!(same_route(plain, &ours(Some("/run/user/1"), None)));
+        assert!(!same_route(plain, &ours(Some("/run/user/2"), None)));
+        assert!(!same_route(
+            plain,
+            &ours(Some("/run/user/1"), Some("/tmp/wx.sock"))
+        ));
+        let custom = b"XDG_RUNTIME_DIR=/run/user/1\0WAYEXPAND_SOCKET=/tmp/wx.sock\0";
+        assert!(same_route(
+            custom,
+            &ours(Some("/run/user/1"), Some("/tmp/wx.sock"))
+        ));
+        assert!(!same_route(custom, &ours(Some("/run/user/1"), None)));
+        let empty = b"XDG_RUNTIME_DIR=/run/user/1\0WAYEXPAND_SOCKET=\0";
+        assert!(same_route(empty, &ours(Some("/run/user/1"), None)));
+        // A variable name that only starts the same does not count.
+        let lookalike = b"XDG_RUNTIME_DIR_OLD=/run/user/1\0";
+        assert!(!same_route(lookalike, &ours(Some("/run/user/1"), None)));
+        assert!(same_route(lookalike, &ours(None, None)));
     }
 
     /// WX-1230B-02: a daemon that started between the refused connection
