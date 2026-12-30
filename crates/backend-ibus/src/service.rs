@@ -100,6 +100,57 @@ fn spawn_session_focus_tracker(
     Ok(())
 }
 
+/// How often the engine looks at the pause state. `wayexpand pause` waits
+/// for the engine to publish the operation it applied, so this bounds how
+/// long a pause takes to be acknowledged, not whether one is missed.
+const EXPANSION_PAUSE_POLL: Duration = Duration::from_millis(100);
+
+/// How long one look waits for outputs admitted before a pause change to
+/// finish before trying again at the next look.
+const EXPANSION_PAUSE_DRAIN: Duration = Duration::from_millis(50);
+
+/// Keep every context's user pause current from the shared state the daemon
+/// writes (WX-1229D-01), and publish each operation once it is in effect
+/// (WX-1230-03/04): the pause changes first, then every output admitted
+/// before the change finishes, and only then is the operation published.
+/// So once `wayexpand pause` sees its operation acknowledged, no key or
+/// completion can begin a new expansion. Called before the engine connects
+/// to IBus, so no context is served before the recorded state applies.
+fn spawn_expansion_pause_watcher(
+    pause: Arc<super::profiles::UserPause>,
+    telemetry: Arc<IbusTelemetry>,
+) -> Result<(), IbusServiceError> {
+    let path = wayexpand_core::expansion_pause_path();
+    let read = move || {
+        path.as_deref().map_or(
+            wayexpand_core::ExpansionPauseReading::Absent,
+            wayexpand_core::read_expansion_pause_at,
+        )
+    };
+    let mut applied = read();
+    pause.set(applied.paused());
+    telemetry.set_expansion_paused(applied.paused(), applied.token());
+    let mut published = applied.clone();
+    std::thread::Builder::new()
+        .name("wayexpand-ibus-pause".into())
+        .spawn(move || loop {
+            std::thread::sleep(EXPANSION_PAUSE_POLL);
+            let current = read();
+            if current != applied {
+                // Every new operation is a change, even one that repeats the
+                // level (a resume and a pause between two looks).
+                pause.change(current.paused());
+                applied = current;
+            }
+            if published != applied && pause.drain(EXPANSION_PAUSE_DRAIN) {
+                telemetry.set_expansion_paused(applied.paused(), applied.token());
+                published = applied.clone();
+            }
+        })
+        .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
+    Ok(())
+}
+
 /// Keep IBus's app-scoped handoff tied to a live evdev companion. The daemon
 /// status request is bounded by DaemonClient's absolute I/O deadline. Any
 /// missing, stale, paused, disconnected, unhealthy, or out-of-scope status
@@ -1022,6 +1073,10 @@ fn dispatch_completion(
     if !profiles.adapter_is_current(&adapter) {
         return CompletionDispatch::Deferred;
     }
+    // The authorization point (WX-1230-04): a pause that changed after
+    // `apply` makes the engine refuse these results here; one changed
+    // later waits for this admission before it is acknowledged.
+    let _admission = profiles.admit_output(&mut adapter);
     if adapter.key_output_in_flight() {
         // A key's delete/commit signals are still being emitted. Emitting
         // this result now could interleave the two edits; retry shortly.
@@ -1044,6 +1099,14 @@ fn dispatch_completion(
     }
     CompletionDispatch::Done
 }
+
+/// How often a key is routed again when a profile or primary-library
+/// publication races its admission, before it is left unexpanded.
+const MAX_KEY_ROUTINGS: u32 = 3;
+
+/// How often a key's admission is tried again while a profile slot is
+/// merely held by someone else for a moment, before it is left unexpanded.
+const MAX_BUSY_ADMISSIONS: u32 = 1000;
 
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
@@ -1225,22 +1288,56 @@ impl EngineObject {
         // Revalidate focus and choose this context's application library
         // before the key reaches a matcher.
         let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
-        if !self.profiles.apply(&self.adapter, |adapter| {
-            adapter.update_gnome_focus(focus.as_ref())
-        }) {
-            return false;
-        }
-        let result = match self.adapter.lock() {
-            Ok(mut adapter) => {
-                let result = adapter.process_key_event(keyval, keycode, state);
-                if !result.actions.is_empty() {
-                    // The signals below are emitted after this lock is
-                    // released; completions must not interleave with them.
-                    adapter.begin_key_output();
-                }
-                result
+        // The authorization point (WX-1230-04, WX-1230B-01): with the adapter
+        // locked, the key is admitted, reads the pause in effect, and must
+        // find the profile generation and primary library it was routed
+        // with still current. A publication between routing and admission
+        // routes the key again; after a few such races in a row the key is
+        // left to the application unexpanded rather than matched against a
+        // superseded library. The admission lasts until the output is
+        // emitted, so a pause is acknowledged only after an edit it did not
+        // stop has finished whole.
+        let mut routings = 0;
+        let mut busy = 0;
+        let (result, admission) = loop {
+            if !self.profiles.apply(&self.adapter, |adapter| {
+                adapter.update_gnome_focus(focus.as_ref())
+            }) {
+                return false;
             }
-            Err(_) => return false,
+            let Ok(mut adapter) = self.adapter.lock() else {
+                return false;
+            };
+            let admission = self.profiles.admit_output(&mut adapter);
+            match self.profiles.adapter_currency(&adapter) {
+                crate::profiles::Currency::Current => {}
+                crate::profiles::Currency::Stale => {
+                    routings += 1;
+                    if routings >= MAX_KEY_ROUTINGS {
+                        return false;
+                    }
+                    continue;
+                }
+                // Another context holding a slot for a moment is no reload
+                // race: try again without spending a routing, within bounds.
+                crate::profiles::Currency::Busy => {
+                    busy += 1;
+                    if busy >= MAX_BUSY_ADMISSIONS {
+                        return false;
+                    }
+                    drop(admission);
+                    drop(adapter);
+                    std::thread::yield_now();
+                    continue;
+                }
+            }
+            let result = adapter.process_key_event(keyval, keycode, state);
+            if !result.actions.is_empty() {
+                // The signals below are emitted after this lock is
+                // released; completions must not interleave with them.
+                adapter.begin_key_output();
+            }
+            break (result, admission);
         };
         let output_started = Instant::now();
         let emitted = self.emit_actions(&result.actions).await;
@@ -1258,6 +1355,7 @@ impl EngineObject {
         if let Ok(mut adapter) = self.adapter.lock() {
             adapter.output_succeeded_after(Some(duration_us));
         }
+        drop(admission);
         result.handled
     }
 
@@ -1537,6 +1635,10 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     // than enabling tracking from a desktop-name heuristic.
     spawn_session_focus_tracker(Arc::clone(&gnome_focus))?;
     let profile_routing = ProfileRouting::new(Arc::clone(&factory_config));
+    spawn_expansion_pause_watcher(
+        Arc::clone(&profile_routing.user_pause),
+        Arc::clone(&telemetry),
+    )?;
     super::profiles::start_profile_loader(
         &profile_routing,
         path.clone(),
@@ -2909,6 +3011,179 @@ replacement = "signature"
         assert_eq!(
             profile_of().1,
             Some(crate::ProfilePause::UnknownApplication)
+        );
+    }
+
+    /// WX-1229D-01: the user's pause stops expansion in the IBus engine,
+    /// including in a context whose application profile is (re)chosen while
+    /// paused, lets keys through to the application, and lifts on resume.
+    #[test]
+    fn the_user_pause_stops_ibus_expansion_until_resumed() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n",
+        );
+        let work: Config = toml::from_str(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'work'\n",
+        )
+        .unwrap();
+        let work = validate_config_for_policy(&work, &OrganizationPolicy::default()).unwrap();
+        *harness.profiles.libraries.lock().unwrap() =
+            Arc::new(crate::profiles::ProfileLibraries::for_tests(
+                &[("org.example.work", "work")],
+                &[("work", Some(work))],
+            ));
+        *harness.gnome_focus.lock().unwrap() = Some(WindowContext {
+            app_id: Some("org.example.work".into()),
+            title: None,
+            instance_id: Some("w1".into()),
+        });
+        harness.focus_text_field();
+        let expand = || {
+            let handled: Vec<bool> = [(';', ""), ('o', ";"), ('k', ";o")]
+                .into_iter()
+                .map(|(key, before)| harness.key_on(&harness.engine, key, before))
+                .collect();
+            (handled, harness.commits(Duration::from_millis(150)))
+        };
+        let paused_in_adapter = || {
+            let instances = harness.instances.lock().unwrap();
+            let adapter = instances[&harness.engine].adapter.lock().unwrap();
+            adapter.user_paused()
+        };
+
+        harness.profiles.user_pause.set(true);
+        let (handled, commits) = expand();
+        assert!(handled.iter().all(|handled| !handled), "{handled:?}");
+        assert!(commits.is_empty(), "{commits:?}");
+        // The work profile was chosen for this context while paused; the
+        // library choice did not clear the user's pause.
+        assert!(paused_in_adapter());
+
+        harness.profiles.user_pause.set(false);
+        harness.call_on(&harness.engine, "Reset", &());
+        let (_, commits) = expand();
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("work"),
+            "{commits:?}"
+        );
+        assert!(!paused_in_adapter());
+    }
+
+    /// WX-1230-04: a pause recorded after a key's profile routing but
+    /// before the key reaches the matcher still stops it, because the key is
+    /// admitted and reads the pause with the adapter locked, just before
+    /// matching. The same key without the pause expands.
+    #[test]
+    fn a_pause_between_routing_and_matching_stops_the_key() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n",
+        );
+        harness.focus_text_field();
+        let adapter = Arc::clone(&harness.instances.lock().unwrap()[&harness.engine].adapter);
+        let last_key_after_routing = |pause: bool| {
+            harness.call_on(&harness.engine, "Reset", &());
+            harness.key_on(&harness.engine, ';', "");
+            harness.key_on(&harness.engine, 'o', ";");
+            harness.call_on(
+                &harness.engine,
+                "SetSurroundingText",
+                &(Value::from(ibus_text_value(";o")), 2_u32, 2_u32),
+            );
+            // The key's routing runs while expansion is allowed ...
+            assert!(harness.profiles.apply(&adapter, |_| {}));
+            // ... and the pause changes before it is matched.
+            if pause {
+                harness.profiles.user_pause.change(true);
+            }
+            let mut adapter = adapter.lock().unwrap();
+            let admission = harness.profiles.admit_output(&mut adapter);
+            assert_eq!(harness.profiles.user_pause.in_flight(), 1);
+            let result = adapter.process_key_event('k' as u32, 0, 0);
+            if !result.actions.is_empty() {
+                // Settle the edit as the key path would after emitting it.
+                adapter.output_succeeded_after(None);
+            }
+            drop(admission);
+            assert_eq!(harness.profiles.user_pause.in_flight(), 0);
+            result
+        };
+        let unpaused = last_key_after_routing(false);
+        assert!(
+            !unpaused.actions.is_empty(),
+            "the control case did not expand"
+        );
+        let paused = last_key_after_routing(true);
+        assert!(!paused.handled);
+        assert!(paused.actions.is_empty(), "{:?}", paused.actions);
+    }
+
+    /// WX-1230B-01: a profile generation or a primary library (with the
+    /// installation's safety settings) published after a key's routing
+    /// makes the adapter stale at admission, so the key is routed again
+    /// instead of being matched against what it was routed with.
+    #[test]
+    fn a_publication_between_routing_and_admission_is_caught_at_admission() {
+        let text = "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+                    [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n";
+        let harness = Harness::start(text);
+        harness.focus_text_field();
+        let adapter = Arc::clone(&harness.instances.lock().unwrap()[&harness.engine].adapter);
+        let current = || {
+            let adapter = adapter.lock().unwrap();
+            harness.profiles.adapter_is_current(&adapter)
+        };
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A new profile generation is published after routing.
+        let mut libraries = crate::profiles::ProfileLibraries::for_tests(&[], &[]);
+        libraries.generation = 7;
+        *harness.profiles.libraries.lock().unwrap() = Arc::new(libraries);
+        assert!(!current());
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A new primary library is published after routing.
+        let config: Config = toml::from_str(text).unwrap();
+        let replacement =
+            validate_config_for_policy(&config, &OrganizationPolicy::default()).unwrap();
+        let primary = harness.profiles.primary.as_ref().unwrap();
+        *primary.lock().unwrap() = replacement;
+        assert!(!current());
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A slot held at the moment (a publication in progress, or another
+        // context routing) is not current either, but busy, not stale: the
+        // key path tries again without spending a routing.
+        let currency = || {
+            let adapter = adapter.lock().unwrap();
+            harness.profiles.adapter_currency(&adapter)
+        };
+        let held = primary.lock().unwrap();
+        assert!(!current());
+        assert_eq!(currency(), crate::profiles::Currency::Busy);
+        drop(held);
+        let held = harness.profiles.libraries.lock().unwrap();
+        assert_eq!(currency(), crate::profiles::Currency::Busy);
+        drop(held);
+        assert_eq!(currency(), crate::profiles::Currency::Current);
+
+        // The real key path routes again and expands from what is current.
+        harness.call_on(&harness.engine, "Reset", &());
+        for (key, before) in [(';', ""), ('o', ";"), ('k', ";o")] {
+            harness.key_on(&harness.engine, key, before);
+        }
+        assert_eq!(
+            harness
+                .commits(Duration::from_millis(150))
+                .last()
+                .map(String::as_str),
+            Some("home")
         );
     }
 
