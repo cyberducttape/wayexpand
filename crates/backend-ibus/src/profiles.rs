@@ -315,22 +315,46 @@ impl ProfileRouting {
     /// on (`apply`) is a deadlock risk, and holding it would add no ordering
     /// beyond the above.
     pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
+        self.adapter_currency(adapter) == Currency::Current
+    }
+
+    /// [`Self::adapter_is_current`], telling a superseded routing from a
+    /// slot that is merely held at the moment (by a publication, or by
+    /// another context routing its own key): only the first means the
+    /// routing is stale; the second is worth trying again at once.
+    pub(crate) fn adapter_currency(&self, adapter: &super::IbusEngineAdapter) -> Currency {
         let Some(primary_slot) = &self.primary else {
-            return true;
+            return Currency::Current;
         };
         let primary_current = match primary_slot.try_lock() {
             Ok(primary) => adapter
                 .profile_primary
                 .as_ref()
                 .is_some_and(|applied| Arc::ptr_eq(applied, &primary)),
-            Err(_) => false,
+            Err(std::sync::TryLockError::WouldBlock) => return Currency::Busy,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
         };
-        primary_current
-            && match self.libraries.try_lock() {
-                Ok(libraries) => libraries.generation == adapter.profile_generation,
-                Err(_) => false,
+        if !primary_current {
+            return Currency::Stale;
+        }
+        match self.libraries.try_lock() {
+            Ok(libraries) if libraries.generation == adapter.profile_generation => {
+                Currency::Current
             }
+            Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => Currency::Stale,
+            Err(std::sync::TryLockError::WouldBlock) => Currency::Busy,
+        }
     }
+}
+
+/// Whether an adapter's routing is still the published one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Currency {
+    Current,
+    /// A newer profile generation or primary library was published.
+    Stale,
+    /// A slot was held at the moment of the check; try again.
+    Busy,
 }
 
 /// Identity of one file's metadata: device, inode, size, modification time
