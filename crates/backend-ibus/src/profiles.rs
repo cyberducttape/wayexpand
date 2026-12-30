@@ -24,8 +24,8 @@ use std::{
 };
 use tracing::warn;
 use wayexpand_core::{
-    profile_assignments_path, profile_library_path, ConfigStore, FleetConfig, OrganizationPolicy,
-    ProfileAssignments, ProfileSelection, ValidatedConfig,
+    profile_assignments_path, profile_library_path, ConfigStore, FleetConfig, InstallationSettings,
+    OrganizationPolicy, ProfileAssignments, ProfileSelection, ValidatedConfig,
 };
 
 /// How often the loader compares the assignment file, the assigned profile
@@ -50,6 +50,12 @@ pub(crate) struct ProfileLibraries {
     pub(crate) generation: u64,
     /// `None`: the profile's library could not be loaded or validated.
     libraries: HashMap<String, Option<Arc<ValidatedConfig>>>,
+    /// The primary library's installation settings these profiles were
+    /// built with. The factory publishes the primary separately, so a
+    /// context can see a newer primary before the matching profiles; it
+    /// then pauses instead of serving a profile with settings the user
+    /// already changed (WX-1229D-04). `None`: no primary to compare with.
+    installation: Option<InstallationSettings>,
 }
 
 impl ProfileLibraries {
@@ -68,6 +74,13 @@ impl ProfileLibraries {
                 validated: Arc::clone(primary),
             },
             ProfileSelection::Assigned(name) => match self.libraries.get(name) {
+                Some(Some(_))
+                    if self.installation.as_ref().is_some_and(|built_with| {
+                        *built_with != InstallationSettings::of(&primary.config().settings)
+                    }) =>
+                {
+                    ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+                }
                 Some(Some(validated)) => ProfileChoice::Library {
                     profile: Some(name.to_owned()),
                     validated: Arc::clone(validated),
@@ -94,6 +107,7 @@ impl ProfileLibraries {
             },
             assignments_unavailable: false,
             sources_unsettled: false,
+            installation: None,
             generation: 0,
             libraries: libraries
                 .iter()
@@ -170,6 +184,19 @@ impl ProfileRouting {
     /// Whether `adapter` serves the latest published profile generation.
     /// Called with the adapter locked, so the libraries are only tried: a
     /// publication in progress counts as not current (the caller retries).
+    ///
+    /// Linearization (WX-1229C-04): an output is ordered at the moment it
+    /// passes this check, a key at the moment `apply` chose its library. A
+    /// publication is ordered at its swap of the libraries slot. So an
+    /// output whose check saw generation N is ordered before generation
+    /// N+1, even when N+1 is published while the output's signals are still
+    /// being sent; that is indistinguishable from the publication landing
+    /// a moment later, and every key processed after N+1 was published
+    /// adopts it in its own `apply` first. No output is ever emitted from a
+    /// generation older than one that was published before its check. The
+    /// libraries are deliberately not held while signals are sent: a send
+    /// under a lock that D-Bus handlers wait on (`apply`) is a deadlock
+    /// risk, and holding it would add no ordering beyond the above.
     pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
         if self.primary.is_none() {
             return true;
@@ -224,18 +251,31 @@ fn build_libraries(
     assignments: &ProfileAssignments,
     fleet: bool,
     policy: &OrganizationPolicy,
+    installation: Option<&InstallationSettings>,
+    reuse: &dyn Fn(&str) -> Option<Arc<ValidatedConfig>>,
 ) -> HashMap<String, Option<Arc<ValidatedConfig>>> {
     let mut libraries = HashMap::new();
     for profile in assignments.applications.values() {
         if libraries.contains_key(profile) {
             continue;
         }
+        // WX-1229C-09: a profile whose sources did not change keeps its
+        // validated library; only changed profiles are loaded again.
+        if let Some(unchanged) = reuse(profile) {
+            libraries.insert(profile.clone(), Some(unchanged));
+            continue;
+        }
         let path = profile_library_path(primary_path, Some(profile));
         let built = ConfigStore::load(&path)
             .map_err(|error| error.safe_summary())
             .and_then(|store| {
-                super::service::build_effective_config(&store.snapshot(), fleet, policy)
-                    .map(|(validated, _)| validated)
+                super::service::build_effective_config(
+                    &store.snapshot(),
+                    fleet,
+                    policy,
+                    installation,
+                )
+                .map(|(validated, _)| validated)
             });
         let library = match built {
             Ok(validated) => Some(validated),
@@ -253,8 +293,37 @@ fn build_libraries(
     libraries
 }
 
+/// The library `previous` serves for `profile`, when it was built from
+/// exactly the sources `current` records for it: the same profile file
+/// stamp, snippet layers and inherited installation settings.
+fn reusable_library(
+    previous: Option<&ProfileLibraries>,
+    previous_sources: Option<&SourceSignature>,
+    current: &SourceSignature,
+    profile: &str,
+) -> Option<Arc<ValidatedConfig>> {
+    let previous_sources = previous_sources?;
+    if previous_sources.layers != current.layers
+        || previous_sources.installation != current.installation
+    {
+        return None;
+    }
+    let stamp_of = |sources: &SourceSignature| {
+        sources
+            .profiles
+            .iter()
+            .find(|(name, _)| name == profile)
+            .map(|(_, stamp)| *stamp)
+    };
+    let stamp = stamp_of(current)?;
+    if stamp.is_none() || stamp_of(previous_sources) != Some(stamp) {
+        return None;
+    }
+    previous?.libraries.get(profile).cloned().flatten()
+}
+
 /// Everything a rebuild depends on.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SourceSignature {
     assignments: FileStamp,
     /// Why the assignments could not be read, if they could not. A repair
@@ -263,6 +332,10 @@ struct SourceSignature {
     assignments_error: Option<String>,
     profiles: Vec<(String, FileStamp)>,
     layers: u64,
+    /// The primary library's installation settings every profile inherits
+    /// (WX-1229C-05): a primary reload that changes them rebuilds the
+    /// profiles. `None` when profile routing has no primary slot (tests).
+    installation: Option<InstallationSettings>,
 }
 
 /// `assignments_stamp` is the assignment file's stamp taken before
@@ -296,6 +369,7 @@ fn signature(
         } else {
             0
         },
+        installation: None,
     }
 }
 
@@ -309,10 +383,12 @@ pub(crate) fn start_profile_loader(
     telemetry: Arc<IbusTelemetry>,
 ) -> std::io::Result<()> {
     let libraries = Arc::clone(&routing.libraries);
+    let primary = routing.primary.clone();
     let mut last: Option<ProfileAssignments> = None;
     let mut built: Option<SourceSignature> = None;
     refresh(
         &libraries,
+        primary.as_deref(),
         &primary_path,
         fleet,
         &policy,
@@ -326,6 +402,7 @@ pub(crate) fn start_profile_loader(
             std::thread::sleep(PROFILE_POLL);
             refresh(
                 &libraries,
+                primary.as_deref(),
                 &primary_path,
                 fleet,
                 &policy,
@@ -337,8 +414,10 @@ pub(crate) fn start_profile_loader(
         .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh(
     libraries: &Mutex<Arc<ProfileLibraries>>,
+    primary: Option<&Mutex<Arc<ValidatedConfig>>>,
     primary_path: &Path,
     fleet: bool,
     policy: &OrganizationPolicy,
@@ -348,6 +427,7 @@ fn refresh(
 ) {
     refresh_with(
         libraries,
+        primary,
         primary_path,
         fleet,
         policy,
@@ -360,6 +440,7 @@ fn refresh(
 
 /// Read the assignments and stamp every source a build depends on.
 fn read_sources(
+    primary: Option<&Mutex<Arc<ValidatedConfig>>>,
     primary_path: &Path,
     fleet: bool,
     policy: &OrganizationPolicy,
@@ -385,6 +466,12 @@ fn read_sources(
         policy,
     );
     sources.assignments_error = assignments_error.clone();
+    sources.installation = primary.and_then(|primary| {
+        primary
+            .lock()
+            .ok()
+            .map(|primary| InstallationSettings::of(&primary.config().settings))
+    });
     (assignments, assignments_error, sources)
 }
 
@@ -399,6 +486,7 @@ fn read_sources(
 #[allow(clippy::too_many_arguments)]
 fn refresh_with(
     libraries: &Mutex<Arc<ProfileLibraries>>,
+    primary: Option<&Mutex<Arc<ValidatedConfig>>>,
     primary_path: &Path,
     fleet: bool,
     policy: &OrganizationPolicy,
@@ -411,10 +499,14 @@ fn refresh_with(
         .lock()
         .map(|slot| slot.generation)
         .unwrap_or_default();
+    // The last coherent publication and the sources it was built from:
+    // `built` is recorded only with a coherent publication.
+    let previous_published = libraries.lock().ok().map(|slot| Arc::clone(&slot));
+    let previous_sources = built.clone();
     let mut published = None;
     for attempt in 0..BUILD_ATTEMPTS {
         let (assignments, assignments_error, before) =
-            read_sources(primary_path, fleet, policy, last_valid);
+            read_sources(primary, primary_path, fleet, policy, last_valid);
         if attempt == 0 && built.as_ref() == Some(&before) {
             return;
         }
@@ -430,17 +522,33 @@ fn refresh_with(
             ));
             break;
         };
-        let profile_libraries = build_libraries(primary_path, &assignments, fleet, policy);
+        let reuse = |profile: &str| {
+            reusable_library(
+                previous_published.as_deref(),
+                previous_sources.as_ref(),
+                &before,
+                profile,
+            )
+        };
+        let profile_libraries = build_libraries(
+            primary_path,
+            &assignments,
+            fleet,
+            policy,
+            before.installation.as_ref(),
+            &reuse,
+        );
         after_build(attempt);
         // Read with the same fallback, so a rejected file still being
         // rejected compares equal.
         let mut fallback = last_valid.clone();
-        let (_, _, after) = read_sources(primary_path, fleet, policy, &mut fallback);
+        let (_, _, after) = read_sources(primary, primary_path, fleet, policy, &mut fallback);
         if after == before {
             published = Some((
                 ProfileLibraries {
                     assignments,
                     libraries: profile_libraries,
+                    installation: before.installation.clone(),
                     ..ProfileLibraries::default()
                 },
                 assignments_error,
@@ -477,6 +585,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use wayexpand_core::Config;
+
+    /// A new private directory under the temporary directory, created
+    /// exclusively (never one that already exists) with an unpredictable
+    /// name and mode 0700 (WX-1229D-14).
+    fn private_temp_root(label: &str) -> std::path::PathBuf {
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::DirBuilderExt;
+        loop {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            );
+            let path = std::env::temp_dir().join(format!("{label}-{:016x}", hasher.finish()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("creating {}: {error}", path.display()),
+            }
+        }
+    }
 
     fn validated(source: &str) -> Arc<ValidatedConfig> {
         Arc::new(Config::parse(source).unwrap().validate_snapshot().unwrap())
@@ -532,19 +663,288 @@ mod tests {
         }
     }
 
+    /// WX-1229C-09: a rebuild keeps the validated library of every profile
+    /// whose file did not change and loads only the changed one.
+    #[test]
+    fn a_rebuild_reuses_unchanged_profiles() {
+        let root = private_temp_root("wayexpand-ibus-profile-reuse");
+        private_dir(&root);
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        private_file(
+            &profiles.join("applications.toml"),
+            "[applications]\n\"org.example.a\" = \"a\"\n\"org.example.b\" = \"b\"\n",
+        );
+        let library =
+            |text: &str| format!("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"{text}\"\n");
+        private_file(&profiles.join("a.toml"), &library("A"));
+        private_file(&profiles.join("b.toml"), &library("B v1"));
+        let primary = validated(&library("Home"));
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        let mut served = || {
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let libraries = Arc::clone(&slot.lock().unwrap());
+            let get = |name: &str| libraries.libraries.get(name).cloned().flatten().unwrap();
+            (get("a"), get("b"))
+        };
+        let (a1, b1) = served();
+        private_file(&profiles.join("b.toml"), &library("B v2 edited"));
+        let (a2, b2) = served();
+        assert!(Arc::ptr_eq(&a1, &a2), "unchanged profile was rebuilt");
+        assert!(!Arc::ptr_eq(&b1, &b2), "changed profile was not rebuilt");
+        let slot_now = Arc::clone(&slot.lock().unwrap());
+        assert_eq!(
+            replacement(slot_now.choose(Some("org.example.b"), &primary)).as_deref(),
+            Some("B v2 edited")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// This process's resident memory, for the measurement below.
+    fn resident_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?
+                        .trim()
+                        .trim_end_matches(" kB")
+                        .parse()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// WX-1229C-09: cost of one loader rebuild and of an unchanged poll
+    /// for 1, 10, 50 and 100 assigned profiles of 50 snippets each, the
+    /// resident memory while they are served, and that unassigned profiles
+    /// are released (WX-1229D-14). Run with
+    /// `cargo test -p wayexpand-backend-ibus --release loader_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; prints timings"]
+    fn loader_cost_by_profile_count() {
+        for count in [1usize, 10, 50, 100] {
+            let root = private_temp_root("wayexpand-ibus-profile-bench");
+            private_dir(&root);
+            let primary_path = root.join("expansions.toml");
+            private_file(&primary_path, "");
+            let profiles = root.join("profiles");
+            private_dir(&profiles);
+            let mut map = String::from("[applications]\n");
+            for n in 0..count {
+                map.push_str(&format!("\"org.example.app{n}\" = \"p{n}\"\n"));
+                let mut library = String::new();
+                for s in 0..50 {
+                    library.push_str(&format!(
+                        "[[expansion]]\ntrigger = \";t{s}x{n}\"\nreplacement = \"Profile {n} snippet {s}\"\n"
+                    ));
+                }
+                private_file(&profiles.join(format!("p{n}.toml")), &library);
+            }
+            private_file(&profiles.join("applications.toml"), &map);
+            let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+            let telemetry = IbusTelemetry::new();
+            let policy = OrganizationPolicy::default();
+            let (mut last, mut built) = (None, None);
+            let started = std::time::Instant::now();
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let rebuild = started.elapsed();
+            assert_eq!(slot.lock().unwrap().libraries.len(), count);
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                refresh(
+                    &slot,
+                    None,
+                    &primary_path,
+                    false,
+                    &policy,
+                    &telemetry,
+                    &mut last,
+                    &mut built,
+                );
+            }
+            let poll = started.elapsed() / 10;
+            private_file(
+                &profiles.join("p0.toml"),
+                "[[expansion]]\ntrigger = \";edited\"\nreplacement = \"Edited profile\"\n",
+            );
+            let started = std::time::Instant::now();
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let one_edit = started.elapsed();
+            let served_kib = resident_kib();
+            // WX-1229D-14: profiles no longer assigned are released, not
+            // kept by the reuse cache.
+            let kept = Arc::downgrade(
+                slot.lock().unwrap().libraries[&format!("p{}", count - 1)]
+                    .as_ref()
+                    .unwrap(),
+            );
+            private_file(&profiles.join("applications.toml"), "[applications]\n");
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            assert!(slot.lock().unwrap().libraries.is_empty());
+            assert!(
+                kept.upgrade().is_none(),
+                "an unassigned profile stayed in memory"
+            );
+            eprintln!(
+                "profiles={count:>3} rebuild={rebuild:?} one_profile_edited={one_edit:?} unchanged_poll={poll:?} resident_kib_while_served={served_kib} resident_kib_after_unassigning={}",
+                resident_kib()
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// WX-1229D-04: the primary and the profiles are published separately.
+    /// A context that sees a newer primary before the profiles rebuilt for
+    /// it pauses an assigned application instead of serving the profile
+    /// with stale installation settings.
+    #[test]
+    fn profiles_built_for_another_primary_are_not_served() {
+        let old_primary = validated("[settings]\nterminal_paste = 'off'\n");
+        let new_primary = validated("[settings]\nterminal_paste = 'always'\n");
+        let work = validated("[[expansion]]\ntrigger = ';w'\nreplacement = 'Work'\n");
+        let mut libraries =
+            ProfileLibraries::for_tests(&[("org.example.work", "work")], &[("work", Some(work))]);
+        libraries.installation = Some(InstallationSettings::of(&old_primary.config().settings));
+        // The factory published the new primary first: the old build of the
+        // profile is not served with settings the user already changed.
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &new_primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        // Applications on the primary library are unaffected.
+        assert!(matches!(
+            libraries.choose(Some("org.example.mail"), &new_primary),
+            ProfileChoice::Library { profile: None, .. }
+        ));
+        // Once the profiles are rebuilt for the new primary, it is served.
+        libraries.installation = Some(InstallationSettings::of(&new_primary.config().settings));
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &new_primary),
+            ProfileChoice::Library {
+                profile: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &old_primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+    }
+
+    /// WX-1229C-05: a profile is served with the primary library's
+    /// installation settings (Konsole assigned to a profile written before
+    /// IBus terminal support was set up keeps that support), keeps its own
+    /// library settings, and is rebuilt when the primary's installation
+    /// settings change.
+    #[test]
+    fn profiles_inherit_the_primary_installation_settings() {
+        let root = private_temp_root("wayexpand-ibus-profile-settings");
+        private_dir(&root);
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        private_file(
+            &profiles.join("applications.toml"),
+            "[applications]\n\"org.kde.konsole\" = \"old\"\n",
+        );
+        private_file(
+            &profiles.join("old.toml"),
+            "[settings]\nibus_terminal_preedit = false\nmax_buffer_chars = 96\n[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Old\"\n",
+        );
+        let primary_slot = Mutex::new(validated(
+            "[settings]\nibus_terminal_preedit = true\nmax_buffer_chars = 64\n[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Home\"\n",
+        ));
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        let mut served = || {
+            refresh(
+                &slot,
+                Some(&primary_slot),
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let primary = Arc::clone(&primary_slot.lock().unwrap());
+            match slot
+                .lock()
+                .unwrap()
+                .choose(Some("org.kde.konsole"), &primary)
+            {
+                ProfileChoice::Library { validated, .. } => validated,
+                ProfileChoice::Pause(pause) => panic!("paused: {pause:?}"),
+            }
+        };
+
+        let library = served();
+        assert!(library.config().settings.ibus_terminal_preedit);
+        assert_eq!(library.config().settings.max_buffer_chars, 96);
+
+        // The primary reloads with terminal support off: the profile is
+        // rebuilt with it although no profile file changed.
+        *primary_slot.lock().unwrap() = validated(
+            "[settings]\nibus_terminal_preedit = false\n[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Home\"\n",
+        );
+        let library = served();
+        assert!(!library.config().settings.ibus_terminal_preedit);
+        assert_eq!(library.config().settings.max_buffer_chars, 96);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The loader builds assigned profiles from their files, rebuilds one
     /// when it changes, pauses an application whose profile cannot load,
     /// and keeps the last valid assignments when the file is rejected.
     #[test]
     fn the_loader_follows_profile_files_and_fails_closed() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profiles-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profiles");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -567,6 +967,7 @@ mod tests {
         let mut refresh_now = || {
             refresh(
                 &slot,
+                None,
                 &primary_path,
                 false,
                 &policy,
@@ -679,6 +1080,7 @@ mod tests {
         let (mut last, mut built) = (None, None);
         refresh(
             &fresh,
+            None,
             &primary_path,
             false,
             &policy,
@@ -700,14 +1102,7 @@ mod tests {
     /// mode) still clears a cached assignment failure.
     #[test]
     fn repairing_the_profile_directory_clears_the_pause() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-dir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-dir");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -725,6 +1120,7 @@ mod tests {
         let mut refresh_now = || {
             refresh(
                 &slot,
+                None,
                 &primary_path,
                 false,
                 &policy,
@@ -754,14 +1150,7 @@ mod tests {
     /// an exact point, through the hook) are never published as built.
     #[test]
     fn only_a_coherent_generation_is_published() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-generation-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-generation");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -798,6 +1187,7 @@ mod tests {
         // reads the new assignment and publishes `mail`.
         refresh_with(
             &slot,
+            None,
             &primary_path,
             false,
             &policy,
@@ -823,6 +1213,7 @@ mod tests {
         let mut edits = 0;
         refresh_with(
             &slot,
+            None,
             &primary_path,
             false,
             &policy,
@@ -848,6 +1239,7 @@ mod tests {
         // Once the files settle, the next poll publishes a newer generation.
         refresh(
             &slot,
+            None,
             &primary_path,
             false,
             &policy,
@@ -876,6 +1268,7 @@ mod tests {
         );
         refresh(
             &slot,
+            None,
             &primary_path,
             false,
             &policy,

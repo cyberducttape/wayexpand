@@ -14,6 +14,32 @@ wayexpand profile switch work
 `switch` activates a profile as the primary configuration. The current active
 library is checkpointed back to its profile before switching.
 
+### Which settings a profile controls
+
+A profile is a snippet library. Its snippets and its library settings are its
+own: `max_buffer_chars`, `undo_chord`, `template_env`, `allow_clipboard`,
+`clipboard_mode` and `disabled_groups`.
+
+The other settings describe the installation rather than a library: how keys
+are captured and output (`libei_token_persistence`, `fcitx5_direct_commit`,
+`raw_capture_apps`, `raw_capture_fallback_enabled`), which applications are
+terminals and how text reaches them (`terminal_apps`, `terminal_paste*`,
+`ibus_terminal_preedit`, `keystroke_max_chars`, `ibus_commit_max_chars`), the
+`compatibility_mode`, and preferences (`font_scale`, `usage_stats`,
+`refusal_notifications`). `wayexpand setup` writes them to the primary
+library, and they always come from there:
+
+- an application assigned to a profile is served with the primary library's
+  values, whatever the profile file says, and the profile follows when they
+  change;
+- `profile switch` replaces them in the activated text with the primary's
+  values (a key the primary leaves unset is removed), so switching to a
+  profile written before a setup does not undo it.
+
+So assigning Konsole to a profile created before IBus terminal support was set
+up keeps that support, and a profile cannot lower the compatibility mode or
+widen raw capture.
+
 ## Application defaults
 
 Use an exact desktop application ID to select a profile automatically:
@@ -48,7 +74,32 @@ permissions it prints the exact `chmod`/`chown` to run and moves nothing; a
 file that is invalid, too large or not a regular file is moved aside to
 `applications.toml.broken-<time>` beside it (after confirmation, or with
 `--yes`), leaving no assignments. Nothing is deleted, so the old assignments
-can be copied back by hand.
+can be copied back by hand. If the moved file holds snippets or hotkeys (an
+older release let `profile create applications` write a library there), the
+command says so and names where to copy it to keep it as a profile.
+
+An older release could also leave `profiles/active` naming `applications`.
+Every profile command now repairs that marker under the profiles directory
+lock: the current library, which that profile served, is left unchanged, no
+profile is marked active, and no command ever writes the current library
+back to `applications.toml`. `reset-assignments` repairs it too, including
+after an earlier recovery that moved the file aside but was interrupted
+before the marker was fixed.
+
+A daemon that starts while the assignment file cannot be read keeps running
+with matching paused in every application, rather than refusing to start or
+serving an application the wrong library; `wayexpand health` and `wayexpand
+status` say so (`matching_available=false` with
+`matching_unavailable_reason=profile_assignments_unavailable`, unless the
+user's pause or a configuration failure explains more). After the file is
+repaired, a reload resumes matching. When `reset-assignments` moves a file
+aside for the default configuration it requests that reload itself; after a
+permission repair (the `chmod`/`chown` it prints), a manual fix, or when
+WayExpand runs with a custom configuration, run `wayexpand reload` yourself,
+with the same `WAYEXPAND_CONFIG` and `WAYEXPAND_SOCKET` as the daemon that
+serves that configuration so the reload reaches the right service. A file that breaks after
+a successful start keeps the last valid assignments, as the IBus engine
+does.
 The GUI shows the runtime-selected profile and distinguishes an in-progress
 load from a completed validation failure.
 
