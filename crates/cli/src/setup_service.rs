@@ -1164,7 +1164,7 @@ pub(crate) fn login_route_action(
     }
 }
 
-fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
+pub(crate) fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
     crate::route_topology::TOPOLOGY_UNITS
         .iter()
         .map(|unit| {
@@ -1770,6 +1770,10 @@ pub(crate) fn assess_route_status(
         Some("application_scope_denied") => RouteReadiness::AwaitingCompatibleApplication {
             reason: "the focused application is outside the configured application scope".into(),
         },
+        Some("profile_assignments_unavailable") => RouteReadiness::ConnectedButBlocked {
+            reason: "the application profile assignment file cannot be read, so matching is paused in every application".into(),
+            remediation: "run `wayexpand profile reset-assignments`, then retry setup".into(),
+        },
         Some("paused") => RouteReadiness::ConnectedButBlocked {
             reason: "WayExpand is paused".into(),
             remediation: "run `wayexpand resume`, then retry setup".into(),
@@ -1962,6 +1966,11 @@ mod tests {
 
     #[test]
     fn the_shared_readiness_wait_returns_what_the_poll_decides() {
+        // The wait checks the process-wide cancellation state, which a
+        // setup_transaction test sets to "cancelled" for a moment.
+        let _guard = crate::setup_transaction::TRANSACTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut polls = 0;
         let ready = wait_for_readiness(|| {
             polls += 1;

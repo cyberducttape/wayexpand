@@ -113,6 +113,7 @@
     "application_coverage",
     "route_safety",
     "configuration",
+    "route",
     "daemon"
   ],
   "health_output_integrity": [
@@ -177,7 +178,7 @@
     "readiness",
     "limitations"
   ],
-  "health_schema": 8,
+  "health_schema": 9,
   "health_readiness": [
     "operational",
     "route_safety"
