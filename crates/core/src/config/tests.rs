@@ -388,7 +388,18 @@ fn save_atomic_replaces_a_valid_configuration_and_keeps_private_mode() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    fs::remove_file(path).unwrap();
+    remove_with_lock(&path);
+}
+
+/// Saving leaves `.<name>.wayexpand.lock` beside the file; remove both so
+/// test runs do not litter the temporary directory.
+fn remove_with_lock(path: &std::path::Path) {
+    let _ = fs::remove_file(path);
+    if let Some(name) = path.file_name() {
+        let _ = fs::remove_file(
+            path.with_file_name(format!(".{}.wayexpand.lock", name.to_string_lossy())),
+        );
+    }
 }
 
 #[test]
@@ -483,7 +494,7 @@ fn conditional_save_reports_reintroduced_legacy_content_as_conflict() {
         "the save must not wait on its own lock"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
-    let _ = fs::remove_file(&path);
+    remove_with_lock(&path);
 }
 
 #[test]
@@ -1436,7 +1447,7 @@ fn save_atomic_creates_missing_private_file() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    fs::remove_file(path).unwrap();
+    remove_with_lock(&path);
 }
 
 #[test]
