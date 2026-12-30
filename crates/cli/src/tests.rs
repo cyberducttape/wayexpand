@@ -2425,3 +2425,48 @@ fn doctor_describes_the_control_service_beside_ibus_by_what_each_part_does() {
     let report = crate::doctor::status::session_capabilities_with(&down, &services, &|| true);
     assert!(report.get("service_role").is_none());
 }
+
+/// `wayexpand status` at a terminal answers in words: running, expanding or
+/// why not, which library, and where to look next.
+#[test]
+fn human_status_says_whether_and_why_not_expanding() {
+    let paused = serde_json::json!({
+        "state": "running", "source": "input-method", "backend": "input-method-v2",
+        "paused": true, "matching_available": false,
+        "config": "/home/u/.config/wayexpand/expansions.toml", "config_state": "ok",
+        "config_enabled_expansions": 3
+    });
+    let text = crate::commands::daemon::human_status(&paused);
+    assert!(text.starts_with("WayExpand is running."), "{text}");
+    assert!(text.contains("Expanding: no, paused"), "{text}");
+    assert!(text.contains("3 snippet(s) enabled"), "{text}");
+    assert!(text.contains("wayexpand debug"), "{text}");
+
+    let disconnected = serde_json::json!({
+        "state": "running", "source": "evdev", "backend": "libei",
+        "paused": false, "matching_available": false,
+        "matching_unavailable_reason": "capture_disconnected", "config_state": "reload-rejected",
+        "config": "/x.toml"
+    });
+    let text = crate::commands::daemon::human_status(&disconnected);
+    assert!(text.contains("no keyboard capture is connected"), "{text}");
+    assert!(text.contains("last edit rejected"), "{text}");
+
+    let ready =
+        serde_json::json!({"state": "running", "paused": false, "matching_available": true});
+    assert!(crate::commands::daemon::human_status(&ready).contains("Expanding: yes"));
+}
+
+/// `wayexpand debug` on the IBus route: the control companion's missing
+/// capture is by design, not a WX-INPUT-001 fault.
+#[test]
+fn the_ibus_companion_is_not_a_capture_fault() {
+    let companion = serde_json::json!({
+        "source": "stdin", "state": "running",
+        "route_available": false, "matching_available": false
+    });
+    assert!(!crate::diagnostics::daemon_cannot_match(&companion, true));
+    assert!(crate::diagnostics::daemon_cannot_match(&companion, false));
+    let healthy = serde_json::json!({"route_available": true, "matching_available": true});
+    assert!(!crate::diagnostics::daemon_cannot_match(&healthy, false));
+}

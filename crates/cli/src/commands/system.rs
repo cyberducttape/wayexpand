@@ -1513,7 +1513,8 @@ pub(crate) fn portal_command(mut args: Args) -> Result<()> {
 /// application, field sensitivity, composition, pause state, and output
 /// route; without a daemon (or with `--offline`/`--app`), explain from the
 /// configuration and organization policy alone.
-pub(crate) fn explain_command(mut args: Args) -> Result<()> {
+pub(crate) fn explain_command(args: impl IntoIterator<Item = String>) -> Result<()> {
+    let mut args = args.into_iter();
     const USAGE: &str = "usage: wayexpand explain <text> [--json] [--offline] [--app ID] [config]";
     let text = args.next().ok_or_else(|| usage_error(USAGE))?;
     let mut rest: Vec<String> = args.collect();

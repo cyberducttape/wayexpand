@@ -51,6 +51,15 @@ fn finding(
     }
 }
 
+/// Whether the daemon's own route is a fault worth reporting: it reports
+/// that it cannot match, and it is not the IBus control companion, which
+/// captures no typing by design.
+pub(crate) fn daemon_cannot_match(daemon: &serde_json::Value, ibus_companion: bool) -> bool {
+    let unavailable =
+        |key: &str| daemon.get(key).and_then(serde_json::Value::as_bool) == Some(false);
+    !ibus_companion && (unavailable("route_available") || unavailable("matching_available"))
+}
+
 fn ibus_field_cannot_replace_finding() -> DiagnosticFinding {
     finding(
         "WX-IBUS-008",
@@ -330,7 +339,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
             let action = if component == Component::Service {
                 "wayexpand repair --check; reinstall if the service unit is absent"
             } else {
-                "wayexpand install-check --json"
+                "wayexpand install-check"
             };
             findings.push(finding(
                 id,
@@ -488,15 +497,12 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
                 ["Review the expected desktop portal prompt; run `wayexpand backend test --injection` to request a harmless test session."],
             ));
         }
-        if daemon
-            .get("route_available")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false)
-            || daemon
-                .get("matching_available")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-        {
+        // On the IBus route the running daemon is the control companion:
+        // it captures no typing by design (the IBus engine expands), so its
+        // "matching unavailable" is not a fault. The IBus checks above
+        // report the expansion route instead.
+        let ibus_companion = crate::doctor::status::is_ibus_control_companion(daemon);
+        if daemon_cannot_match(daemon, ibus_companion) {
             findings.push(finding(
                 "WX-INPUT-001",
                 Severity::Error,

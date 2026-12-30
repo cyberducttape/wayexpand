@@ -19,7 +19,7 @@ use super::Args;
 use crate::errors::{classified_error, CliErrorKind};
 use crate::*;
 
-const USAGE: &str = "usage: wayexpand why [--json]";
+const USAGE: &str = "usage: wayexpand why [TRIGGER] [--json]";
 
 /// The keyboard-route half: a capturing daemon and what its status says.
 struct DaemonRoute {
@@ -188,9 +188,26 @@ fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
 pub(crate) fn why_command(args: Args) -> Result<()> {
     let mut rest: Vec<String> = args.collect();
     let json = take_json_flag(&mut rest);
-    if !rest.is_empty() {
-        usage_bail!("{USAGE}");
+    // `wayexpand why ';sig'`: the trigger that did not expand, checked in
+    // the same run instead of a second `explain` command.
+    let trigger = match rest.as_slice() {
+        [] => None,
+        [trigger] if !json && !trigger.starts_with('-') => Some(trigger.clone()),
+        _ => usage_bail!("{USAGE}"),
+    };
+    // The report's own verdict (and exit code) stands; the trigger check
+    // still runs after a report that ends in an error.
+    let report = why_report(json);
+    if let Some(trigger) = trigger {
+        println!("\nChecking the trigger you typed:");
+        if let Err(error) = crate::commands::system::explain_command([trigger]) {
+            println!("Could not check it: {error}");
+        }
     }
+    report
+}
+
+fn why_report(json: bool) -> Result<()> {
     let status = control_operation(wayexpand_core::DaemonOperation::Status)
         .ok()
         .map(|body| DaemonStatus::parse(&body));
@@ -640,7 +657,7 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
             return Some(InputMethodGuidance {
                 state: "trigger_not_matched",
                 answer: "WayExpand received input in a recent IBus field, but no configured trigger matched its latest input.",
-                action: "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
+                action: "Run `wayexpand why` with the exact trigger you typed (for example `wayexpand why ';sig'`) to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.",
             });
         }
         // Whether experimental terminal support is on decides what a
@@ -1390,7 +1407,7 @@ fn verdict_text(
                     ""
                 }
             ),
-            Some("Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check the pattern and app filter; this does not test desktop input or insertion. Then run `wayexpand debug --test` in the affected app and inspect the visible text.".to_owned()),
+            Some("Run `wayexpand why` with the exact trigger you typed (for example `wayexpand why ';sig'`) to check the pattern and app filter; this does not test desktop input or insertion. Then run `wayexpand debug --test` in the affected app and inspect the visible text.".to_owned()),
         ),
         Verdict::LastStopped(kind) => {
             let completion = diagnosis
@@ -1520,7 +1537,7 @@ fn terminal_guidance(state: TerminalFieldState) -> InputMethodGuidance {
         TerminalFieldState::ReplacementRefused => InputMethodGuidance {
             state: "terminal_replacement_refused",
             answer: "The most recently observed IBus field is a terminal with experimental terminal support on, but WayExpand refused its latest replacement: the characters it held back did not confirm the trigger, for example after the cursor moved or a key was typed that the terminal handled itself.",
-            action: "Type the trigger again in one go, without moving the cursor, and check the result. Regular-expression triggers never match in terminals; use a literal trigger there. Replace `TRIGGER` with your trigger and run `wayexpand explain 'TRIGGER'` to check it.",
+            action: "Type the trigger again in one go, without moving the cursor, and check the result. Regular-expression triggers never match in terminals; use a literal trigger there. Run `wayexpand why` with your trigger (for example `wayexpand why ';sig'`) to check it.",
         },
         TerminalFieldState::PreeditReady => InputMethodGuidance {
             state: "terminal_preedit_ready",
@@ -1537,7 +1554,7 @@ fn ibus_field_action(
 ) -> &'static str {
     use IbusFieldVerdict as V;
     if latest_match == telemetry::IbusLatestMatch::NoMatch {
-        return "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'` to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.";
+        return "Run `wayexpand why` with the exact trigger you typed (for example `wayexpand why ';sig'`) to check its enabled state, match mode, and application filters. Type it in the affected application and verify the visible replacement; a matcher result alone does not prove delivery. Use `wayexpand-gui --picker --copy-only` and paste if this field cannot be replaced safely.";
     }
     if let Some(terminal) = terminal {
         return terminal_guidance(terminal).action;
@@ -1559,7 +1576,7 @@ fn ibus_field_action(
             "This field cannot support safe automatic replacement. Open `wayexpand-gui --picker --copy-only` and paste manually."
         }
         V::Mismatch => {
-            "Replace `TRIGGER` with the exact trigger you typed, then run `wayexpand explain 'TRIGGER'`; inspect the field before trying again."
+            "Run `wayexpand why` with the exact trigger you typed (for example `wayexpand why ';sig'`); inspect the field before trying again."
         }
         V::Policy => {
             "Run `wayexpand policy check --json` and `wayexpand doctor --security`; ask the policy administrator before changing a restriction."

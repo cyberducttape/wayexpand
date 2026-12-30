@@ -1037,6 +1037,10 @@ fn replacement_consent_state(
 #[derive(Clone, Copy)]
 struct SetupActionContext<'a> {
     activation_active: bool,
+    /// The selected route was set up before (running or configured). Until
+    /// then `setup --apply` performs every route step itself, so a first-time
+    /// user is sent there instead of to one of its repair subcommands.
+    route_configured: bool,
     setup_backend: &'a str,
     recommendation_backend: &'a str,
     first_run_test_command: Option<&'a str>,
@@ -1064,8 +1068,8 @@ fn setup_next_action(
                 .map(crate::commands::shell_single_quote);
             let command = installed_cli
                 .as_deref()
-                .map(|path| format!("{path} setup --check --json"))
-                .unwrap_or_else(|| "wayexpand install-check --json".into());
+                .map(|path| format!("{path} setup --check"))
+                .unwrap_or_else(|| "wayexpand install-check".into());
             return (
                 command,
                 "This command is running from a developer build, which differs from the installed CLI and running daemon. Use the exact installed executable shown here to check the active installation before applying setup.".into(),
@@ -1109,7 +1113,8 @@ fn setup_next_action(
     // An existing route is preserved by `setup` unless the user explicitly
     // chooses the recommendation. Do not tell them to repair IBus when the
     // activation command below will still configure a different backend.
-    if context.setup_backend == context.recommendation_backend
+    if context.route_configured
+        && context.setup_backend == context.recommendation_backend
         && context.recommendation_backend == "ibus"
     {
         if let Some(check) = integration.iter().find(|check| {
@@ -1128,7 +1133,7 @@ fn setup_next_action(
     }
     if !installation_ready {
         return (
-            "wayexpand install-check --json".into(),
+            "wayexpand install-check".into(),
             "Required installation artifacts are missing; inspect the failed components and install or repair the package before activation.".into(),
         );
     }
@@ -1298,6 +1303,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
             crate::commands::shell_single_quote(trigger)
         ))
     });
+    let route_configured = activation_active || configured_backend == Some(setup_backend);
     let (next_action, next_action_reason) = setup_next_action(
         &integration,
         &operational,
@@ -1306,6 +1312,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
         route_available,
         SetupActionContext {
             activation_active,
+            route_configured,
             setup_backend,
             recommendation_backend: recommendation.backend.as_str(),
             first_run_test_command: manual_test_command.as_deref(),
@@ -1380,7 +1387,13 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     } else if !details {
         println!(
             "{}",
-            concise_setup_check(&next_action, &next_action_reason, ready)
+            concise_setup_check(
+                &next_action,
+                &next_action_reason,
+                ready,
+                activation_active,
+                route_configured
+            )
         );
     } else {
         println!("WayExpand Setup Check\n\nNext action: {next_action}");
@@ -1541,6 +1554,8 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     if !ready {
         if details || json {
             bail!("setup prerequisites are incomplete; see the failed checks")
+        } else if !route_configured {
+            bail!("WayExpand is not set up yet; run the command shown above")
         } else {
             bail!("setup prerequisites are incomplete; run `wayexpand setup --check --details` for the failed check")
         }
@@ -1548,8 +1563,18 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     Ok(())
 }
 
-fn concise_setup_check(next_action: &str, reason: &str, ready: bool) -> String {
-    let state = if ready {
+fn concise_setup_check(
+    next_action: &str,
+    reason: &str,
+    ready: bool,
+    running: bool,
+    configured: bool,
+) -> String {
+    let state = if ready && running {
+        "Set up and running — try a snippet to confirm"
+    } else if !configured && !running {
+        "Not set up yet — the command below does it"
+    } else if ready {
         "Ready to configure"
     } else {
         "Needs attention"
@@ -1950,10 +1975,29 @@ mod tests {
 
     #[test]
     fn concise_setup_check_reports_one_action_and_keeps_runtime_test_separate() {
-        let summary = super::concise_setup_check(
+        let check = super::concise_setup_check;
+        let summary = check(
             "wayexpand upgrade --check",
             "The running daemon has a different build.",
             false,
+            false,
+            true,
+        );
+        assert!(check(
+            "wayexpand debug --test ';;hello'",
+            "running",
+            true,
+            true,
+            true
+        )
+        .contains("Set up and running"));
+        assert!(
+            check("wayexpand setup --apply", "not yet", true, false, true)
+                .contains("Ready to configure")
+        );
+        assert!(
+            check("wayexpand setup --apply", "first run", false, false, false)
+                .contains("Not set up yet")
         );
         assert!(summary.contains("Needs attention"));
         assert!(summary.contains("Next: wayexpand upgrade --check"));
@@ -1984,6 +2028,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: true,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: Some("wayexpand debug --test ';hello'"),
@@ -2001,6 +2046,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: true,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: None,
@@ -2018,6 +2064,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: false,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: Some("wayexpand debug --test ';hello'"),
@@ -2025,6 +2072,40 @@ mod tests {
         );
         assert_eq!(command, "wayexpand setup --backend evdev --apply");
         assert!(reason.contains("Activate the evdev route"));
+    }
+
+    /// A first-time user, before the IBus route was ever set up, is sent to
+    /// `setup --apply` (which registers the input source itself), not to
+    /// one of its repair subcommands.
+    #[test]
+    fn a_first_setup_is_sent_to_setup_not_to_a_repair() {
+        let integration = [readiness_check(
+            "ibus_route:gnome-source-registered",
+            "fail",
+            "GNOME's source list does not contain ('ibus', 'wayexpand')",
+            serde_json::json!({"remediation":"wayexpand repair --gnome-input-source"}),
+        )];
+        let context = |route_configured| SetupActionContext {
+            activation_active: false,
+            route_configured,
+            setup_backend: "ibus",
+            recommendation_backend: "ibus",
+            first_run_test_command: None,
+        };
+        let next = |route_configured| {
+            setup_next_action(
+                &integration,
+                &[],
+                &serde_json::json!({"status":"pass"}),
+                true,
+                true,
+                context(route_configured),
+            )
+            .0
+        };
+        assert_eq!(next(false), "wayexpand setup --backend ibus --apply");
+        // Once set up, a broken step gets its exact repair.
+        assert_eq!(next(true), "wayexpand repair --gnome-input-source");
     }
 
     #[test]
@@ -2040,6 +2121,7 @@ mod tests {
         )];
         let context = SetupActionContext {
             activation_active: true,
+            route_configured: true,
             setup_backend: "ibus",
             recommendation_backend: "ibus",
             first_run_test_command: Some("wayexpand debug --test ';;hello'"),

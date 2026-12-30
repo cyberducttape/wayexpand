@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- First setup and troubleshooting are simpler:
+  - `wayexpand debug` no longer reports "the active capture route cannot
+    currently match text" on the IBus route, where the running service
+    captures no typing by design.
+  - `wayexpand status` at a terminal says in a few lines whether WayExpand
+    is expanding and, if not, why; scripts and `--raw` keep the full report.
+  - `wayexpand why ';sig'` checks the trigger in the same run, instead of a
+    second `wayexpand explain` command.
+  - `wayexpand setup --check` says "Not set up yet" and sends a first-time
+    user to `wayexpand setup --apply` rather than to one of its repair
+    steps, and says "Set up and running" once it is.
 - An edit to an application profile of the default library is checked
   against the shared snippet layers, as the default library is; it was
   checked alone although the daemon and the IBus engine serve profiles with

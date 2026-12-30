@@ -238,9 +238,9 @@ pub(crate) const COMMANDS: &[Command] = &[
     .details("When a snippet is refused, or output stops after the trigger may have been erased, the running service keeps the snippet (and the erased trigger) for 10 minutes, at most 3 at a time, in memory only. This works even when refusal notifications are off or were dismissed. copy-* puts the text on the clipboard and prints nothing; the text is removed only after the clipboard confirms the copy, so a failed copy can be retried. IDs start again at 1 when the service restarts: pass --instance with the `instance` that status reports, and a copy or discard is refused instead of reaching a different item.")
     .examples(&[("wayexpand recovery copy-trigger", "Restore the trigger an interrupted expansion erased")])
     .advanced(),
-    command("why", Troubleshoot, "Find the likely cause and next step for a missed trigger", &["why [--json]"])
-        .details("Reports one likely cause and one suggested next action from the running service and IBus engine's content-free status. It explains whether matching is on, whether typing arrives, and what happened to recent expansions. No typed text is recorded or shown.")
-        .examples(&[("wayexpand why", "Type a trigger that did not expand, then run this")]),
+    command("why", Troubleshoot, "Find the likely cause and next step for a missed trigger", &["why [TRIGGER] [--json]"])
+        .details("Reports one likely cause and one suggested next action from the running service and IBus engine's content-free status. It explains whether matching is on, whether typing arrives, and what happened to recent expansions. No typed text is recorded or shown. Give the trigger you typed to check it too.")
+        .examples(&[("wayexpand why", "Type a trigger that did not expand, then run this"), ("wayexpand why ';sig'", "Also check that trigger: enabled, match mode, application filters")]),
     command("explain", Troubleshoot, "Explain why text would or would not expand", &["explain <text> [--json] [--offline] [--app ID] [config]"])
         .details("Runs the text through the same matcher the service uses and reports each check: trigger, word boundary, app filter, policy. --app tests it as if that application had focus; --offline skips the running service.")
         .examples(&[("wayexpand explain 'Thanks ;sig'", "Why ;sig does or does not expand here")]),
