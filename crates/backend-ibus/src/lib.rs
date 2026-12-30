@@ -1072,6 +1072,17 @@ impl IbusEngineAdapter {
         self.key_output_in_flight
     }
 
+    /// A form completion can arrive as its dialog closes, before the client
+    /// has answered `RequireSurroundingText` for the restored input context.
+    /// Let the service completion pump retry briefly instead of consuming
+    /// the result and rejecting it against an empty surrounding-text model.
+    pub(crate) fn form_waiting_for_surrounding_text(&self) -> bool {
+        self.engine.form_is_active()
+            && self.enabled
+            && self.capability_block.is_none()
+            && self.surrounding.is_none()
+    }
+
     pub fn output_failed_after(&mut self, duration_us: Option<u64>) {
         self.key_output_in_flight = false;
         self.note(|telemetry, field| telemetry.output_failure(field));

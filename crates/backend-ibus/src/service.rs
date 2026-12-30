@@ -939,6 +939,7 @@ fn run_completion_pump(
 ) {
     let mut next_cache_maintenance = Instant::now() + Duration::from_millis(250);
     let mut deferred: Vec<OwnedObjectPath> = Vec::new();
+    let mut deferred_since: HashMap<OwnedObjectPath, Instant> = HashMap::new();
     loop {
         let mut wait = next_cache_maintenance.saturating_duration_since(Instant::now());
         if !deferred.is_empty() {
@@ -956,8 +957,22 @@ fn run_completion_pump(
             }
         }
         for path in retry {
-            if dispatch_completion(&path, &instances, &connection) == CompletionDispatch::Deferred {
+            let form_wait_expired = deferred_since
+                .get(&path)
+                .is_some_and(|started| started.elapsed() >= FORM_SURROUNDING_WAIT);
+            if dispatch_completion_after_form_wait(
+                &path,
+                &instances,
+                &connection,
+                !form_wait_expired,
+            ) == CompletionDispatch::Deferred
+            {
+                deferred_since
+                    .entry(path.clone())
+                    .or_insert_with(Instant::now);
                 deferred.push(path);
+            } else {
+                deferred_since.remove(&path);
             }
         }
         // Maintenance runs on its own cadence after any queued completion
@@ -978,10 +993,20 @@ enum CompletionDispatch {
     Deferred,
 }
 
+#[cfg(test)]
 fn dispatch_completion(
     path: &OwnedObjectPath,
     instances: &Instances,
     connection: &Arc<Mutex<Option<Connection>>>,
+) -> CompletionDispatch {
+    dispatch_completion_after_form_wait(path, instances, connection, false)
+}
+
+fn dispatch_completion_after_form_wait(
+    path: &OwnedObjectPath,
+    instances: &Instances,
+    connection: &Arc<Mutex<Option<Connection>>>,
+    defer_form_without_surrounding: bool,
 ) -> CompletionDispatch {
     let instance = match instances.lock() {
         Ok(instances) => instances.get(path).map(|instance| {
@@ -1022,6 +1047,15 @@ fn dispatch_completion(
     if !profiles.adapter_is_current(&adapter) {
         return CompletionDispatch::Deferred;
     }
+    // A form result may be ready at the same moment its window closes. Focus
+    // has returned, but the application has not yet answered IBus'
+    // RequireSurroundingText request. Keep the completion in the engine's
+    // queue for a bounded retry window; once text arrives the ordinary
+    // trigger check below remains authoritative. If text never arrives, the
+    // timeout path drains and safely refuses the result.
+    if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
+        return CompletionDispatch::Deferred;
+    }
     if adapter.key_output_in_flight() {
         // A key's delete/commit signals are still being emitted. Emitting
         // this result now could interleave the two edits; retry shortly.
@@ -1047,6 +1081,7 @@ fn dispatch_completion(
 
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
+const FORM_SURROUNDING_WAIT: Duration = Duration::from_secs(2);
 
 fn run_context_reaper(
     instances: Instances,
@@ -3198,12 +3233,22 @@ replacement = "signature"
         // This exercises the real completion pump, not just adapter polling.
         harness.call("FocusOut", &());
         harness.focus_text_field();
+        std::fs::write(&release, "ready").unwrap();
+
+        // Some clients answer RequireSurroundingText after the form helper
+        // exits, not as part of FocusIn. The completion must stay queued until
+        // that answer arrives instead of being dropped on the empty model.
+        let early = harness.commits(Duration::from_millis(100));
+        assert!(
+            !early.iter().any(|text| text == "Incident node-a"),
+            "the completion must wait for restored surrounding text: {early:?}"
+        );
+
         let cursor = before.chars().count() as u32;
         harness.call(
             "SetSurroundingText",
             &(Value::from(ibus_text_value(&before)), cursor, cursor),
         );
-        std::fs::write(&release, "ready").unwrap();
 
         let commits = harness.commits(Duration::from_secs(2));
         assert!(
