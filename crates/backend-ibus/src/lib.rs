@@ -521,8 +521,7 @@ impl IbusEngineAdapter {
         self.note(|telemetry, field| telemetry.refusal(field, refusal));
     }
 
-    /// Record whether the field is a terminal and whether terminal preedit
-    /// is on, so diagnostics can tell a terminal's limit from a fault.
+    /// Record terminal identity and whether terminal preedit is enabled.
     fn note_terminal_state(&self) {
         if self.content_type.is_none() {
             return;
@@ -946,6 +945,27 @@ impl IbusEngineAdapter {
         self.engine.ibus_terminal_preedit() && self.is_terminal_field()
     }
 
+    /// Use preedit-owned literal triggers in normal fields. A client can
+    /// report a nonempty but stale surrounding snapshot, so there is no
+    /// reliable way to choose this mode only after discovering a mismatch:
+    /// the trigger would already have reached the client. Known selections
+    /// remain on the ordinary path.
+    fn missing_surrounding_preedit_active(&self) -> bool {
+        self.engine.ibus_preedit_without_surrounding()
+            && self
+                .content_type
+                .is_some_and(|(purpose, hints)| !content_type_is_sensitive(purpose, hints))
+            && !self.is_terminal_field()
+            && self
+                .surrounding
+                .as_ref()
+                .is_none_or(SurroundingText::selection_is_collapsed)
+    }
+
+    fn preedit_active(&self) -> bool {
+        self.terminal_preedit_active() || self.missing_surrounding_preedit_active()
+    }
+
     /// Whether the field is a terminal: it reported the terminal input
     /// purpose, or the window tracker identifies its app as one of
     /// `terminal_apps` (Konsole and other terminals report a normal purpose).
@@ -981,9 +1001,9 @@ impl IbusEngineAdapter {
         if !self.held.ends_with(delivered) {
             return false;
         }
-        // Multiline permission covers only line breaks and tabs (Enter and
-        // Tab). Any other control character is never committed to a
-        // terminal, whatever the setting.
+        // Only terminal preedit needs the explicit multiline-typing consent:
+        // a newline committed to a shell can execute text. In ordinary text
+        // fields this is a text commit, not a synthesized Enter key.
         let mut line_breaks_or_tabs = false;
         for character in result.insert.chars().chain(result.reinsert_after) {
             match character {
@@ -992,7 +1012,9 @@ impl IbusEngineAdapter {
                 _ => {}
             }
         }
-        !line_breaks_or_tabs || self.engine.terminal_paste_allow_multiline_typing()
+        !self.is_terminal_field()
+            || !line_breaks_or_tabs
+            || self.engine.terminal_paste_allow_multiline_typing()
     }
 
     /// The terminal-preedit form of a replacement: hide the preedit and
@@ -1015,9 +1037,8 @@ impl IbusEngineAdapter {
         ]
     }
 
-    /// Terminal preedit for a key that produced no replacement: hold the
-    /// longest end of the typed text that could still become a trigger and
-    /// commit the rest.
+    /// Preedit for a key that produced no replacement: hold the longest end
+    /// of typed text that could still become a trigger and commit the rest.
     fn hold_typed(&mut self, character: char, keep_nothing: bool) -> IbusKeyResult {
         self.held_settled = true;
         let was_held = !self.held.is_empty();
@@ -1159,7 +1180,7 @@ impl IbusEngineAdapter {
         } else if state & IBUS_RELEASE_MASK == 0 {
             let captured = self.enabled
                 && self.capability_block.is_none()
-                && (self.advertises_surrounding_text() || self.terminal_preedit_active())
+                && (self.advertises_surrounding_text() || self.preedit_active())
                 && !self.evdev_fallback_owns_focus()
                 && !self.engine.is_sensitive_focus()
                 && !self.engine.is_user_paused();
@@ -1254,9 +1275,9 @@ impl IbusEngineAdapter {
         // cannot safely replace a trigger in the target. Pass every event
         // through untouched instead of consuming characters and only
         // discovering the missing contract when a trigger matches.
-        let hold = self.terminal_preedit_active();
+        let hold = self.preedit_active();
         // Held text confirms only literal triggers; regex triggers do not
-        // match in a terminal-preedit field.
+        // match in preedit mode.
         self.engine.set_literal_triggers_only(hold);
         if !hold && !self.advertises_surrounding_text() {
             self.engine.process(InputEvent::Reset);
@@ -1686,6 +1707,7 @@ cache_ms = 60000
         adapter.focus_in();
         adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
         adapter.set_content_type(0, 0);
+        adapter.set_surrounding_text("", 0, 0);
         adapter
     }
 
@@ -3595,6 +3617,19 @@ mod terminal_preedit_tests {
         adapter
     }
 
+    fn contextless_adapter(toml: &str) -> IbusEngineAdapter {
+        let config = Config::parse(toml).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        adapter.focus_in();
+        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+        adapter.set_content_type(0, 0);
+        adapter.set_surrounding_text("", 0, 0);
+        adapter
+    }
+
     const ENABLED: &str = r#"[settings]
 ibus_terminal_preedit = true
 
@@ -3606,6 +3641,79 @@ replacement = "Best, Sam!"
 trigger = ";;hello"
 replacement = "Hello there"
 "#;
+
+    const CONTEXTLESS_ENABLED: &str = r#"[settings]
+ibus_preedit_without_surrounding = true
+
+[[expansion]]
+trigger = ";chat"
+replacement = "Thanks for reaching out."
+"#;
+
+    #[test]
+    fn contextless_preedit_replaces_a_literal_trigger_without_deleting_client_text() {
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, "Thanks for reaching out.");
+        assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn enabled_preedit_also_handles_a_nonempty_but_unreliable_snapshot() {
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        adapter.set_surrounding_text("draft ", 6, 6);
+        let mut client = Terminal {
+            sent: "draft ".to_owned(),
+            ..Terminal::default()
+        };
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, "draft Thanks for reaching out.");
+        assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn contextless_preedit_is_off_by_default() {
+        let mut adapter = contextless_adapter(
+            r#"[[expansion]]
+trigger = ";chat"
+replacement = "Thanks for reaching out."
+"#,
+        );
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, ";chat");
+        assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn contextless_preedit_does_not_bypass_a_known_selection() {
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        adapter.set_surrounding_text("selected text", 13, 0);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, ";chat");
+        assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn contextless_preedit_commits_nonmatching_text_unchanged() {
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, "ordinary text");
+        assert_eq!(client.sent, "ordinary text");
+        assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn contextless_preedit_stays_off_for_sensitive_fields() {
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_PASSWORD, 0);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, ";chat");
+        assert!(client.preedit.is_empty());
+    }
 
     #[test]
     fn off_by_default_a_terminal_gets_the_trigger_unchanged() {

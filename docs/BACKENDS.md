@@ -134,6 +134,18 @@ that instead deleted the trigger with forwarded BackSpace keys lost the keys
 through GTK's IBus module and had them reordered with the commit through
 GNOME's input method, which is why this mode holds text instead.
 
+### IBus preedit for fields with unreliable surrounding text
+
+Some normal text fields omit or provide stale IBus surrounding text, even
+when neighboring browser fields work. Since this cannot be detected until a
+trigger has already been typed, the opt-in setting
+`ibus_preedit_without_surrounding = true` uses IBus preedit for literal
+triggers in all normal IBus fields. It commits the replacement or original
+text without raw keyboard capture or deleting existing client text. Password
+and PIN fields and known selections remain excluded; regex triggers are not
+supported in this mode. Possible trigger prefixes may briefly appear as
+preedit, or be temporarily hidden if the client does not display preedit.
+
 ## libei and the RemoteDesktop portal
 
 This is the preferred cross-desktop direction. The portal creates a user-

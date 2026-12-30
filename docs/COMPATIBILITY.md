@@ -1426,6 +1426,12 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   committed as the replacement or unchanged; nothing is deleted. Snippets
   with commands or a cursor position are refused there, and replacements with
   line breaks or tabs also need `terminal_paste_allow_multiline_typing`.
+- `Settings::ibus_preedit_without_surrounding` (bool, default `false`,
+  experimental) uses literal-trigger preedit in normal, non-sensitive IBus
+  fields because a surrounding-text snapshot can be stale. It commits either
+  the replacement or original text without raw capture or surrounding-text
+  deletion. Password/PIN fields and known selections remain excluded; regex
+  triggers are not supported.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed
