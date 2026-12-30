@@ -212,6 +212,39 @@ fn reply_operation(reply: &str, paused: bool) -> Option<ExpansionPauseState> {
     })
 }
 
+/// The operation a daemon applied, from its reply, or why there is none.
+fn daemon_operation(reply: &str, paused: bool, what: &str) -> Result<ExpansionPauseState, String> {
+    if let Some(message) = refusal(reply) {
+        return Err(message);
+    }
+    // The daemon applied it to its own route before replying.
+    reply_operation(reply, paused).ok_or_else(|| {
+        format!("the WayExpand service did not name the {what} it recorded, so it cannot be confirmed; restart the service so that it runs the installed version")
+    })
+}
+
+/// The operation in effect after a direct record, given what a second
+/// attempt to reach the daemon returned. A daemon that started meanwhile
+/// may have read the state before the write (WX-1230B-02); it reads the
+/// state only once its socket listens, so the second attempt reaches it,
+/// and the operation it applies (and names) replaces the direct one. A
+/// daemon that answers but does not confirm makes the operation unconfirmed:
+/// it may be expanding, so success is never reported.
+fn after_direct_record(
+    direct: ExpansionPauseState,
+    recheck: Result<String, wayexpand_core::DaemonClientError>,
+    paused: bool,
+    what: &str,
+) -> Result<ExpansionPauseState, String> {
+    match recheck {
+        Err(error) if daemon_absent(&error) => Ok(direct),
+        Err(error) => Err(format!(
+            "the {what} was recorded, but the WayExpand service started meanwhile and did not confirm it: {error}; run `wayexpand status`"
+        )),
+        Ok(reply) => daemon_operation(&reply, paused, what),
+    }
+}
+
 /// Pause (`true`) or resume automatic expansion everywhere: through the
 /// daemon, or, while it is not running, by recording the shared state for a
 /// running IBus engine. Returns the line to show, or why it failed.
@@ -223,17 +256,9 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
         wayexpand_core::DaemonOperation::Resume
     };
     let daemon = wayexpand_core::DaemonClient::from_environment()
-        .and_then(|client| client.execute(operation));
+        .and_then(|client| client.execute(operation.clone()));
     let recorded = match daemon {
-        Ok(reply) => {
-            if let Some(message) = refusal(&reply) {
-                return Err(message);
-            }
-            // The daemon applied it to its own route before replying.
-            reply_operation(&reply, paused).ok_or_else(|| {
-                format!("the WayExpand service did not name the {what} it recorded, so it cannot be confirmed; restart the service so that it runs the installed version")
-            })?
-        }
+        Ok(reply) => daemon_operation(&reply, paused, what)?,
         // A live daemon that is busy or failed keeps its own pause state;
         // recording only the shared state would leave the two disagreeing.
         Err(error) if !daemon_absent(&error) => return Err(error.to_string()),
@@ -251,11 +276,24 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
                     ))
                 }
             }
+            // With neither the daemon nor an IBus engine running there is
+            // nothing to pause: report the daemon's error rather than
+            // record a pause a service started later would silently obey.
+            if matches!(engine_processes(), Ok(engines) if engines.is_empty()) {
+                return Err(daemon_error.to_string());
+            }
             // No daemon: a running IBus engine still obeys the state, and
             // one started later reads it.
-            wayexpand_core::record_expansion_pause(paused).map_err(|error| {
+            let direct = wayexpand_core::record_expansion_pause(paused).map_err(|error| {
                 format!("the WayExpand service is not running ({daemon_error}), and the {what} could not be recorded: {error}")
-            })?
+            })?;
+            after_direct_record(
+                direct,
+                wayexpand_core::DaemonClient::from_environment()
+                    .and_then(|client| client.execute(operation)),
+                paused,
+                what,
+            )?
         }
     };
     describe(paused, await_engine_pause(&recorded, ENGINE_PAUSE_TIMEOUT))
@@ -521,6 +559,45 @@ mod tests {
             reply_operation(&format!("paused\npause_operation={INSTANCE}:x\n"), true),
             None
         );
+    }
+
+    /// WX-1230B-02: a daemon that started between the refused connection
+    /// and the direct record is reached by the re-check; its operation
+    /// replaces the direct one, and a daemon that answers without
+    /// confirming makes the operation fail rather than succeed.
+    #[test]
+    fn a_daemon_started_during_a_direct_record_must_confirm_it() {
+        use wayexpand_core::DaemonClientError as E;
+        let direct = operation(4, true);
+        let absent = || E::Connect {
+            path: "/run/user/1/wayexpand.sock".into(),
+            source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        };
+        assert_eq!(
+            after_direct_record(direct.clone(), Err(absent()), true, "pause"),
+            Ok(direct.clone())
+        );
+        let applied = after_direct_record(
+            direct.clone(),
+            Ok(format!(
+                "paused\npause_operation={}\n",
+                operation(5, true).token()
+            )),
+            true,
+            "pause",
+        );
+        assert_eq!(applied, Ok(operation(5, true)));
+        for recheck in [
+            Err(E::Busy),
+            Ok("paused\n".to_owned()),
+            Ok("error=pause\nmessage=did not apply it\n".to_owned()),
+            Ok(format!(
+                "resumed\npause_operation={}\n",
+                operation(5, false).token()
+            )),
+        ] {
+            assert!(after_direct_record(direct.clone(), recheck, true, "pause").is_err());
+        }
     }
 
     #[test]

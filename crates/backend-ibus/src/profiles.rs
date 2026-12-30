@@ -286,36 +286,50 @@ impl ProfileRouting {
         prepare(&mut adapter);
         self.apply_user_pause(&mut adapter);
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
+        adapter.profile_primary = Some(Arc::clone(&primary));
         drop(primary);
         adapter.apply_profile_choice(choice);
         adapter.profile_generation = libraries.generation;
         true
     }
 
-    /// Whether `adapter` serves the latest published profile generation.
-    /// Called with the adapter locked, so the libraries are only tried: a
-    /// publication in progress counts as not current (the caller retries).
+    /// Whether `adapter` serves the latest published profile generation and
+    /// the primary library (with the installation's safety settings) now in
+    /// effect. Called with the adapter locked, so both slots are only tried:
+    /// a publication in progress counts as not current (the caller routes
+    /// again). Together with the pause check of [`Self::admit_output`] this
+    /// is the one authorization boundary for automatic output: profile
+    /// generation, safety settings and the user's pause are all checked
+    /// with the adapter locked, just before matching or emitting
+    /// (WX-1230B-01).
     ///
-    /// Linearization (WX-1229C-04): an output is ordered at the moment it
-    /// passes this check, a key at the moment `apply` chose its library. A
-    /// publication is ordered at its swap of the libraries slot. So an
-    /// output whose check saw generation N is ordered before generation
-    /// N+1, even when N+1 is published while the output's signals are still
-    /// being sent; that is indistinguishable from the publication landing
-    /// a moment later, and every key processed after N+1 was published
-    /// adopts it in its own `apply` first. No output is ever emitted from a
-    /// generation older than one that was published before its check. The
-    /// libraries are deliberately not held while signals are sent: a send
-    /// under a lock that D-Bus handlers wait on (`apply`) is a deadlock
-    /// risk, and holding it would add no ordering beyond the above.
+    /// Linearization (WX-1229C-04): an output, and a key, is ordered at the
+    /// moment it passes this check. A publication is ordered at its swap of
+    /// the libraries or primary slot. So an output whose check saw
+    /// generation N is ordered before generation N+1, even when N+1 is
+    /// published while the output's signals are still being sent; that is
+    /// indistinguishable from the publication landing a moment later. No
+    /// output is ever emitted from a generation older than one that was
+    /// published before its check. The slots are deliberately not held
+    /// while signals are sent: a send under a lock that D-Bus handlers wait
+    /// on (`apply`) is a deadlock risk, and holding it would add no ordering
+    /// beyond the above.
     pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
-        if self.primary.is_none() {
+        let Some(primary_slot) = &self.primary else {
             return true;
-        }
-        match self.libraries.try_lock() {
-            Ok(libraries) => libraries.generation == adapter.profile_generation,
+        };
+        let primary_current = match primary_slot.try_lock() {
+            Ok(primary) => adapter
+                .profile_primary
+                .as_ref()
+                .is_some_and(|applied| Arc::ptr_eq(applied, &primary)),
             Err(_) => false,
-        }
+        };
+        primary_current
+            && match self.libraries.try_lock() {
+                Ok(libraries) => libraries.generation == adapter.profile_generation,
+                Err(_) => false,
+            }
     }
 }
 

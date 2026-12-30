@@ -1100,6 +1100,10 @@ fn dispatch_completion(
     CompletionDispatch::Done
 }
 
+/// How often a key is routed again when a profile or primary-library
+/// publication races its admission, before it is left unexpanded.
+const MAX_KEY_ROUTINGS: u32 = 3;
+
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
 
@@ -1280,28 +1284,40 @@ impl EngineObject {
         // Revalidate focus and choose this context's application library
         // before the key reaches a matcher.
         let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
-        if !self.profiles.apply(&self.adapter, |adapter| {
-            adapter.update_gnome_focus(focus.as_ref())
-        }) {
-            return false;
-        }
-        // The authorization point (WX-1230-04): with the adapter locked, the
-        // key is admitted and then reads the pause in effect, so a pause
-        // changed after `apply` above still stops it. The admission lasts
-        // until its output is emitted, so a pause is acknowledged only after
-        // an edit it did not stop has finished whole.
-        let (result, admission) = match self.adapter.lock() {
-            Ok(mut adapter) => {
-                let admission = self.profiles.admit_output(&mut adapter);
-                let result = adapter.process_key_event(keyval, keycode, state);
-                if !result.actions.is_empty() {
-                    // The signals below are emitted after this lock is
-                    // released; completions must not interleave with them.
-                    adapter.begin_key_output();
-                }
-                (result, admission)
+        // The authorization point (WX-1230-04, WX-1230B-01): with the adapter
+        // locked, the key is admitted, reads the pause in effect, and must
+        // find the profile generation and primary library it was routed
+        // with still current. A publication between routing and admission
+        // routes the key again; after a few such races in a row the key is
+        // left to the application unexpanded rather than matched against a
+        // superseded library. The admission lasts until the output is
+        // emitted, so a pause is acknowledged only after an edit it did not
+        // stop has finished whole.
+        let mut routings = 0;
+        let (result, admission) = loop {
+            if !self.profiles.apply(&self.adapter, |adapter| {
+                adapter.update_gnome_focus(focus.as_ref())
+            }) {
+                return false;
             }
-            Err(_) => return false,
+            let Ok(mut adapter) = self.adapter.lock() else {
+                return false;
+            };
+            let admission = self.profiles.admit_output(&mut adapter);
+            if !self.profiles.adapter_is_current(&adapter) {
+                routings += 1;
+                if routings >= MAX_KEY_ROUTINGS {
+                    return false;
+                }
+                continue;
+            }
+            let result = adapter.process_key_event(keyval, keycode, state);
+            if !result.actions.is_empty() {
+                // The signals below are emitted after this lock is
+                // released; completions must not interleave with them.
+                adapter.begin_key_output();
+            }
+            break (result, admission);
         };
         let output_started = Instant::now();
         let emitted = self.emit_actions(&result.actions).await;
@@ -3083,6 +3099,61 @@ replacement = "signature"
         let paused = last_key_after_routing(true);
         assert!(!paused.handled);
         assert!(paused.actions.is_empty(), "{:?}", paused.actions);
+    }
+
+    /// WX-1230B-01: a profile generation or a primary library (with the
+    /// installation's safety settings) published after a key's routing
+    /// makes the adapter stale at admission, so the key is routed again
+    /// instead of being matched against what it was routed with.
+    #[test]
+    fn a_publication_between_routing_and_admission_is_caught_at_admission() {
+        let text = "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+                    [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n";
+        let harness = Harness::start(text);
+        harness.focus_text_field();
+        let adapter = Arc::clone(&harness.instances.lock().unwrap()[&harness.engine].adapter);
+        let current = || {
+            let adapter = adapter.lock().unwrap();
+            harness.profiles.adapter_is_current(&adapter)
+        };
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A new profile generation is published after routing.
+        let mut libraries = crate::profiles::ProfileLibraries::for_tests(&[], &[]);
+        libraries.generation = 7;
+        *harness.profiles.libraries.lock().unwrap() = Arc::new(libraries);
+        assert!(!current());
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A new primary library is published after routing.
+        let config: Config = toml::from_str(text).unwrap();
+        let replacement =
+            validate_config_for_policy(&config, &OrganizationPolicy::default()).unwrap();
+        let primary = harness.profiles.primary.as_ref().unwrap();
+        *primary.lock().unwrap() = replacement;
+        assert!(!current());
+        assert!(harness.profiles.apply(&adapter, |_| {}));
+        assert!(current());
+
+        // A publication in progress (the slot held) is not current either.
+        let held = primary.lock().unwrap();
+        assert!(!current());
+        drop(held);
+
+        // The real key path routes again and expands from what is current.
+        harness.call_on(&harness.engine, "Reset", &());
+        for (key, before) in [(';', ""), ('o', ";"), ('k', ";o")] {
+            harness.key_on(&harness.engine, key, before);
+        }
+        assert_eq!(
+            harness
+                .commits(Duration::from_millis(150))
+                .last()
+                .map(String::as_str),
+            Some("home")
+        );
     }
 
     /// WX-1229-02: each IBus context serves its focused application's

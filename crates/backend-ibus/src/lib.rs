@@ -278,6 +278,10 @@ pub struct IbusEngineAdapter {
     active_profile: Option<String>,
     /// Generation of the profile libraries this adapter last applied.
     pub(crate) profile_generation: u64,
+    /// The primary library (with the installation's safety settings) in
+    /// effect when this adapter last applied its profile; a newer one makes
+    /// the adapter stale at output admission (WX-1230B-01).
+    pub(crate) profile_primary: Option<Arc<ValidatedConfig>>,
     /// The user's expansion pause (WX-1229D-01), separate from
     /// `profile_pause`.
     user_paused: bool,
@@ -520,6 +524,7 @@ impl IbusEngineAdapter {
             served: None,
             active_profile: None,
             profile_generation: 0,
+            profile_primary: None,
             user_paused: false,
             user_pause_epoch: 0,
             release_held_before_next_key: false,

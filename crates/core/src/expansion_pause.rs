@@ -209,7 +209,7 @@ pub fn expansion_paused() -> bool {
 struct WriterLock(#[allow(dead_code)] File);
 
 impl WriterLock {
-    fn acquire(path: &Path) -> io::Result<Self> {
+    fn acquire(path: &Path, timeout: Duration) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         let file = OpenOptions::new()
             .read(true)
@@ -226,7 +226,7 @@ impl WriterLock {
                 "the pause lock is not a private file of this user",
             ));
         }
-        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             // SAFETY: flock on a descriptor this function owns.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -252,7 +252,19 @@ impl WriterLock {
 /// its requester can confirm it. A missing or invalid file starts a new
 /// instance. Never follows a link: the file is replaced by `rename`.
 pub fn record_expansion_pause_at(path: &Path, paused: bool) -> io::Result<ExpansionPauseState> {
-    let _lock = WriterLock::acquire(path)?;
+    record_expansion_pause_within(path, paused, LOCK_TIMEOUT)
+}
+
+/// [`record_expansion_pause_at`], waiting at most `timeout` for another
+/// writer; past it nothing is recorded and the error is `TimedOut`, so a
+/// caller with a deadline never records an operation its requester has
+/// already given up on (WX-1230B-07).
+pub fn record_expansion_pause_within(
+    path: &Path,
+    paused: bool,
+    timeout: Duration,
+) -> io::Result<ExpansionPauseState> {
+    let _lock = WriterLock::acquire(path, timeout)?;
     let next = match read_expansion_pause_at(path) {
         ExpansionPauseReading::State(current) if current.revision < u64::MAX => {
             ExpansionPauseState {

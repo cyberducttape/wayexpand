@@ -127,7 +127,7 @@ pub use expansion_diagnosis::{
 pub use expansion_pause::{
     expansion_pause_path, expansion_pause_path_for, expansion_paused, expansion_paused_at,
     read_expansion_pause_at, record_expansion_pause, record_expansion_pause_at,
-    ExpansionPauseReading, ExpansionPauseState,
+    record_expansion_pause_within, ExpansionPauseReading, ExpansionPauseState,
 };
 pub use fleet::{
     CandidateLayers, FleetConfig, FleetError, Layer, LibraryLoadMode, MergeStats, Provenance,

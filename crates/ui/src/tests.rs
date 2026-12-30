@@ -449,3 +449,101 @@ fn a_large_replacement_in_the_prompt_renders_quickly() {
         "{elapsed:?}"
     );
 }
+
+/// The pause toggle waits for confirmation in the background: the screen
+/// keeps running, a second toggle while one is pending is refused, and the
+/// state changes only once the request succeeds.
+/// WX-1230B-06: a status sample asked before a pause or resume never
+/// overwrites the state that operation confirmed, and a fresh sample is
+/// asked for at once; samples asked afterwards (an external pause) apply.
+#[test]
+fn a_stale_status_sample_never_overwrites_a_confirmed_pause() {
+    let summary = |paused| StatusSummary {
+        reachable: true,
+        paused: Some(paused),
+        insertion: None,
+    };
+    for paused in [true, false] {
+        let (mut app, _path) = test_app();
+        app.paused = !paused;
+        let (request_sender, request_receiver) = std::sync::mpsc::sync_channel(4);
+        let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(4);
+        app.status_requests = Some(request_sender);
+        app.status_results = Some(result_receiver);
+        // The worker sampled the old state before the operation.
+        let before = app.status_generation;
+        app.status_in_flight = true;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        app.pause_request = Some((paused, receiver));
+        app.status_generation += 1;
+        sender.send(Ok(String::new())).unwrap();
+        result_sender.send((before, summary(!paused))).unwrap();
+        app.refresh_daemon_state();
+        assert_eq!(app.paused, paused, "stale sample overwrote the outcome");
+        // A fresh sample was asked for, with the current generation.
+        let asked = request_receiver.try_recv().expect("a fresh status request");
+        assert_eq!(asked, app.status_generation);
+        // A sample asked now reports an external change, which applies.
+        result_sender.send((asked, summary(!paused))).unwrap();
+        app.refresh_daemon_state();
+        assert_eq!(app.paused, !paused);
+    }
+
+    // While an operation is pending, a sample does not change the state.
+    let (mut app, _path) = test_app();
+    let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
+    app.status_results = Some(result_receiver);
+    let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.pause_request = Some((true, receiver));
+    result_sender
+        .send((app.status_generation, summary(true)))
+        .unwrap();
+    app.refresh_daemon_state();
+    assert!(!app.paused);
+
+    // A worker that went away is forgotten without changing the state.
+    let (mut app, _path) = test_app();
+    let (result_sender, result_receiver) = std::sync::mpsc::sync_channel::<(u64, StatusSummary)>(1);
+    app.status_results = Some(result_receiver);
+    drop(result_sender);
+    app.refresh_daemon_state();
+    assert!(app.status_results.is_none());
+    assert!(!app.paused);
+}
+
+#[test]
+fn a_pause_is_applied_only_when_its_background_request_succeeds() {
+    let (mut app, _path) = test_app();
+    assert!(!app.paused);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.pause_request = Some((true, receiver));
+    // Still pending: nothing changes, and another toggle is refused.
+    app.finish_pause_request();
+    assert!(!app.paused);
+    app.request_pause_toggle();
+    assert!(
+        app.message.contains("still being confirmed"),
+        "{}",
+        app.message
+    );
+    sender.send(Ok("paused\n".into())).unwrap();
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.pause_request.is_none());
+    assert_eq!(app.message, "Expansion paused");
+
+    // A refusal leaves the state as it was and says why.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.pause_request = Some((false, receiver));
+    sender.send(Err("not confirmed".into())).unwrap();
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.message.contains("not confirmed"), "{}", app.message);
+    // A worker that ended without answering is an error too.
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+    app.pause_request = Some((false, receiver));
+    drop(sender);
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.pause_request.is_none());
+}
