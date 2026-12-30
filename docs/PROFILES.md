@@ -49,6 +49,14 @@ file that is invalid, too large or not a regular file is moved aside to
 `applications.toml.broken-<time>` beside it (after confirmation, or with
 `--yes`), leaving no assignments. Nothing is deleted, so the old assignments
 can be copied back by hand.
+
+A daemon that starts while the assignment file cannot be read keeps running
+with matching paused in every application, rather than refusing to start or
+serving an application the wrong library; `wayexpand health` and `wayexpand
+status` say so. After the file is repaired, `wayexpand reload` (which
+`reset-assignments` sends itself) resumes matching. A file that breaks after
+a successful start keeps the last valid assignments, as the IBus engine
+does.
 The GUI shows the runtime-selected profile and distinguishes an in-progress
 load from a completed validation failure.
 

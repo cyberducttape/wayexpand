@@ -252,6 +252,9 @@ struct Daemon {
     status_publisher: StatusPublisher,
     focus_state: FocusState,
     profile_assignments: wayexpand_core::ProfileAssignments,
+    /// No valid assignment file has been read since startup: every
+    /// application pauses (WX-1229C-06).
+    profile_assignments_unavailable: bool,
     profile_switch_pending: bool,
     connection_state: &'static str,
     paused: bool,
@@ -504,12 +507,25 @@ fn main() -> Result<()> {
     } else {
         warn!("XDG_RUNTIME_DIR unavailable; control socket disabled");
     }
-    // Validated before any capture or output backend starts, so an invalid
-    // file cannot fail startup with a backend already running.
+    // Read before any capture or output backend starts. A file that cannot
+    // be read no longer stops the daemon (WX-1229C-06): matching pauses in
+    // every application (never another application's snippets) while the
+    // control socket, status and reload keep working, so the user can see
+    // the problem and recover with `wayexpand profile reset-assignments`
+    // or a manual fix followed by `wayexpand reload`.
     let profile_assignments_path = wayexpand_core::profile_assignments_path(&path);
-    let profile_assignments =
-        wayexpand_core::ProfileAssignments::load(&profile_assignments_path)
-            .map_err(|error| anyhow::anyhow!("invalid application profile assignments: {error}"))?;
+    let (profile_assignments, profile_assignments_unavailable) =
+        match wayexpand_core::ProfileAssignments::load(&profile_assignments_path) {
+            Ok(assignments) => (assignments, false),
+            Err(error) => {
+                warn!(
+                    error = %error.safe_summary(),
+                    "application profile assignments cannot be read; matching pauses everywhere until they are repaired (`wayexpand profile reset-assignments`, then `wayexpand reload`)"
+                );
+                (wayexpand_core::ProfileAssignments::default(), true)
+            }
+        };
+    status::set_profile_assignments_unavailable(profile_assignments_unavailable);
     let portal_token_path = portal_token_path();
     let input_method = match source_name {
         "input-method" => {
@@ -718,6 +734,7 @@ fn main() -> Result<()> {
         status_publisher,
         focus_state,
         profile_assignments,
+        profile_assignments_unavailable,
         profile_switch_pending: false,
         connection_state,
         paused,

@@ -15,6 +15,12 @@ All notable changes to WayExpand are documented here.
 - A failed IBus setup no longer restarts a terminal-scoped evdev service
   without its scope while IBus stays selected, when the scope file could
   not be restored.
+- The daemon no longer refuses to start when the application profile
+  assignment file cannot be read. It pauses matching in every application,
+  keeps its control socket and status available, reports
+  `profile_assignments_unavailable` (status schema 49) and a
+  `WX-IBUS-PROFILES-001` health finding, and resumes after the file is
+  repaired and reloaded.
 - The profile name `applications` is reserved: `profiles/applications.toml`
   holds the application assignments, and `profile create applications`
   could overwrite it with a snippet library. `profile list` no longer shows
