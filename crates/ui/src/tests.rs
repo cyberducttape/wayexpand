@@ -449,3 +449,43 @@ fn a_large_replacement_in_the_prompt_renders_quickly() {
         "{elapsed:?}"
     );
 }
+
+/// The pause toggle waits for confirmation in the background: the screen
+/// keeps running, a second toggle while one is pending is refused, and the
+/// state changes only once the request succeeds.
+#[test]
+fn a_pause_is_applied_only_when_its_background_request_succeeds() {
+    let (mut app, _path) = test_app();
+    assert!(!app.paused);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.pause_request = Some((true, receiver));
+    // Still pending: nothing changes, and another toggle is refused.
+    app.finish_pause_request();
+    assert!(!app.paused);
+    app.request_pause_toggle();
+    assert!(
+        app.message.contains("still being confirmed"),
+        "{}",
+        app.message
+    );
+    sender.send(Ok("paused\n".into())).unwrap();
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.pause_request.is_none());
+    assert_eq!(app.message, "Expansion paused");
+
+    // A refusal leaves the state as it was and says why.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.pause_request = Some((false, receiver));
+    sender.send(Err("not confirmed".into())).unwrap();
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.message.contains("not confirmed"), "{}", app.message);
+    // A worker that ended without answering is an error too.
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+    app.pause_request = Some((false, receiver));
+    drop(sender);
+    app.finish_pause_request();
+    assert!(app.paused);
+    assert!(app.pause_request.is_none());
+}

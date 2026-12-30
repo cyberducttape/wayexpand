@@ -68,6 +68,10 @@ struct App {
     status_requests: Option<SyncSender<()>>,
     status_results: Option<Receiver<StatusSummary>>,
     status_in_flight: bool,
+    /// A pause or resume running in the background: the state asked for
+    /// and where its outcome arrives. It may wait seconds for the IBus
+    /// engine, which must not freeze the screen.
+    pause_request: Option<(bool, Receiver<Result<String, String>>)>,
     /// Cached visible_indices result and the query that produced it
     visible_cache: Option<(String, Vec<usize>)>,
     /// Cached preview result: (selected_index, trigger, result)
@@ -125,6 +129,7 @@ impl App {
             status_requests: None,
             status_results: None,
             status_in_flight: false,
+            pause_request: None,
             visible_cache: None,
             preview_cache: None,
             preview_app: String::new(),
@@ -606,7 +611,78 @@ impl App {
         result
     }
 
+    /// Pause or resume in the background. It reaches the daemon and the
+    /// IBus engine and succeeds only once they confirm (WX-1229D-01); the
+    /// outcome is shown by [`Self::finish_pause_request`].
+    fn request_pause_toggle(&mut self) {
+        if self.pause_request.is_some() {
+            self.say(
+                Tone::Info,
+                "A pause or resume is still being confirmed".into(),
+            );
+            return;
+        }
+        let paused = !self.paused;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("wayexpand-tui-pause".into())
+            .spawn(move || {
+                let _ = sender.send(wayexpand_backend_ibus::pause::set_expansion_paused(paused));
+            });
+        match spawned {
+            Ok(_) => {
+                self.pause_request = Some((paused, receiver));
+                self.say(
+                    Tone::Info,
+                    if paused {
+                        "Pausing expansion…"
+                    } else {
+                        "Resuming expansion…"
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => self.say(Tone::Error, format!("Control unavailable: {error}")),
+        }
+    }
+
+    fn finish_pause_request(&mut self) {
+        let Some((paused, receiver)) = self.pause_request.as_ref() else {
+            return;
+        };
+        let paused = *paused;
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the pause request ended without an answer".into())
+            }
+        };
+        self.pause_request = None;
+        match outcome {
+            Ok(_) => {
+                self.paused = paused;
+                self.daemon = if paused {
+                    DaemonState::Paused
+                } else {
+                    DaemonState::Running
+                };
+                self.say(
+                    Tone::Success,
+                    if paused {
+                        "Expansion paused"
+                    } else {
+                        "Expansion resumed"
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => self.say(Tone::Error, format!("Control unavailable: {error}")),
+        }
+    }
+
     fn refresh_daemon_state(&mut self) {
+        self.finish_pause_request();
         if let Some(results) = self.status_results.as_ref() {
             match results.try_recv() {
                 Ok(summary) => {
@@ -735,9 +811,13 @@ fn run(stdout: &mut io::Stdout, app: &mut App) -> Result<()> {
     // tick made the TUI flicker, noticeably so over SSH.
     let mut needs_draw = true;
     loop {
-        let (daemon, insertion) = (app.daemon, app.insertion);
+        let (daemon, insertion, message) = (app.daemon, app.insertion, app.message.clone());
         app.refresh_daemon_state();
-        if needs_draw || app.daemon != daemon || app.insertion != insertion {
+        if needs_draw
+            || app.daemon != daemon
+            || app.insertion != insertion
+            || app.message != message
+        {
             draw(stdout, app)?;
             needs_draw = false;
         }
@@ -870,29 +950,7 @@ fn update(app: &mut App, key: KeyEvent) -> Result<UiEffect> {
         KeyCode::Char('E') => return Ok(UiEffect::OpenExternalEditor),
         KeyCode::Char('d') => app.request_delete(),
         KeyCode::Char('u') => app.undo_last(),
-        KeyCode::Char('p') => {
-            // Reaches the daemon and the IBus engine and succeeds only once
-            // the engine confirms; a refusal is an error (WX-1229D-01).
-            match wayexpand_backend_ibus::pause::set_expansion_paused(!app.paused) {
-                Ok(_) => {
-                    app.paused = !app.paused;
-                    app.daemon = if app.paused {
-                        DaemonState::Paused
-                    } else {
-                        DaemonState::Running
-                    };
-                    app.say(
-                        Tone::Success,
-                        if app.paused {
-                            "Expansion paused".into()
-                        } else {
-                            "Expansion resumed".into()
-                        },
-                    );
-                }
-                Err(error) => app.say(Tone::Error, format!("Control unavailable: {error}")),
-            }
-        }
+        KeyCode::Char('p') => app.request_pause_toggle(),
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(app.selected + 1),
         KeyCode::PageUp => app.selected = app.selected.saturating_sub(page),
