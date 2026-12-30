@@ -29,6 +29,7 @@ mod engine;
 mod espanso_hub;
 mod executables;
 mod expansion_diagnosis;
+mod expansion_pause;
 mod fleet;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
@@ -122,6 +123,11 @@ pub use executables::{
 };
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
+};
+pub use expansion_pause::{
+    expansion_pause_path, expansion_pause_path_for, expansion_paused, expansion_paused_at,
+    read_expansion_pause_at, record_expansion_pause, record_expansion_pause_at,
+    record_expansion_pause_within, ExpansionPauseReading, ExpansionPauseState,
 };
 pub use fleet::{
     CandidateLayers, FleetConfig, FleetError, Layer, LibraryLoadMode, MergeStats, Provenance,

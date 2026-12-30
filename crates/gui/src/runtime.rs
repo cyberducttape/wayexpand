@@ -130,6 +130,9 @@ pub(crate) struct DiagnosticsSnapshot {
     pub daemon_reachable: Option<bool>,
     pub route_state: Option<RouteState>,
     pub paused: Option<bool>,
+    /// When sampling began: a pause sampled before the latest pause or
+    /// resume was asked for or confirmed is stale (WX-1230B-06).
+    pub sampled_at: Instant,
     pub ibus_route: wayexpand_backend_ibus::chain::IbusChainReport,
     pub picker_shortcut: Option<PickerShortcut>,
     pub announce: bool,
@@ -1053,6 +1056,7 @@ pub(crate) fn load_config_snapshot(path: PathBuf) -> Result<ReloadSnapshot, Stri
 }
 
 fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot {
+    let sampled_at = Instant::now();
     // This subprocess is bounded but can take several seconds on a cold
     // install. Run it alongside the session probes so one slow file audit
     // does not delay every route and permission result.
@@ -1111,7 +1115,15 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
             wayexpand_core::DaemonStatus::parse(&response).route_state(),
             wayexpand_core::DaemonStatus::parse(&response).bool_field("paused"),
         ),
-        Err(error) => (format!("Unavailable: {error}"), None, None, None),
+        // Without the daemon the IBus engine may still be paused through
+        // the shared marker; show what the live engine applies, so the
+        // button offers Resume when expansion is paused (WX-1229D-01).
+        Err(error) => (
+            format!("Unavailable: {error}"),
+            None,
+            None,
+            wayexpand_backend_ibus::pause::engine_paused(),
+        ),
     };
     let compositor_info = diagnostics::compositor_info();
     let ibus_route = wayexpand_backend_ibus::chain::diagnose();
@@ -1142,6 +1154,7 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
         daemon_reachable,
         route_state,
         paused,
+        sampled_at,
         ibus_route,
         picker_shortcut: read_picker_shortcut(),
         announce,
@@ -1338,6 +1351,16 @@ fn daemon_status_schema_compatible(status: &wayexpand_core::DaemonStatus) -> boo
 pub(crate) fn control_command(
     operation: wayexpand_core::DaemonOperation,
 ) -> anyhow::Result<String> {
+    // Pause and resume reach the IBus engine too, and are reported only
+    // once it confirms (WX-1229D-01).
+    match operation {
+        wayexpand_core::DaemonOperation::Pause | wayexpand_core::DaemonOperation::Resume => {
+            let paused = matches!(operation, wayexpand_core::DaemonOperation::Pause);
+            return wayexpand_backend_ibus::pause::set_expansion_paused(paused)
+                .map_err(anyhow::Error::msg);
+        }
+        _ => {}
+    }
     wayexpand_core::DaemonClient::from_environment()?
         .execute(operation)
         .map_err(Into::into)

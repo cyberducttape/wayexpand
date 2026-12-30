@@ -4,7 +4,7 @@ use super::Args;
 use crate::errors::{classified_error, CliErrorKind};
 use crate::*;
 
-pub(crate) const HEALTH_SCHEMA: u32 = 8;
+pub(crate) const HEALTH_SCHEMA: u32 = 9;
 
 /// Report whether this daemon process has observed a partial or uncertain
 /// output transaction. These lifetime counters are evidence requiring review,
@@ -423,16 +423,109 @@ fn readiness_summary(
     })
 }
 
+/// The IBus route's own evidence, when setup selected it (WX-1230B-08).
+/// On that route the IBus engine matches and replaces; the daemon, if any,
+/// is a control companion that never captures, so its capture state says
+/// nothing about whether expansion works.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IbusRouteHealth {
+    pub(crate) configuration: wayexpand_backend_ibus::chain::IbusCheckState,
+    pub(crate) operational: wayexpand_backend_ibus::chain::IbusCheckState,
+    pub(crate) pause: wayexpand_backend_ibus::pause::PauseAgreement,
+}
+
+/// The IBus route's evidence, or `None` when setup selected another route
+/// or none (the daemon's status then decides, as before).
+fn ibus_route_health() -> Option<IbusRouteHealth> {
+    use crate::route_topology::{Selection, Topology};
+    let states = crate::setup_service::capture_route_states().ok()?;
+    let enabled: Vec<&str> = states
+        .iter()
+        .filter(|(_, unit_file_state, _)| {
+            matches!(unit_file_state.as_str(), "enabled" | "enabled-runtime")
+        })
+        .map(|(unit, _, _)| *unit)
+        .collect();
+    match crate::route_topology::select(
+        &enabled,
+        crate::route_topology::evdev_scoped(),
+        wayexpand_backend_ibus::global_engine_selected(),
+    ) {
+        Selection::One(Topology::IbusOnly | Topology::IbusWithControl) => {}
+        _ => return None,
+    }
+    let report = wayexpand_backend_ibus::chain::diagnose();
+    let applied = report.activity.as_ref().filter(|reading| reading.live);
+    Some(IbusRouteHealth {
+        configuration: report.configuration_readiness(),
+        operational: report.operational_readiness(),
+        pause: wayexpand_backend_ibus::pause::current_pause_agreement(
+            applied.and_then(|reading| reading.status.expansion_paused),
+            applied.and_then(|reading| reading.status.expansion_pause_operation.as_deref()),
+        ),
+    })
+}
+
+/// Health on the IBus route, from the engine's checks and the pause both
+/// recorded and applied, never from the companion daemon's capture state.
+fn classify_ibus_health(
+    config_valid: bool,
+    ibus: &IbusRouteHealth,
+) -> (&'static str, u8, &'static str, bool) {
+    use wayexpand_backend_ibus::chain::IbusCheckState as Check;
+    use wayexpand_backend_ibus::pause::PauseAgreement as Pause;
+    if !config_valid {
+        return ("configuration_problem", 3, "configuration_invalid", false);
+    }
+    if ibus.configuration == Check::Fail || ibus.operational == Check::Fail {
+        return ("degraded", 1, "ibus_not_ready", false);
+    }
+    match ibus.pause {
+        // A recorded pause, applied or not yet, or a state that cannot be
+        // read (which counts as paused): report it, never "ready".
+        Pause::Paused | Pause::PausePending | Pause::Unknown => ("degraded", 1, "paused", false),
+        // A resume the engine has not applied yet: still paused in effect.
+        Pause::ResumePending => ("degraded", 1, "paused", false),
+        Pause::Running | Pause::Unsupported => ("ready", 0, "none", true),
+    }
+}
+
+/// [`health_report_for_route`] judged by the daemon alone (tests and
+/// fixtures).
+#[cfg(test)]
 fn health_report(
     config_path: &std::path::Path,
     config_valid: bool,
     daemon: Option<&serde_json::Value>,
 ) -> (serde_json::Value, &'static str, u8, &'static str, bool) {
-    let (state, code, reason, matching_available) = classify_health(config_valid, daemon);
-    let status_trusted = !matches!(
-        reason,
+    health_report_for_route(config_path, config_valid, daemon, None)
+}
+
+/// Whether the daemon's status fields may be trusted: not when its protocol
+/// or build differs from this CLI's or cannot be verified.
+fn daemon_status_trusted(daemon: Option<&serde_json::Value>) -> bool {
+    // Judged as if the configuration were valid: an invalid one must not
+    // hide a daemon of another build.
+    !matches!(
+        classify_health(true, daemon).2,
         "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
-    );
+    )
+}
+
+fn health_report_for_route(
+    config_path: &std::path::Path,
+    config_valid: bool,
+    daemon: Option<&serde_json::Value>,
+    ibus: Option<&IbusRouteHealth>,
+) -> (serde_json::Value, &'static str, u8, &'static str, bool) {
+    let (state, code, reason, matching_available) = match ibus {
+        Some(ibus) => classify_ibus_health(config_valid, ibus),
+        None => classify_health(config_valid, daemon),
+    };
+    // Whether the daemon's own fields may be read depends on the daemon,
+    // even when the IBus engine decides health: a companion of another
+    // build or protocol is never trusted.
+    let status_trusted = daemon_status_trusted(daemon);
     let trusted_daemon = daemon.filter(|_| status_trusted);
     let safety = route_safety(trusted_daemon);
     let integrity = output_integrity(trusted_daemon);
@@ -454,6 +547,7 @@ fn health_report(
                 ("WX-INPUT-001", "input-backend", false)
             }
             "paused" => ("WX-INPUT-001", "matching", true),
+            "ibus_not_ready" => ("WX-IBUS-001", "ibus-engine", true),
             "replacement_not_admitted" => ("WX-POLICY-001", "replacement-policy", false),
             "focus_identity_unavailable" => (
                 focus_identity_advice(daemon).problem_id,
@@ -471,6 +565,7 @@ fn health_report(
                 "profile_assignments_unavailable" => "The application profile assignment file cannot be read, so matching is paused in every application",
                 "configuration_unhealthy" => "The daemon rejected or has not loaded the active configuration",
                 "paused" => "Expansion matching is paused",
+                "ibus_not_ready" => "The WayExpand IBus engine route is not ready",
                 "replacement_not_admitted" => "Automatic replacement is refused by the active safety policy",
                 "focus_identity_unavailable" => focus_identity_advice(daemon).message,
                 "application_scope_denied" => "The focused application is outside the configured automatic-capture allowlist",
@@ -485,6 +580,7 @@ fn health_report(
                 "profile_assignments_unavailable" => "Run `wayexpand profile reset-assignments` (it shows the problem, names a permission repair, or moves an unusable file aside and keeps it), or fix the file by hand and run `wayexpand reload`",
                 "configuration_unhealthy" => "Run `wayexpand status --json` and `wayexpand validate`, correct configuration errors, then run `wayexpand reload`",
                 "paused" => "Run `wayexpand resume`, then check `wayexpand health` again",
+                "ibus_not_ready" => "Run `wayexpand ibus status` and follow the first failing check",
                 "replacement_not_admitted" => "Run `wayexpand policy check --json` and inspect `wayexpand status`; authorize non-atomic replacement only if you explicitly accept its risks",
                 "focus_identity_unavailable" => focus_identity_advice(daemon).action,
                 "application_scope_denied" => "Run `wayexpand debug --focused-app-id --json`, then add the intended application using an exact app ID or process-executable filter; do not broaden the allowlist",
@@ -510,6 +606,18 @@ fn health_report(
         "configuration": {
             "path": config_path,
             "valid": config_valid,
+        },
+        // WX-1230B-08: which evidence decided. On the IBus route the engine
+        // decides; the daemon is a control companion that never captures.
+        "route": match ibus {
+            Some(ibus) => serde_json::json!({
+                "selected": "ibus",
+                "decided_by": "ibus_engine",
+                "ibus_configuration": ibus.configuration.label(),
+                "ibus_operational": ibus.operational.label(),
+                "expansion_pause_state": ibus.pause.as_str(),
+            }),
+            None => serde_json::json!({ "decided_by": "daemon" }),
         },
         "daemon": daemon.map(|snapshot| serde_json::json!({
             "reachable": true,
@@ -639,13 +747,11 @@ pub(crate) fn health_command(args: Args) -> Result<()> {
         .and_then(|body| crate::doctor::status::status_as_json(&body));
 
     let daemon = daemon_snapshot.ok();
+    let ibus = ibus_route_health();
     let (mut report, state, code, reason, matching_available) =
-        health_report(&config_path, config_valid, daemon.as_ref());
+        health_report_for_route(&config_path, config_valid, daemon.as_ref(), ibus.as_ref());
     crate::commands::make_report_actions_runnable(&mut report);
-    let daemon_status_trusted = !matches!(
-        reason,
-        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
-    );
+    let daemon_status_trusted = daemon_status_trusted(daemon.as_ref());
     let safety = &report["route_safety"];
 
     if json {
@@ -777,6 +883,8 @@ mod tests {
         health_problem_text, health_report, health_summary, output_integrity, readiness_summary,
         route_safety, HEALTH_SCHEMA,
     };
+    use super::{classify_ibus_health, health_report_for_route, IbusRouteHealth};
+    use crate::CONTROL_STATUS_SCHEMA;
 
     #[test]
     fn human_health_summary_can_show_one_actionable_recovery_step() {
@@ -1140,6 +1248,77 @@ mod tests {
         })));
         assert_eq!(capable_but_uncertified["readiness"]["state"], "uncertified");
         assert_eq!(capable_but_uncertified["readiness"]["ready"], false);
+    }
+
+    /// WX-1230B-08: on the IBus route the engine decides health, never the
+    /// control companion's capture state ("capture_disconnected" by
+    /// design), and a pause recorded or applied is reported as paused.
+    #[test]
+    fn the_ibus_route_is_judged_by_its_engine_not_the_companion() {
+        use wayexpand_backend_ibus::chain::IbusCheckState as Check;
+        use wayexpand_backend_ibus::pause::PauseAgreement as Pause;
+        let ibus = |configuration, operational, pause| IbusRouteHealth {
+            configuration,
+            operational,
+            pause,
+        };
+        // The companion's status, as the installed daemon publishes it.
+        let companion = serde_json::json!({
+            "source": "stdin",
+            "route_id": "stdin-test",
+            "state": "running",
+            "matching_available": false,
+            "matching_unavailable_reason": "capture_disconnected",
+            "status_schema": CONTROL_STATUS_SCHEMA,
+        });
+        let path = std::path::Path::new("/tmp/expansions.toml");
+        let ready = ibus(Check::Pass, Check::Unknown, Pause::Running);
+        let (report, state, code, reason, matching) =
+            health_report_for_route(path, true, Some(&companion), Some(&ready));
+        assert_eq!((state, code, reason, matching), ("ready", 0, "none", true));
+        assert_eq!(report["route"]["decided_by"], "ibus_engine");
+        assert_eq!(report["route"]["expansion_pause_state"], "running");
+        // Without the IBus route, the same status decides as before.
+        let (report, state, _, reason, _) = health_report(path, true, Some(&companion));
+        assert_eq!((state, reason), ("degraded", "capture_disconnected"));
+        assert_eq!(report["route"]["decided_by"], "daemon");
+
+        for pause in [
+            Pause::Paused,
+            Pause::PausePending,
+            Pause::ResumePending,
+            Pause::Unknown,
+        ] {
+            assert_eq!(
+                classify_ibus_health(true, &ibus(Check::Pass, Check::Pass, pause)),
+                ("degraded", 1, "paused", false),
+                "{pause:?}"
+            );
+        }
+        for (configuration, operational) in [(Check::Fail, Check::Pass), (Check::Pass, Check::Fail)]
+        {
+            let (state, code, reason, _) =
+                classify_ibus_health(true, &ibus(configuration, operational, Pause::Running));
+            assert_eq!((state, code, reason), ("degraded", 1, "ibus_not_ready"));
+        }
+        let (report, ..) = health_report_for_route(
+            path,
+            true,
+            None,
+            Some(&ibus(Check::Pass, Check::Fail, Pause::Running)),
+        );
+        assert_eq!(report["errors"][0]["id"], "WX-IBUS-001");
+        assert_eq!(
+            classify_ibus_health(false, &ready).2,
+            "configuration_invalid"
+        );
+        // A companion of another build is not trusted for its own fields,
+        // although the engine decides health.
+        let mut mismatched = companion.clone();
+        mismatched["daemon_commit"] = "0000000".into();
+        mismatched["daemon_version"] = "0.0.1".into();
+        assert!(!super::daemon_status_trusted(Some(&mismatched)));
+        assert!(super::daemon_status_trusted(Some(&companion)));
     }
 
     #[test]

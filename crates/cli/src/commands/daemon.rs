@@ -14,6 +14,18 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
     if args.next().is_some() {
         usage_bail!("usage: wayexpand {requested} [--json]");
     }
+    if matches!(requested, "pause" | "resume") {
+        // Reaches the daemon and the IBus engine, and succeeds only once
+        // the engine (when one runs) confirms (WX-1229D-01).
+        let reply = wayexpand_backend_ibus::pause::set_expansion_paused(requested == "pause")
+            .map_err(daemon_error)?;
+        if requested_json {
+            println!("{}", status_as_json(&reply)?);
+        } else {
+            print!("{reply}");
+        }
+        return Ok(());
+    }
     let operation = match requested {
         "status" => wayexpand_core::DaemonOperation::Status,
         "focus" => wayexpand_core::DaemonOperation::Focus,
@@ -62,6 +74,26 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
     Ok(())
 }
 
+/// The pause line for the IBus route: what the engine is under, from the
+/// pause both recorded and applied, or (with no live engine status) what
+/// this service holds. `None` when nothing is paused or pending.
+pub(crate) fn companion_pause_line(
+    agreement: Option<wayexpand_backend_ibus::pause::PauseAgreement>,
+    service_paused: bool,
+) -> Option<&'static str> {
+    use wayexpand_backend_ibus::pause::PauseAgreement as A;
+    Some(match agreement {
+        Some(A::Running) => return None,
+        Some(A::Paused) => "  Paused: expansion is paused everywhere. `wayexpand resume` resumes.\n",
+        Some(A::PausePending) => "  Paused: a pause was requested, but the IBus engine has not applied it yet, so it may still expand; run `wayexpand pause` again or `wayexpand ibus restart`.\n",
+        Some(A::ResumePending) => "  Paused: a resume was requested, but the IBus engine still applies the pause; run `wayexpand resume` again or `wayexpand ibus restart`.\n",
+        Some(A::Unknown) => "  Paused: the recorded pause cannot be read, so it counts as paused; `wayexpand pause` or `wayexpand resume` records it again.\n",
+        Some(A::Unsupported) => "  Pause: this IBus engine predates the shared pause; `wayexpand ibus restart` loads the installed one.\n",
+        None if service_paused => "  Paused: expansion is paused; the IBus engine reports no status yet, so `wayexpand ibus status` shows whether it applied the pause. `wayexpand resume` resumes.\n",
+        None => return None,
+    })
+}
+
 /// A few lines a person can read: is it running, is it expanding (and if
 /// not, why, in words), which library, and where to go next.
 pub(crate) fn human_status(status: &serde_json::Value) -> String {
@@ -73,10 +105,18 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
         out.push_str("WayExpand is running on the IBus route.\n");
         out.push_str("  Expanding: done by the WayExpand IBus input source; check it with `wayexpand ibus status`.\n");
         out.push_str("  This service: Quick Picker and hotkey output.\n");
-        if flag("paused") == Some(true) {
-            // The engine, not this service, matches: say what was paused
-            // and where the engine's own state is shown.
-            out.push_str("  Paused: this service is paused; `wayexpand ibus status` shows whether the IBus engine is paused too. `wayexpand resume` resumes.\n");
+        // The engine, not this service, matches: state the pause it is
+        // actually under, recorded and applied together (WX-1230B-08).
+        let engine =
+            wayexpand_backend_ibus::telemetry::read_status().filter(|reading| reading.live);
+        let agreement = engine.as_ref().map(|reading| {
+            wayexpand_backend_ibus::pause::current_pause_agreement(
+                reading.status.expansion_paused,
+                reading.status.expansion_pause_operation.as_deref(),
+            )
+        });
+        if let Some(line) = companion_pause_line(agreement, flag("paused") == Some(true)) {
+            out.push_str(line);
         }
     } else {
         out.push_str(&format!(

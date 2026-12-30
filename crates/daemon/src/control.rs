@@ -49,10 +49,48 @@ fn is_stale_socket_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// Pause and resume requests and how far the reactor has applied them
+/// (WX-1230-05): a request is acknowledged only once the reactor, which
+/// does the matching, has applied it, not when it was merely recorded.
+#[derive(Default)]
+pub struct PauseProgress {
+    /// Incremented by each request after it stores the requested pause.
+    pub requested: AtomicU64,
+    /// The last request the reactor applied.
+    pub applied: AtomicU64,
+    /// Held by one pause or resume request at a time, from recording the
+    /// shared state to its acknowledgement: concurrent pause and resume
+    /// cannot leave the daemon and the IBus engine disagreeing.
+    transition: Mutex<()>,
+}
+
+/// End-to-end budget of one pause or resume request: waiting for another
+/// request, for the shared state's writer lock and for the reactor to apply
+/// it. Below the client's two-second read timeout, so the reply arrives
+/// while the requester still waits for it (WX-1230B-07).
+const PAUSE_REQUEST_BUDGET: Duration = Duration::from_millis(1700);
+
+impl PauseProgress {
+    /// Whether the reactor applied request `sequence` within `timeout`.
+    fn wait_applied(&self, sequence: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.applied.load(Ordering::Acquire) >= sequence {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
 pub struct ControlServer {
     pub reload_requested: Arc<AtomicBool>,
     pub stop_requested: Arc<AtomicBool>,
     pub pause_requested: Arc<AtomicBool>,
+    pub pause_progress: Arc<PauseProgress>,
     admission: Arc<Mutex<ControlAdmissionState>>,
     /// Number of accepted connections rejected because all request workers
     /// were occupied. This is deliberately separate from reactor metrics so
@@ -196,6 +234,7 @@ impl ControlServer {
             reload_requested: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             pause_requested: Arc::new(AtomicBool::new(false)),
+            pause_progress: Arc::default(),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             control_rejected_total: Arc::new(AtomicU64::new(0)),
             insert_requested: Arc::new(Mutex::new(None)),
@@ -297,7 +336,17 @@ impl ControlServer {
         let socket_identity = Some((metadata.dev(), metadata.ino()));
         let reload_requested = Arc::new(AtomicBool::new(false));
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let pause_requested = Arc::new(AtomicBool::new(false));
+        // A pause recorded before this daemon started (by an earlier daemon
+        // of this session) still holds (WX-1229D-01). Read only now, with
+        // the socket already listening (WX-1230B-02): a client that found
+        // no daemon and recorded an operation directly either did so before
+        // this read, which then sees it, or after the socket was bound, in
+        // which case its re-check reaches this daemon and repeats the
+        // operation through it.
+        let pause_marker = Arc::new(wayexpand_core::expansion_pause_path_for(&path));
+        let pause_requested = Arc::new(AtomicBool::new(wayexpand_core::expansion_paused_at(
+            &pause_marker,
+        )));
         let admission = Arc::new(Mutex::new(ControlAdmissionState::default()));
         let control_rejected_total = Arc::new(AtomicU64::new(0));
         let insert_requested = Arc::new(Mutex::new(None));
@@ -332,6 +381,8 @@ impl ControlServer {
         let stop_flag = Arc::clone(&stop_requested);
         let admission_for_listener = Arc::clone(&admission);
         let pause_flag = Arc::clone(&pause_requested);
+        let pause_progress: Arc<PauseProgress> = Arc::default();
+        let pause_progress_slot = Arc::clone(&pause_progress);
         let insert_slot = Arc::clone(&insert_requested);
         let insert_outcomes_slot = Arc::clone(&insert_outcomes);
         let focus_slot = Arc::clone(&focus_snapshot);
@@ -383,6 +434,8 @@ impl ControlServer {
                         stop: Arc::clone(&stop_flag),
                         admission: Arc::clone(&admission_for_listener),
                         pause: Arc::clone(&pause_flag),
+                        pause_marker: Some(Arc::clone(&pause_marker)),
+                        pause_progress: Arc::clone(&pause_progress_slot),
                         insert: Arc::clone(&insert_slot),
                         insert_outcomes: Arc::clone(&insert_outcomes_slot),
                         require_verified_insert,
@@ -453,6 +506,7 @@ impl ControlServer {
             reload_requested,
             stop_requested,
             pause_requested,
+            pause_progress,
             admission,
             control_rejected_total,
             insert_requested,
@@ -670,6 +724,10 @@ struct Flags {
     stop: Arc<AtomicBool>,
     admission: Arc<Mutex<ControlAdmissionState>>,
     pause: Arc<AtomicBool>,
+    /// The shared pause state beside this socket, which the IBus engine
+    /// also obeys (WX-1229D-01); `None` in tests that use no socket.
+    pause_marker: Option<Arc<PathBuf>>,
+    pause_progress: Arc<PauseProgress>,
     insert: Arc<Mutex<Option<InsertRequest>>>,
     insert_outcomes: Arc<Mutex<InsertOutcomes>>,
     require_verified_insert: bool,
@@ -1368,6 +1426,8 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         stop,
         admission,
         pause,
+        pause_marker,
+        pause_progress,
         insert,
         insert_outcomes,
         require_verified_insert,
@@ -1550,15 +1610,75 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
             crate::waker::wake_slot(&waker);
             "stopping\n".to_string()
         }
-        "pause" => {
-            pause.store(true, Ordering::Release);
-            crate::waker::wake_slot(&waker);
-            "paused\n".to_string()
-        }
-        "resume" => {
-            pause.store(false, Ordering::Release);
-            crate::waker::wake_slot(&waker);
-            "resumed\n".to_string()
+        "pause" | "resume" => {
+            let paused = command.trim() == "pause";
+            let what = if paused { "pause" } else { "resume" };
+            // One deadline for the whole request, inside the client's read
+            // timeout (WX-1230B-07): waiting for another request, for the
+            // shared state's writer lock and for the reactor all spend it.
+            // Nothing is recorded once it has passed, so a requester that
+            // gave up never has its operation applied later; past the
+            // record, the reply says the operation is unconfirmed.
+            let deadline = Instant::now() + PAUSE_REQUEST_BUDGET;
+            let busy = format!(
+                "error=pause\nmessage=another pause or resume is still in progress, so the {what} was not recorded; try again\n"
+            );
+            // Requests run on separate threads: one at a time changes the
+            // state file and the flag together.
+            let _transition = loop {
+                match pause_progress.transition.try_lock() {
+                    Ok(guard) => break Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        break Some(poisoned.into_inner())
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            if _transition.is_none() {
+                stream.write_all(busy.as_bytes())?;
+                return Ok(());
+            }
+            // Record the shared state first: a pause the IBus engine cannot
+            // see must not be acknowledged (WX-1229D-01). Each request is
+            // its own operation, whose identity the reply carries so the
+            // requester confirms this operation, not a later one
+            // (WX-1230-03).
+            let recorded = pause_marker.as_deref().map_or(Ok(None), |marker| {
+                wayexpand_core::record_expansion_pause_within(
+                    marker,
+                    paused,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map(Some)
+            });
+            match recorded {
+                Ok(operation) => {
+                    pause.store(paused, Ordering::Release);
+                    let sequence = pause_progress.requested.fetch_add(1, Ordering::AcqRel) + 1;
+                    crate::waker::wake_slot(&waker);
+                    if pause_progress
+                        .wait_applied(sequence, deadline.saturating_duration_since(Instant::now()))
+                    {
+                        let mut reply = if paused { "paused\n" } else { "resumed\n" }.to_string();
+                        if let Some(operation) = operation {
+                            reply.push_str(&format!("pause_operation={}\n", operation.token()));
+                        }
+                        reply
+                    } else {
+                        format!(
+                            "error=pause\nmessage=the {what} was recorded, but the WayExpand service did not apply it in time; run `wayexpand status`\n"
+                        )
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => busy,
+                Err(error) => format!(
+                    "error=pause\nmessage=could not record the {what} for every expansion route: {}\n",
+                    error.kind()
+                ),
+            }
         }
         _ => "unknown command; expected status, focus, focused-app-id, reload, pause, resume, stop, insert <trigger>, or explain <text>\n"
             .to_string(),
@@ -1989,6 +2109,161 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// WX-1229D-01, WX-1230-03, WX-1230-05: `pause` and `resume` record
+    /// the shared state the IBus engine obeys, each as its own operation
+    /// named in the reply, and are acknowledged only once the reactor has
+    /// applied them: not when the state cannot be recorded, and not when the
+    /// reactor does not apply them in time.
+    #[test]
+    fn pause_and_resume_are_acknowledged_once_applied_as_their_own_operation() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-control-pause-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let marker = directory.join("wayexpand.sock.paused");
+        let pause = Arc::new(AtomicBool::new(false));
+        let progress: Arc<PauseProgress> = Arc::default();
+        let flags_for = |marker: PathBuf| Flags {
+            reload: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
+            pause: Arc::clone(&pause),
+            pause_marker: Some(Arc::new(marker)),
+            pause_progress: Arc::clone(&progress),
+            insert: Arc::new(Mutex::new(None)),
+            require_verified_insert: false,
+            insert_outcomes: Arc::default(),
+            disable_control_socket_mutations: false,
+            focus: Arc::new(Mutex::new(FocusSnapshot::default())),
+            explain: std::sync::mpsc::sync_channel(EXPLAIN_QUEUE_CAPACITY).0,
+            usage_clear: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new("running".into())),
+            session_context: Arc::new(Mutex::new(
+                crate::session_context::SessionContextStore::default(),
+            )),
+            waker: Arc::default(),
+        };
+        let send = |flags: &Flags, command: &str| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(command.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            handle_request(server, flags.clone()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        // No reactor turns: the request is recorded but not acknowledged.
+        let flags = flags_for(marker.clone());
+        let reply = send(&flags, "pause\n");
+        assert!(reply.starts_with("error=pause\n"), "{reply}");
+        assert!(reply.contains("did not apply it"), "{reply}");
+        assert!(wayexpand_core::expansion_paused_at(&marker));
+
+        // A stand-in reactor that applies each request it sees, recording
+        // the pause it applied with that request.
+        let running = Arc::new(AtomicBool::new(true));
+        let applied_states = Arc::new(Mutex::new(Vec::new()));
+        let reactor = {
+            let (running, pause, progress, applied_states) = (
+                Arc::clone(&running),
+                Arc::clone(&pause),
+                Arc::clone(&progress),
+                Arc::clone(&applied_states),
+            );
+            thread::spawn(move || {
+                while running.load(Ordering::Acquire) {
+                    let sequence = progress.requested.load(Ordering::Acquire);
+                    if sequence != progress.applied.load(Ordering::Acquire) {
+                        let paused = pause.load(Ordering::Acquire);
+                        applied_states.lock().unwrap().push((sequence, paused));
+                        progress.applied.store(sequence, Ordering::Release);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        // It first applies the request nobody waited for.
+        assert!(progress.wait_applied(1, Duration::from_secs(5)));
+        let operation = |reply: &str| {
+            reply
+                .lines()
+                .find_map(|line| line.strip_prefix("pause_operation="))
+                .map(str::to_owned)
+        };
+        let paused = send(&flags, "pause\n");
+        assert!(paused.starts_with("paused\n"), "{paused}");
+        let resumed = send(&flags, "resume\n");
+        assert!(resumed.starts_with("resumed\n"), "{resumed}");
+        assert!(!wayexpand_core::expansion_paused_at(&marker));
+        assert!(!pause.load(Ordering::Acquire));
+        let again = send(&flags, "pause\n");
+        // Every reply names its own operation, which is the one recorded.
+        let tokens = [operation(&paused), operation(&resumed), operation(&again)];
+        assert!(tokens.iter().all(Option::is_some), "{tokens:?}");
+        assert!(tokens[0] != tokens[1] && tokens[1] != tokens[2] && tokens[0] != tokens[2]);
+        assert_eq!(
+            wayexpand_core::read_expansion_pause_at(&marker).token(),
+            tokens[2]
+        );
+        // The reactor applied each acknowledged request with its own state.
+        let applied = applied_states.lock().unwrap().clone();
+        assert_eq!(
+            applied
+                .iter()
+                .map(|(_, paused)| *paused)
+                .collect::<Vec<_>>(),
+            [true, true, false, true],
+            "{applied:?}"
+        );
+
+        // WX-1230B-07: a request that cannot take the shared state's writer
+        // lock within its deadline is refused as busy, promptly, and nothing
+        // is recorded or applied for it later.
+        {
+            use std::os::fd::AsRawFd;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(directory.join("wayexpand.sock.paused.lock"))
+                .unwrap();
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let before = progress.requested.load(Ordering::Acquire);
+            let recorded = wayexpand_core::read_expansion_pause_at(&marker).token();
+            let started = std::time::Instant::now();
+            let reply = send(&flags, "resume\n");
+            let waited = started.elapsed();
+            assert!(reply.starts_with("error=pause\n"), "{reply}");
+            assert!(reply.contains("was not recorded"), "{reply}");
+            assert!(waited < Duration::from_secs(2), "{waited:?}");
+            drop(lock);
+            assert_eq!(
+                wayexpand_core::read_expansion_pause_at(&marker).token(),
+                recorded
+            );
+            assert_eq!(progress.requested.load(Ordering::Acquire), before);
+            assert!(pause.load(Ordering::Acquire));
+        }
+
+        // A state that cannot be written (its directory is missing) is
+        // refused rather than acknowledged, and nothing is applied.
+        let before = progress.requested.load(Ordering::Acquire);
+        let unwritable = flags_for(directory.join("missing").join("wayexpand.sock.paused"));
+        let reply = send(&unwritable, "resume\n");
+        assert!(reply.starts_with("error=pause\n"), "{reply}");
+        assert!(reply.contains("could not record"), "{reply}");
+        assert!(pause.load(Ordering::Acquire));
+        assert_eq!(progress.requested.load(Ordering::Acquire), before);
+        running.store(false, Ordering::Release);
+        reactor.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn focus_read_does_not_authorize_insert_target_in_restricted_mode() {
         let insert = Arc::new(Mutex::new(None));
@@ -2003,6 +2278,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2061,6 +2338,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2227,6 +2506,8 @@ mod tests {
                     stop: stop_worker,
                     admission,
                     pause: pause_worker,
+                    pause_marker: None,
+                    pause_progress: Arc::default(),
                     insert,
                     require_verified_insert: false,
                     insert_outcomes: Arc::default(),
@@ -2266,15 +2547,14 @@ mod tests {
             "reload scheduled\n"
         );
         assert!(reload.load(Ordering::Acquire));
-        assert_eq!(
-            request("pause\n", &reload, &stop, &pause, &status),
-            "paused\n"
-        );
+        // No reactor runs here: pause and resume are recorded but, never
+        // applied, not acknowledged (WX-1230-05; acknowledged replies are
+        // tested with a stand-in reactor above).
+        let paused = request("pause\n", &reload, &stop, &pause, &status);
+        assert!(paused.contains("did not apply it"), "{paused}");
         assert!(pause.load(Ordering::Acquire));
-        assert_eq!(
-            request("resume\n", &reload, &stop, &pause, &status),
-            "resumed\n"
-        );
+        let resumed = request("resume\n", &reload, &stop, &pause, &status);
+        assert!(resumed.contains("did not apply it"), "{resumed}");
         assert!(!pause.load(Ordering::Acquire));
         assert_eq!(
             request_with_admission(
@@ -2302,6 +2582,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2344,6 +2626,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::clone(&insert),
             require_verified_insert: false,
             insert_outcomes: Arc::clone(&outcomes),
@@ -2453,6 +2737,8 @@ mod tests {
             stop,
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause,
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::clone(&insert),
             require_verified_insert: false,
             insert_outcomes: Arc::default(),
@@ -2857,6 +3143,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
+            pause_progress: Arc::default(),
             insert: Arc::new(Mutex::new(None)),
             require_verified_insert: false,
             insert_outcomes: Arc::default(),

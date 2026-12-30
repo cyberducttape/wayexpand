@@ -19,7 +19,10 @@ use std::{
     collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tracing::warn;
@@ -136,6 +139,96 @@ impl ProfileLibraries {
 pub(crate) struct ProfileRouting {
     pub(crate) libraries: Arc<Mutex<Arc<ProfileLibraries>>>,
     pub(crate) primary: Option<Arc<Mutex<Arc<ValidatedConfig>>>>,
+    /// The user's expansion pause, shared by every context and kept current
+    /// from the shared pause state (WX-1229D-01). Applied with every routing
+    /// decision, so it covers keys and asynchronous completions alike, and
+    /// independent of the profile pause, which a library choice clears.
+    pub(crate) user_pause: Arc<UserPause>,
+}
+
+/// The user's pause and how many times it changed, in one atomic word, and
+/// the outputs admitted under it (WX-1230-04).
+///
+/// A context applies the change count too: a pause followed by a resume
+/// that both happened between two of its events must still retire the work
+/// started before the pause, which the level alone would not show.
+///
+/// The linearization point of an automatic edit is its admission: with the
+/// adapter locked, a key or completion is counted as in flight and only
+/// then reads the pause (see [`ProfileRouting::admit_output`]). The pause
+/// watcher changes the pause and then waits until no output is in flight
+/// before it publishes the change. Both sides use sequentially consistent
+/// operations, so either the admission sees the new pause, or the watcher
+/// sees the admission and waits for its edit to finish: an acknowledged
+/// pause is never followed by a newly authorized edit, and an edit already
+/// authorized finishes whole instead of being cut off half way.
+#[derive(Default)]
+pub(crate) struct UserPause {
+    word: AtomicU64,
+    in_flight: AtomicU64,
+}
+
+/// One admitted output; it stops counting as in flight when dropped, also
+/// across `.await` and on every error path.
+pub(crate) struct OutputAdmission(Arc<UserPause>);
+
+impl Drop for OutputAdmission {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl UserPause {
+    /// Record `paused`; a repeated state is not a change.
+    pub(crate) fn set(&self, paused: bool) {
+        let _ = self
+            .word
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                ((word & 1 == 1) != paused).then(|| (((word >> 1) + 1) << 1) | u64::from(paused))
+            });
+    }
+
+    /// Record a new pause or resume operation: always a change, even when
+    /// it repeats the level, so contexts retire work begun before it.
+    pub(crate) fn change(&self, paused: bool) {
+        let _ = self
+            .word
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                Some((((word >> 1) + 1) << 1) | u64::from(paused))
+            });
+    }
+
+    /// The change count and the current level.
+    pub(crate) fn get(&self) -> (u64, bool) {
+        let word = self.word.load(Ordering::SeqCst);
+        (word >> 1, word & 1 == 1)
+    }
+
+    /// Count one output as in flight until the returned admission drops.
+    /// The caller reads the pause only after this.
+    pub(crate) fn admit(self: &Arc<Self>) -> OutputAdmission {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        OutputAdmission(Arc::clone(self))
+    }
+
+    /// Wait up to `timeout` until no admitted output is in flight.
+    pub(crate) fn drain(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst)
+    }
 }
 
 impl ProfileRouting {
@@ -143,7 +236,23 @@ impl ProfileRouting {
         Self {
             libraries: Arc::default(),
             primary: Some(primary),
+            user_pause: Arc::default(),
         }
+    }
+
+    fn apply_user_pause(&self, adapter: &mut super::IbusEngineAdapter) {
+        let (epoch, paused) = self.user_pause.get();
+        adapter.set_user_pause(epoch, paused);
+    }
+
+    /// Admit one key or completion for output, with `adapter` locked: count
+    /// it as in flight first, then apply the pause in effect now, which
+    /// decides whether it may expand (WX-1230-04). Keep the admission until
+    /// its output has been emitted or has failed.
+    pub(crate) fn admit_output(&self, adapter: &mut super::IbusEngineAdapter) -> OutputAdmission {
+        let admission = self.user_pause.admit();
+        self.apply_user_pause(adapter);
+        admission
     }
 
     /// Choose and apply the library for `adapter`'s focused application.
@@ -158,6 +267,7 @@ impl ProfileRouting {
             return match adapter.lock() {
                 Ok(mut adapter) => {
                     prepare(&mut adapter);
+                    self.apply_user_pause(&mut adapter);
                     true
                 }
                 Err(_) => false,
@@ -174,38 +284,77 @@ impl ProfileRouting {
             return false;
         };
         prepare(&mut adapter);
+        self.apply_user_pause(&mut adapter);
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
+        adapter.profile_primary = Some(Arc::clone(&primary));
         drop(primary);
         adapter.apply_profile_choice(choice);
         adapter.profile_generation = libraries.generation;
         true
     }
 
-    /// Whether `adapter` serves the latest published profile generation.
-    /// Called with the adapter locked, so the libraries are only tried: a
-    /// publication in progress counts as not current (the caller retries).
+    /// Whether `adapter` serves the latest published profile generation and
+    /// the primary library (with the installation's safety settings) now in
+    /// effect. Called with the adapter locked, so both slots are only tried:
+    /// a publication in progress counts as not current (the caller routes
+    /// again). Together with the pause check of [`Self::admit_output`] this
+    /// is the one authorization boundary for automatic output: profile
+    /// generation, safety settings and the user's pause are all checked
+    /// with the adapter locked, just before matching or emitting
+    /// (WX-1230B-01).
     ///
-    /// Linearization (WX-1229C-04): an output is ordered at the moment it
-    /// passes this check, a key at the moment `apply` chose its library. A
-    /// publication is ordered at its swap of the libraries slot. So an
-    /// output whose check saw generation N is ordered before generation
-    /// N+1, even when N+1 is published while the output's signals are still
-    /// being sent; that is indistinguishable from the publication landing
-    /// a moment later, and every key processed after N+1 was published
-    /// adopts it in its own `apply` first. No output is ever emitted from a
-    /// generation older than one that was published before its check. The
-    /// libraries are deliberately not held while signals are sent: a send
-    /// under a lock that D-Bus handlers wait on (`apply`) is a deadlock
-    /// risk, and holding it would add no ordering beyond the above.
+    /// Linearization (WX-1229C-04): an output, and a key, is ordered at the
+    /// moment it passes this check. A publication is ordered at its swap of
+    /// the libraries or primary slot. So an output whose check saw
+    /// generation N is ordered before generation N+1, even when N+1 is
+    /// published while the output's signals are still being sent; that is
+    /// indistinguishable from the publication landing a moment later. No
+    /// output is ever emitted from a generation older than one that was
+    /// published before its check. The slots are deliberately not held
+    /// while signals are sent: a send under a lock that D-Bus handlers wait
+    /// on (`apply`) is a deadlock risk, and holding it would add no ordering
+    /// beyond the above.
     pub(crate) fn adapter_is_current(&self, adapter: &super::IbusEngineAdapter) -> bool {
-        if self.primary.is_none() {
-            return true;
+        self.adapter_currency(adapter) == Currency::Current
+    }
+
+    /// [`Self::adapter_is_current`], telling a superseded routing from a
+    /// slot that is merely held at the moment (by a publication, or by
+    /// another context routing its own key): only the first means the
+    /// routing is stale; the second is worth trying again at once.
+    pub(crate) fn adapter_currency(&self, adapter: &super::IbusEngineAdapter) -> Currency {
+        let Some(primary_slot) = &self.primary else {
+            return Currency::Current;
+        };
+        let primary_current = match primary_slot.try_lock() {
+            Ok(primary) => adapter
+                .profile_primary
+                .as_ref()
+                .is_some_and(|applied| Arc::ptr_eq(applied, &primary)),
+            Err(std::sync::TryLockError::WouldBlock) => return Currency::Busy,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        };
+        if !primary_current {
+            return Currency::Stale;
         }
         match self.libraries.try_lock() {
-            Ok(libraries) => libraries.generation == adapter.profile_generation,
-            Err(_) => false,
+            Ok(libraries) if libraries.generation == adapter.profile_generation => {
+                Currency::Current
+            }
+            Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => Currency::Stale,
+            Err(std::sync::TryLockError::WouldBlock) => Currency::Busy,
         }
     }
+}
+
+/// Whether an adapter's routing is still the published one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Currency {
+    Current,
+    /// A newer profile generation or primary library was published.
+    Stale,
+    /// A slot was held at the moment of the check; try again.
+    Busy,
 }
 
 /// Identity of one file's metadata: device, inode, size, modification time
@@ -582,6 +731,32 @@ fn refresh_with(
 
 #[cfg(test)]
 mod tests {
+    /// WX-1230-04: an output admitted before a pause change holds back
+    /// the change's acknowledgement until it finishes; one admitted after
+    /// the change reads it.
+    #[test]
+    fn a_pause_is_acknowledged_only_after_outputs_admitted_before_it_finish() {
+        let pause = Arc::new(super::UserPause::default());
+        let before = pause.admit();
+        assert_eq!(pause.get(), (0, false));
+        pause.change(true);
+        assert!(!pause.drain(std::time::Duration::from_millis(20)));
+        // Admitted after the change: it reads the pause.
+        let after = pause.admit();
+        assert_eq!(pause.get(), (1, true));
+        drop(after);
+        assert!(!pause.drain(std::time::Duration::from_millis(5)));
+        drop(before);
+        assert!(pause.drain(std::time::Duration::from_millis(5)));
+        assert_eq!(pause.in_flight(), 0);
+        // Every operation is a change, even one repeating the level; a
+        // plain `set` of the same level is not.
+        pause.change(true);
+        assert_eq!(pause.get(), (2, true));
+        pause.set(true);
+        assert_eq!(pause.get(), (2, true));
+    }
+
     use super::*;
     use std::collections::BTreeMap;
     use wayexpand_core::Config;

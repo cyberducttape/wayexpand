@@ -4,6 +4,30 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
+  daemon is only a control service and the IBus engine, a separate process,
+  matches triggers, so the pause stayed in the daemon. The pause is now a
+  private state file in the runtime directory that the daemon and the IBus
+  engine both obey; the engine applies it to every field, keeps held terminal
+  preedit intact, drops pending command results, publishes the pause it
+  applied in its status, and an application-profile change no longer clears
+  it. Each pause and resume is its own operation, confirmed only by the
+  daemon's reactor and the running engine applying that very operation, never
+  by another request's acknowledgement or by a missing engine status; a key
+  or command result admitted after the pause changed is refused, and the
+  pause is confirmed only after an edit already under way has finished
+  (WX-1229D-01, WX-1230-02 to -05). A pause recorded while the service was
+  not running is repeated through a service that started meanwhile, and is
+  reported as unconfirmed if that service does not apply it; the TUI no
+  longer lets a status sample taken before a pause overwrite it
+  (WX-1230B-02, WX-1230B-06). Each pause or resume request has one deadline
+  inside the client's timeout; a request that cannot get its turn in time is
+  refused as busy and never recorded later (WX-1230B-07).
+- The IBus engine checks, just before matching each key, that the profile
+  generation and the primary configuration (with the installation's safety
+  settings) it was routed with are still the published ones; a key that
+  raced a reload is routed again instead of being matched against a
+  superseded library (WX-1230B-01).
 - `wayexpand setup --check` tells a route that was set up before but is not
   active now (a stopped service, another input source selected) or that
   waits for a logout from one never set up, using enabled services, the
