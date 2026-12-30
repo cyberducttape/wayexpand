@@ -125,8 +125,9 @@ pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
 pub use expansion_pause::{
-    expansion_pause_marker_is_private, expansion_pause_path, expansion_pause_path_for,
-    expansion_paused, expansion_paused_at, set_expansion_paused, set_expansion_paused_at,
+    expansion_pause_marker_at, expansion_pause_marker_is_private, expansion_pause_path,
+    expansion_pause_path_for, expansion_paused, expansion_paused_at, set_expansion_paused,
+    set_expansion_paused_at,
 };
 pub use fleet::{
     CandidateLayers, FleetConfig, FleetError, Layer, LibraryLoadMode, MergeStats, Provenance,

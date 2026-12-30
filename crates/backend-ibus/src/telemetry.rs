@@ -269,6 +269,12 @@ pub struct IbusStatus {
     /// not obey a pause.
     #[serde(default)]
     pub expansion_paused: Option<bool>,
+    /// Which pause marker that applied state comes from
+    /// (`wayexpand_core::expansion_pause_marker_at`): `None` while not
+    /// paused. Lets `wayexpand pause` and `resume` confirm their own request
+    /// rather than an older status with the same true or false.
+    #[serde(default)]
+    pub expansion_pause_marker: Option<String>,
     pub started_unix: u64,
     pub updated_unix: u64,
     /// Whether this engine build publishes generation handoff diagnostics.
@@ -390,6 +396,7 @@ impl IbusTelemetry {
                     parent_pid: None,
                     application_profiles: None,
                     expansion_paused: None,
+                    expansion_pause_marker: None,
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,
@@ -621,8 +628,11 @@ impl IbusTelemetry {
     }
 
     /// Publish the pause every context now obeys.
-    pub fn set_expansion_paused(&self, paused: bool) {
-        self.update(|state| state.status.expansion_paused = Some(paused));
+    pub fn set_expansion_paused(&self, marker: Option<String>) {
+        self.update(|state| {
+            state.status.expansion_paused = Some(marker.is_some());
+            state.status.expansion_pause_marker = marker;
+        });
     }
 
     pub fn set_application_profiles(&self, profiles: IbusProfileStatus) {

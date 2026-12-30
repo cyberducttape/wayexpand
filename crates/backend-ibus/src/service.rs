@@ -117,20 +117,24 @@ fn spawn_expansion_pause_watcher(
     let read = move || {
         marker
             .as_deref()
-            .is_some_and(wayexpand_core::expansion_paused_at)
+            .and_then(wayexpand_core::expansion_pause_marker_at)
     };
     let mut last = read();
-    pause.set(last);
-    telemetry.set_expansion_paused(last);
+    pause.set(last.is_some());
+    telemetry.set_expansion_paused(last.clone());
     std::thread::Builder::new()
         .name("wayexpand-ibus-pause".into())
         .spawn(move || loop {
             std::thread::sleep(EXPANSION_PAUSE_POLL);
-            let paused = read();
-            if paused != last {
-                pause.set(paused);
-                telemetry.set_expansion_paused(paused);
-                last = paused;
+            // A new marker (a resume and a pause between two looks) is
+            // published too, so its requester can confirm it.
+            let current = read();
+            if current != last {
+                if current.is_some() != last.is_some() {
+                    pause.set(current.is_some());
+                }
+                telemetry.set_expansion_paused(current.clone());
+                last = current;
             }
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;

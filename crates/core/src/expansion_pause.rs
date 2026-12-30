@@ -44,9 +44,28 @@ pub fn expansion_pause_path() -> Option<PathBuf> {
 /// user does; so does anything else found there (a symlink, a directory, a
 /// file of another owner), so an unexpected object never silently resumes.
 pub fn expansion_paused_at(path: &Path) -> bool {
+    expansion_pause_marker_at(path).is_some()
+}
+
+/// Which pause the marker at `path` records: `None` while not paused, else
+/// a token naming this particular marker (its device, inode and change
+/// time), so a pause recorded after a resume never looks like the earlier
+/// one. The IBus engine publishes the token it applied, and a pause or
+/// resume is confirmed only against the marker it produced, never against
+/// an older status that merely shows the same true or false.
+pub fn expansion_pause_marker_at(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        Ok(metadata) => Some(format!(
+            "{}:{}:{}.{:09}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // Unreadable counts as paused (see `expansion_paused_at`).
+        Err(_) => Some("unreadable".to_owned()),
     }
 }
 
@@ -156,6 +175,26 @@ mod tests {
         set_expansion_paused_at(&marker, false).unwrap();
         assert!(!expansion_paused_at(&marker));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_recorded_pause_has_its_own_marker_token() {
+        let dir = directory();
+        let marker = dir.join("wayexpand.sock.paused");
+        assert_eq!(expansion_pause_marker_at(&marker), None);
+        set_expansion_paused_at(&marker, true).unwrap();
+        let first = expansion_pause_marker_at(&marker).unwrap();
+        // Pausing again keeps the same marker.
+        set_expansion_paused_at(&marker, true).unwrap();
+        assert_eq!(expansion_pause_marker_at(&marker).as_ref(), Some(&first));
+        // A resume and a new pause make a different one, even if the
+        // filesystem reuses the inode.
+        set_expansion_paused_at(&marker, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        set_expansion_paused_at(&marker, true).unwrap();
+        let second = expansion_pause_marker_at(&marker).unwrap();
+        assert_ne!(first, second);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

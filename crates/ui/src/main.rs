@@ -652,7 +652,7 @@ impl App {
                 while request_receiver.recv().is_ok() {
                     let summary = control_command(wayexpand_core::DaemonOperation::Status)
                         .ok()
-                        .map_or_else(StatusSummary::default, |status| StatusSummary {
+                        .map_or_else(standalone_engine_summary, |status| StatusSummary {
                             reachable: true,
                             paused: paused_from_status(&status),
                             insertion: insertion_from_status(&status),
@@ -1117,6 +1117,15 @@ fn control_command(operation: wayexpand_core::DaemonOperation) -> Result<String>
 
 fn paused_from_status(response: &str) -> Option<bool> {
     DaemonStatus::parse(response).bool_field("paused")
+}
+
+/// Without a daemon, a running IBus engine still obeys the shared pause:
+/// show its state, so `p` toggles from what the engine applies.
+fn standalone_engine_summary() -> StatusSummary {
+    StatusSummary {
+        paused: wayexpand_backend_ibus::pause::engine_paused(),
+        ..StatusSummary::default()
+    }
 }
 
 /// What one daemon status poll reports to the TUI.

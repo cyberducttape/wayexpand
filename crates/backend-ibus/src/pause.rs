@@ -23,25 +23,53 @@ pub enum EnginePause {
     Unsupported,
     /// The engine did not confirm in time.
     NotApplied,
+    /// Another pause or resume changed the state before the engine
+    /// confirmed this one.
+    Superseded,
     /// Whether an engine runs cannot be told: its status lives in
     /// `XDG_RUNTIME_DIR`, which is not set here.
     Unconfirmable,
 }
 
 /// The engine's answer, from its published status: `None` while the
-/// requested state is not yet visible.
-fn engine_pause_now(paused: bool) -> Option<EnginePause> {
+/// requested state is not yet visible. `marker` is the pause marker as it
+/// stands now (`None` when its location is unknown): the engine must
+/// report that very marker, so an older status showing the same true or
+/// false never confirms this request, and a marker another request has
+/// changed since reports [`EnginePause::Superseded`].
+fn engine_pause_now(paused: bool, marker: Option<Option<String>>) -> Option<EnginePause> {
     if crate::telemetry::status_path().is_none() {
         return Some(EnginePause::Unconfirmable);
     }
     match crate::telemetry::read_status() {
-        Some(reading) if reading.live => match reading.status.expansion_paused {
-            None => Some(EnginePause::Unsupported),
-            Some(applied) if applied == paused => Some(EnginePause::Applied),
-            Some(_) => None,
-        },
+        Some(reading) if reading.live => {
+            if marker
+                .as_ref()
+                .is_some_and(|current| current.is_some() != paused)
+            {
+                return Some(EnginePause::Superseded);
+            }
+            let status = reading.status;
+            match status.expansion_paused {
+                None => Some(EnginePause::Unsupported),
+                Some(applied)
+                    if applied == paused
+                        && marker
+                            .as_ref()
+                            .is_none_or(|current| *current == status.expansion_pause_marker) =>
+                {
+                    Some(EnginePause::Applied)
+                }
+                Some(_) => None,
+            }
+        }
         _ => Some(EnginePause::NotRunning),
     }
+}
+
+/// Whether a live IBus engine publishes status here.
+fn engine_live() -> bool {
+    crate::telemetry::read_status().is_some_and(|reading| reading.live)
 }
 
 /// The pause the running IBus engine applies, for front ends that cannot
@@ -81,8 +109,12 @@ fn refusal(reply: &str) -> Option<String> {
 /// Wait until the running IBus engine applies `paused`, or `timeout`.
 pub fn await_engine_pause(paused: bool, timeout: Duration) -> EnginePause {
     let deadline = Instant::now() + timeout;
+    let marker_path = wayexpand_core::expansion_pause_path();
     loop {
-        if let Some(answer) = engine_pause_now(paused) {
+        let marker = marker_path
+            .as_deref()
+            .map(wayexpand_core::expansion_pause_marker_at);
+        if let Some(answer) = engine_pause_now(paused, marker) {
             return answer;
         }
         if Instant::now() >= deadline {
@@ -116,9 +148,7 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
         Err(daemon_error) => {
             let daemon_error = daemon_error.to_string();
             // No daemon: a running IBus engine still obeys the marker.
-            if engine_pause_now(!paused) == Some(EnginePause::NotRunning)
-                && engine_pause_now(paused) == Some(EnginePause::NotRunning)
-            {
+            if crate::telemetry::status_path().is_some() && !engine_live() {
                 return Err(daemon_error);
             }
             // Without the daemon to enforce it, honour the administrator's
@@ -157,6 +187,9 @@ fn describe(paused: bool, reply: String, engine: EnginePause) -> Result<String, 
         EnginePause::Unconfirmable => Err(format!(
             "the {what} was sent, but whether the WayExpand IBus engine applied it cannot be confirmed because XDG_RUNTIME_DIR is not set; run this from your desktop session"
         )),
+        EnginePause::Superseded => Err(format!(
+            "another pause or resume changed the state before the WayExpand IBus engine confirmed this {what}; run `wayexpand status` to see where it stands"
+        )),
         EnginePause::NotApplied => Err(format!(
             "the WayExpand IBus engine did not confirm the {what} within {} s; run `wayexpand ibus status`",
             ENGINE_PAUSE_TIMEOUT.as_secs()
@@ -177,6 +210,8 @@ mod tests {
         let late = describe(false, "resumed\n".into(), EnginePause::NotApplied).unwrap_err();
         assert!(late.contains("did not confirm the resume"), "{late}");
         assert!(describe(true, "paused\n".into(), EnginePause::Unconfirmable).is_err());
+        let raced = describe(true, "paused\n".into(), EnginePause::Superseded).unwrap_err();
+        assert!(raced.contains("another pause or resume"), "{raced}");
     }
 
     #[test]
