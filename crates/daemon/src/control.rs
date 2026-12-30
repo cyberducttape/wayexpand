@@ -58,12 +58,17 @@ pub struct PauseProgress {
     pub requested: AtomicU64,
     /// The last request the reactor applied.
     pub applied: AtomicU64,
+    /// Held by one pause or resume request at a time, from recording the
+    /// shared state to its acknowledgement: concurrent pause and resume
+    /// cannot leave the daemon and the IBus engine disagreeing.
+    transition: Mutex<()>,
 }
 
-/// How long a pause or resume waits for the reactor, within the client's
-/// two-second deadline for the whole request. The reactor applies it at its
-/// next turn, after any output transaction already under way finishes.
-const PAUSE_APPLY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// End-to-end budget of one pause or resume request: waiting for another
+/// request, for the shared state's writer lock and for the reactor to apply
+/// it. Below the client's two-second read timeout, so the reply arrives
+/// while the requester still waits for it (WX-1230B-07).
+const PAUSE_REQUEST_BUDGET: Duration = Duration::from_millis(1700);
 
 impl PauseProgress {
     /// Whether the reactor applied request `sequence` within `timeout`.
@@ -1608,27 +1613,55 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         "pause" | "resume" => {
             let paused = command.trim() == "pause";
             let what = if paused { "pause" } else { "resume" };
-            // Requests run on separate threads: the state file and the flag
-            // change together, so concurrent pause and resume cannot leave
-            // the daemon and the IBus engine disagreeing.
-            static PAUSE_TRANSITION: Mutex<()> = Mutex::new(());
-            let _transition = PAUSE_TRANSITION
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // One deadline for the whole request, inside the client's read
+            // timeout (WX-1230B-07): waiting for another request, for the
+            // shared state's writer lock and for the reactor all spend it.
+            // Nothing is recorded once it has passed, so a requester that
+            // gave up never has its operation applied later; past the
+            // record, the reply says the operation is unconfirmed.
+            let deadline = Instant::now() + PAUSE_REQUEST_BUDGET;
+            let busy = format!(
+                "error=pause\nmessage=another pause or resume is still in progress, so the {what} was not recorded; try again\n"
+            );
+            // Requests run on separate threads: one at a time changes the
+            // state file and the flag together.
+            let _transition = loop {
+                match pause_progress.transition.try_lock() {
+                    Ok(guard) => break Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        break Some(poisoned.into_inner())
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            if _transition.is_none() {
+                stream.write_all(busy.as_bytes())?;
+                return Ok(());
+            }
             // Record the shared state first: a pause the IBus engine cannot
             // see must not be acknowledged (WX-1229D-01). Each request is
             // its own operation, whose identity the reply carries so the
             // requester confirms this operation, not a later one
             // (WX-1230-03).
             let recorded = pause_marker.as_deref().map_or(Ok(None), |marker| {
-                wayexpand_core::record_expansion_pause_at(marker, paused).map(Some)
+                wayexpand_core::record_expansion_pause_within(
+                    marker,
+                    paused,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map(Some)
             });
             match recorded {
                 Ok(operation) => {
                     pause.store(paused, Ordering::Release);
                     let sequence = pause_progress.requested.fetch_add(1, Ordering::AcqRel) + 1;
                     crate::waker::wake_slot(&waker);
-                    if pause_progress.wait_applied(sequence, PAUSE_APPLY_TIMEOUT) {
+                    if pause_progress
+                        .wait_applied(sequence, deadline.saturating_duration_since(Instant::now()))
+                    {
                         let mut reply = if paused { "paused\n" } else { "resumed\n" }.to_string();
                         if let Some(operation) = operation {
                             reply.push_str(&format!("pause_operation={}\n", operation.token()));
@@ -1636,11 +1669,11 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
                         reply
                     } else {
                         format!(
-                            "error=pause\nmessage=the {what} was recorded, but the WayExpand service did not apply it within {} ms; run `wayexpand status`\n",
-                            PAUSE_APPLY_TIMEOUT.as_millis()
+                            "error=pause\nmessage=the {what} was recorded, but the WayExpand service did not apply it in time; run `wayexpand status`\n"
                         )
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => busy,
                 Err(error) => format!(
                     "error=pause\nmessage=could not record the {what} for every expansion route: {}\n",
                     error.kind()
@@ -2187,6 +2220,35 @@ mod tests {
             [true, true, false, true],
             "{applied:?}"
         );
+
+        // WX-1230B-07: a request that cannot take the shared state's writer
+        // lock within its deadline is refused as busy, promptly, and nothing
+        // is recorded or applied for it later.
+        {
+            use std::os::fd::AsRawFd;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(directory.join("wayexpand.sock.paused.lock"))
+                .unwrap();
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let before = progress.requested.load(Ordering::Acquire);
+            let recorded = wayexpand_core::read_expansion_pause_at(&marker).token();
+            let started = std::time::Instant::now();
+            let reply = send(&flags, "resume\n");
+            let waited = started.elapsed();
+            assert!(reply.starts_with("error=pause\n"), "{reply}");
+            assert!(reply.contains("was not recorded"), "{reply}");
+            assert!(waited < Duration::from_secs(2), "{waited:?}");
+            drop(lock);
+            assert_eq!(
+                wayexpand_core::read_expansion_pause_at(&marker).token(),
+                recorded
+            );
+            assert_eq!(progress.requested.load(Ordering::Acquire), before);
+            assert!(pause.load(Ordering::Acquire));
+        }
 
         // A state that cannot be written (its directory is missing) is
         // refused rather than acknowledged, and nothing is applied.

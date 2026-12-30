@@ -20,7 +20,9 @@ All notable changes to WayExpand are documented here.
   not running is repeated through a service that started meanwhile, and is
   reported as unconfirmed if that service does not apply it; the TUI no
   longer lets a status sample taken before a pause overwrite it
-  (WX-1230B-02, WX-1230B-06).
+  (WX-1230B-02, WX-1230B-06). Each pause or resume request has one deadline
+  inside the client's timeout; a request that cannot get its turn in time is
+  refused as busy and never recorded later (WX-1230B-07).
 - The IBus engine checks, just before matching each key, that the profile
   generation and the primary configuration (with the installation's safety
   settings) it was routed with are still the published ones; a key that
