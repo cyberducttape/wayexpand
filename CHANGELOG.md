@@ -6,9 +6,11 @@ All notable changes to WayExpand are documented here.
 
 - A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
   in its plan, every choice recorded before the logout that it does not
-  repeat (a raw-keyboard fallback from `--evdev-apps`, which needs its own
-  approval; a changed compatibility mode; an updated build) instead of
-  finishing silently with a different plan.
+  repeat (a raw-keyboard fallback recorded by an earlier release, which is
+  not repeated because app-scoped evdev beside IBus is currently
+  unavailable; a changed compatibility mode; an updated build) instead of
+  finishing silently with a different plan. Showing that plan reads the
+  configuration without migrating it.
 - Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
   (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
   program off from the bus, exhaust its memory, or panic it). The

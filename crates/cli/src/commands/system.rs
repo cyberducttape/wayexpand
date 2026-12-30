@@ -1983,9 +1983,7 @@ fn paused_plan_changes(config_path: &Path, terminals: bool, evdev_apps: bool) ->
     let Some(paused) = wayexpand_core::gnome_ibus_setup_resume_plan(config_path) else {
         return Vec::new();
     };
-    let mode = Config::load_versioned(config_path)
-        .map(|loaded| loaded.config.settings.compatibility_mode)
-        .unwrap_or_default();
+    let mode = plan_compatibility_mode(config_path);
     let build = wayexpand_core::setup_build_identity(
         env!("WAYEXPAND_BUILD_VERSION"),
         env!("WAYEXPAND_COMMIT"),
@@ -1995,12 +1993,23 @@ fn paused_plan_changes(config_path: &Path, terminals: bool, evdev_apps: bool) ->
     describe_plan_changes(&paused, &current)
 }
 
+/// The compatibility mode the plan would use, read without side effects:
+/// showing a plan, or a declined setup, must not persist the legacy
+/// snippet-ID migration that `Config::load_versioned` performs
+/// (WX-1229D-09).
+pub(crate) fn plan_compatibility_mode(config_path: &Path) -> wayexpand_core::CompatibilityMode {
+    Config::load_read_only(config_path)
+        .map(|loaded| loaded.config.settings.compatibility_mode)
+        .unwrap_or_default()
+}
+
 pub(crate) fn describe_plan_changes(paused: &str, current: &str) -> Vec<String> {
     wayexpand_core::gnome_setup_plan_differences(paused, current)
         .into_iter()
         .map(|option| match option {
-            "evdev-apps" if !current.contains("evdev-apps=true") => "the raw-keyboard fallback for selected applications (`--evdev-apps`) is not repeated, because it needs its own approval; add `--evdev-apps` to include it".to_owned(),
-            "evdev-apps" => "the raw-keyboard fallback for selected applications (`--evdev-apps`) is new in this run".to_owned(),
+            // App-scoped evdev beside IBus is refused until the handoff
+            // between the two is coordinated, so it is never offered here.
+            "evdev-apps" => "the raw-keyboard fallback for selected applications recorded before the logout is not repeated: app-scoped evdev beside IBus is currently unavailable".to_owned(),
             "terminals" => "terminal support through IBus (`--terminals`) differs from the choice made before the logout".to_owned(),
             "compatibility-mode" => "the compatibility mode in your settings changed".to_owned(),
             "build" => "WayExpand was updated or rebuilt".to_owned(),
