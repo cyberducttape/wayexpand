@@ -1483,6 +1483,9 @@ fn companion_readiness_with_backend(
                     },
                 };
             }
+            if reason == "profile_assignments_unavailable" {
+                return blocked("the application profile assignment file cannot be read, so matching is paused in every application; run `wayexpand profile reset-assignments`".into());
+            }
             blocked(format!("evdev matching is unavailable ({reason})"))
         }
         UserService::Control if field("state") != Some("running") => {

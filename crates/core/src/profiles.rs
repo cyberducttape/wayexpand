@@ -21,6 +21,194 @@ pub struct ProfileAssignments {
     pub applications: BTreeMap<String, String>,
 }
 
+/// The settings that describe the installation rather than a snippet
+/// library (WX-1229C-05): how keys are captured and output, which
+/// applications are terminals and how text reaches them, the compatibility
+/// (safety) mode, and front-end preferences. `wayexpand setup` writes them
+/// to the primary library, and an application profile always inherits
+/// them from there: assigning Konsole to a profile written before IBus
+/// terminal support was set up must not turn that support off for it, and
+/// a profile must not lower the compatibility mode or widen raw capture.
+///
+/// The rest of `[settings]` (buffer size, undo chord, template environment,
+/// clipboard use by snippets, disabled groups) belongs to the library and
+/// stays the profile's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationSettings {
+    libei_token_persistence: bool,
+    fcitx5_direct_commit: bool,
+    compatibility_mode: crate::CompatibilityMode,
+    keystroke_max_chars: usize,
+    ibus_commit_max_chars: usize,
+    terminal_apps: Vec<String>,
+    raw_capture_apps: Vec<String>,
+    raw_capture_fallback_enabled: bool,
+    terminal_paste: crate::TerminalPaste,
+    terminal_paste_allow_clipboard_loss: bool,
+    terminal_paste_allow_multiline_typing: bool,
+    terminal_paste_selection: crate::PasteSelection,
+    ibus_terminal_preedit: bool,
+    font_scale: crate::FontScale,
+    usage_stats: bool,
+    refusal_notifications: bool,
+}
+
+impl InstallationSettings {
+    /// The `[settings]` keys of the installation settings.
+    pub const KEYS: &'static [&'static str] = &[
+        "libei_token_persistence",
+        "fcitx5_direct_commit",
+        "compatibility_mode",
+        "keystroke_max_chars",
+        "ibus_commit_max_chars",
+        "terminal_apps",
+        "raw_capture_apps",
+        "raw_capture_fallback_enabled",
+        "terminal_paste",
+        "terminal_paste_allow_clipboard_loss",
+        "terminal_paste_allow_multiline_typing",
+        "terminal_paste_selection",
+        "ibus_terminal_preedit",
+        "font_scale",
+        "usage_stats",
+        "refusal_notifications",
+    ];
+
+    /// `profile` as it must be activated as the primary library (`wayexpand
+    /// profile switch`): its installation settings replaced, in the text,
+    /// by the ones `primary` sets, keeping everything else (formatting,
+    /// comments, snippets, library settings) as written. Without this a
+    /// switch to a profile written before `wayexpand setup` ran would undo
+    /// the setup. A key the primary leaves unset is removed, so it keeps
+    /// its default (or a snippet layer's value) as it does now.
+    pub fn carry_into(
+        profile: &crate::LoadedConfig,
+        primary: &crate::LoadedConfig,
+    ) -> Result<crate::LoadedConfig, crate::ConfigError> {
+        let parse = |text: &str| {
+            text.parse::<toml_edit::DocumentMut>()
+                .map_err(|_| crate::ConfigError::FormatPreservingEdit)
+        };
+        let primary_document = parse(primary.source())?;
+        let mut document = parse(profile.source())?;
+        let primary_settings = primary_document
+            .get("settings")
+            .and_then(toml_edit::Item::as_table_like);
+        let changed = Self::KEYS.iter().any(|key| {
+            let wanted = primary_settings.and_then(|table| table.get(key));
+            let current = document
+                .get("settings")
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|table| table.get(key));
+            wanted.map(ToString::to_string) != current.map(ToString::to_string)
+        });
+        if !changed {
+            return crate::LoadedConfig::from_text(profile.source().to_owned());
+        }
+        if document.get("settings").is_none()
+            && primary_settings
+                .is_some_and(|table| Self::KEYS.iter().any(|key| table.contains_key(key)))
+        {
+            document.insert("settings", toml_edit::table());
+        }
+        // An inline `settings = { ... }` cannot hold the primary's values
+        // as written: a trailing comment or a commented multi-line array
+        // would end the inline table early and make the profile invalid
+        // TOML. Such a table becomes a regular `[settings]` table, which
+        // holds any value the primary's own table could (WX-1229D-05).
+        if let Some(item) = document.get_mut("settings") {
+            if let Some(inline) = item.as_inline_table().cloned() {
+                *item = toml_edit::Item::Table(inline.into_table());
+            }
+        }
+        if let Some(settings) = document
+            .get_mut("settings")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            for key in Self::KEYS {
+                match primary_settings.and_then(|table| table.get(key)) {
+                    Some(value) => {
+                        let mut value = value.clone();
+                        // Values from an inline primary table carry no
+                        // line structure; give each the usual ` = ` spacing.
+                        if let Some(value) = value.as_value_mut() {
+                            value.decor_mut().set_prefix(" ");
+                        }
+                        settings.insert(key, value);
+                    }
+                    None => {
+                        settings.remove(key);
+                    }
+                }
+            }
+        }
+        crate::LoadedConfig::from_text(document.to_string())
+    }
+
+    /// The installation settings of `primary`, the effective primary
+    /// library (after snippet layers are merged).
+    pub fn of(primary: &crate::Settings) -> Self {
+        Self {
+            libei_token_persistence: primary.libei_token_persistence,
+            fcitx5_direct_commit: primary.fcitx5_direct_commit,
+            compatibility_mode: primary.compatibility_mode,
+            keystroke_max_chars: primary.keystroke_max_chars,
+            ibus_commit_max_chars: primary.ibus_commit_max_chars,
+            terminal_apps: primary.terminal_apps.clone(),
+            raw_capture_apps: primary.raw_capture_apps.clone(),
+            raw_capture_fallback_enabled: primary.raw_capture_fallback_enabled,
+            terminal_paste: primary.terminal_paste,
+            terminal_paste_allow_clipboard_loss: primary.terminal_paste_allow_clipboard_loss,
+            terminal_paste_allow_multiline_typing: primary.terminal_paste_allow_multiline_typing,
+            terminal_paste_selection: primary.terminal_paste_selection,
+            ibus_terminal_preedit: primary.ibus_terminal_preedit,
+            font_scale: primary.font_scale,
+            usage_stats: primary.usage_stats,
+            refusal_notifications: primary.refusal_notifications,
+        }
+    }
+
+    /// Replace a profile's installation settings with these. Call it on the
+    /// merged profile before validation, so the profile is validated under
+    /// the installation's compatibility mode.
+    pub fn apply_to(&self, profile: &mut crate::Settings) {
+        let Self {
+            libei_token_persistence,
+            fcitx5_direct_commit,
+            compatibility_mode,
+            keystroke_max_chars,
+            ibus_commit_max_chars,
+            terminal_apps,
+            raw_capture_apps,
+            raw_capture_fallback_enabled,
+            terminal_paste,
+            terminal_paste_allow_clipboard_loss,
+            terminal_paste_allow_multiline_typing,
+            terminal_paste_selection,
+            ibus_terminal_preedit,
+            font_scale,
+            usage_stats,
+            refusal_notifications,
+        } = self.clone();
+        profile.libei_token_persistence = libei_token_persistence;
+        profile.fcitx5_direct_commit = fcitx5_direct_commit;
+        profile.compatibility_mode = compatibility_mode;
+        profile.keystroke_max_chars = keystroke_max_chars;
+        profile.ibus_commit_max_chars = ibus_commit_max_chars;
+        profile.terminal_apps = terminal_apps;
+        profile.raw_capture_apps = raw_capture_apps;
+        profile.raw_capture_fallback_enabled = raw_capture_fallback_enabled;
+        profile.terminal_paste = terminal_paste;
+        profile.terminal_paste_allow_clipboard_loss = terminal_paste_allow_clipboard_loss;
+        profile.terminal_paste_allow_multiline_typing = terminal_paste_allow_multiline_typing;
+        profile.terminal_paste_selection = terminal_paste_selection;
+        profile.ibus_terminal_preedit = ibus_terminal_preedit;
+        profile.font_scale = font_scale;
+        profile.usage_stats = usage_stats;
+        profile.refusal_notifications = refusal_notifications;
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProfileAssignmentsError {
     #[error("profile assignment file must be a private user-owned regular file")]
@@ -49,7 +237,7 @@ impl ProfileAssignmentsError {
     pub fn safe_summary(&self) -> String {
         match self {
             Self::Invalid(_) => {
-                "profile assignments are invalid; run `wayexpand profile list` for details".into()
+                "profile assignments are invalid; run `wayexpand profile reset-assignments` (it shows the problem, and keeps the file it moves aside)".into()
             }
             other => other.to_string(),
         }
@@ -307,6 +495,32 @@ pub fn profile_assignments_path(primary: &Path) -> PathBuf {
     profile_root(primary).join("applications.toml")
 }
 
+/// Exclusive hold on a profiles directory for one whole profile operation
+/// (WX-1229C-03): creating, switching or removing a profile, assigning or
+/// unassigning an application, or resetting the assignments. The checks an
+/// operation makes (a profile exists, is not assigned, is not active) and
+/// its writes happen under one hold, so another operation cannot change
+/// what was checked in between.
+///
+/// Lock order: this lock first, then the assignment file's and the
+/// library's write locks, which operations take inside it. Nothing takes
+/// it while holding those, so the order cannot invert.
+pub struct ProfileDirectoryLock {
+    _lock: crate::config::ConfigWriteLock,
+}
+
+impl ProfileDirectoryLock {
+    /// Take the lock on `profile_root` (which must exist), waiting a
+    /// bounded time for another operation to finish.
+    pub fn acquire(profile_root: &Path) -> Result<Self, ProfileAssignmentsError> {
+        validate_profile_directory(profile_root)
+            .map_err(|_| ProfileAssignmentsError::InsecureDirectory)?;
+        crate::config::ConfigWriteLock::acquire(&profile_root.join("profiles-directory"))
+            .map(|lock| Self { _lock: lock })
+            .map_err(|error| ProfileAssignmentsError::Lock(error.safe_summary()))
+    }
+}
+
 /// How to recover from an assignment file that cannot be loaded, decided
 /// without loading it (WX-1229B-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +581,37 @@ impl ProfileAssignments {
             Ok(_) => AssignmentRecovery::Valid,
             Err(error) => AssignmentRecovery::SetAside(error.safe_summary()),
         }
+    }
+
+    /// Whether a moved-aside assignment file is really a snippet library (an
+    /// older release let `profile create applications` write one here), so
+    /// recovery can say where its snippets went. Inspection never blocks or
+    /// follows links: the file is opened once with `O_NOFOLLOW|O_NONBLOCK`,
+    /// must be a regular file by its descriptor, and is read only up to the
+    /// configuration size limit. Anything else (a FIFO, a symlink, a device,
+    /// an oversized or non-UTF-8 file, unparsable TOML) answers `false`; the
+    /// file is never modified (WX-1229D-02, WX-1229D-03).
+    pub fn holds_snippet_library(path: &Path) -> bool {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return false;
+        };
+        let limit = crate::limits::MAX_CONFIG_BYTES as u64;
+        match file.metadata() {
+            Ok(opened) if opened.file_type().is_file() && opened.len() <= limit => {}
+            _ => return false,
+        }
+        let mut bytes = Vec::new();
+        if file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit {
+            return false;
+        }
+        std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| crate::Config::parse(text).ok())
+            .is_some_and(|config| !config.expansion.is_empty() || !config.hotkey.is_empty())
     }
 
     /// Move an unusable assignment file aside to `applications.toml.broken-
@@ -441,7 +686,14 @@ pub fn is_profile_library_path(active: &Path, primary: &Path, profile: Option<&s
             == Some(primary.parent().unwrap_or_else(|| Path::new(".")))
 }
 
-fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
+/// Names a profile can never have, because `profiles/<name>.toml` is
+/// internal metadata: `applications.toml` holds the application
+/// assignments (WX-1229C-02).
+pub const RESERVED_PROFILE_NAMES: &[&str] = &["applications"];
+
+/// Why `name` cannot name a profile, if it cannot. The one rule for every
+/// component: profile names are path components of `profiles/<name>.toml`.
+pub fn profile_name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty()
         || name.len() > 32
         || !name.as_bytes()[0].is_ascii_lowercase()
@@ -449,11 +701,30 @@ fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        return Err(ProfileAssignmentsError::Invalid(
-            "profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)".into(),
-        ));
+        return Some("profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)");
     }
-    Ok(())
+    if RESERVED_PROFILE_NAMES.contains(&name) {
+        return Some("this profile name is reserved: profiles/applications.toml holds the application assignments");
+    }
+    None
+}
+
+/// Whether `path` is a profile library inside a profiles directory, by
+/// file name: `<valid name>.toml`, never internal metadata.
+pub fn is_profile_library_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "toml")
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| profile_name_problem(stem).is_none())
+}
+
+fn validate_profile_name(name: &str) -> Result<(), ProfileAssignmentsError> {
+    match profile_name_problem(name) {
+        Some(problem) => Err(ProfileAssignmentsError::Invalid(problem.into())),
+        None => Ok(()),
+    }
 }
 
 fn validate_profile_directory(path: &Path) -> Result<(), ProfileAssignmentsError> {
@@ -470,6 +741,154 @@ fn validate_profile_directory(path: &Path) -> Result<(), ProfileAssignmentsError
 
 #[cfg(test)]
 mod tests {
+    use super::InstallationSettings;
+
+    /// `profile switch` keeps the primary's installation settings: they
+    /// replace the profile's in its text, a key the primary leaves unset is
+    /// removed, and everything else is kept as written.
+    #[test]
+    fn a_switched_profile_keeps_the_installation_settings() {
+        let loaded = |text: &str| crate::LoadedConfig::from_text(text.to_owned()).unwrap();
+        let primary = loaded(
+            "[settings]\nibus_terminal_preedit = true\nterminal_apps = [\"org.kde.konsole\"]\nmax_buffer_chars = 64\n",
+        );
+        let profile = loaded(
+            "# my work profile\n[settings]\nibus_terminal_preedit = false # old\nterminal_paste = \"always\"\nmax_buffer_chars = 96\n\n[[expansion]]\nid = \"3f0c1d9e-2f43-4b55-9a77-1c2d3e4f5a6b\"\ntrigger = \";w\"\nreplacement = \"Work\"\n",
+        );
+        let carried = InstallationSettings::carry_into(&profile, &primary).unwrap();
+        let settings = &carried.config.settings;
+        assert!(settings.ibus_terminal_preedit);
+        assert_eq!(settings.terminal_apps, ["org.kde.konsole"]);
+        // Unset in the primary: removed, so the default applies.
+        assert_eq!(settings.terminal_paste, crate::TerminalPaste::default());
+        assert!(!carried.source().contains("terminal_paste"));
+        // The library's own settings, snippets and comments stay.
+        assert_eq!(settings.max_buffer_chars, 96);
+        assert_eq!(carried.config.expansion.len(), 1);
+        assert!(carried.source().starts_with("# my work profile\n"));
+
+        // Nothing to change: the text is kept byte for byte.
+        let same = loaded("[settings]\nibus_terminal_preedit = true\nterminal_apps = [\"org.kde.konsole\"]\n# note\n");
+        let kept = InstallationSettings::carry_into(&same, &primary).unwrap();
+        assert_eq!(kept.source(), same.source());
+
+        // A profile without a settings table gets one when needed.
+        let bare = loaded("");
+        let carried = InstallationSettings::carry_into(&bare, &primary).unwrap();
+        assert!(carried.config.settings.ibus_terminal_preedit);
+    }
+
+    /// WX-1229D-05: carrying installation settings yields valid TOML for
+    /// every layout of the profile's and the primary's settings, and keeps
+    /// the profile's snippets (including legacy ones without IDs).
+    #[test]
+    fn carried_settings_are_valid_toml_for_every_layout() {
+        let loaded = |text: &str| crate::LoadedConfig::from_text(text.to_owned()).unwrap();
+        let commented = loaded(
+            "[settings]\nibus_terminal_preedit = true # chosen by setup\nterminal_apps = [\n  \"org.kde.konsole\", # KDE\n  \"org.gnome.Ptyxis\",\n]\n",
+        );
+        let inline_primary = loaded(
+            "settings = { ibus_terminal_preedit = true, terminal_apps = [\"org.kde.konsole\", \"org.gnome.Ptyxis\"] }\n",
+        );
+        let dotted_primary = loaded(
+            "settings.ibus_terminal_preedit = true\nsettings.terminal_apps = [\"org.kde.konsole\", \"org.gnome.Ptyxis\"]\n",
+        );
+        let snippets = "[[expansion]]\ntrigger = \";w\"\nreplacement = \"Work\"\n";
+        let profiles = [
+            format!(
+                "settings = {{ max_buffer_chars = 96, terminal_paste = \"always\" }}\n{snippets}"
+            ),
+            format!("[settings]\nmax_buffer_chars = 96 # mine\n\n{snippets}"),
+            format!("settings.max_buffer_chars = 96\n{snippets}"),
+            snippets.to_owned(),
+            String::new(),
+        ];
+        for primary in [&commented, &inline_primary, &dotted_primary] {
+            for profile in &profiles {
+                let carried = InstallationSettings::carry_into(&loaded(profile), primary)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{profile:?} from {:?}: {}",
+                            primary.source(),
+                            error.safe_summary()
+                        )
+                    });
+                // The result parses on its own, as the switch will save it.
+                let reparsed = crate::LoadedConfig::from_text(carried.source().to_owned())
+                    .unwrap_or_else(|error| {
+                        panic!("{}: {}", carried.source(), error.safe_summary())
+                    });
+                let settings = &reparsed.config.settings;
+                assert!(settings.ibus_terminal_preedit, "{}", carried.source());
+                assert_eq!(
+                    settings.terminal_apps,
+                    ["org.kde.konsole", "org.gnome.Ptyxis"],
+                    "{}",
+                    carried.source()
+                );
+                assert_eq!(settings.terminal_paste, crate::TerminalPaste::default());
+                if profile.contains("96") {
+                    assert_eq!(settings.max_buffer_chars, 96, "{}", carried.source());
+                }
+                assert_eq!(
+                    reparsed.config.expansion.len(),
+                    usize::from(profile.contains("[[expansion]]")),
+                    "{}",
+                    carried.source()
+                );
+            }
+        }
+    }
+
+    /// Every `[settings]` field is classified: a new field fails to build
+    /// here until it is listed as installation-wide (copied by
+    /// `InstallationSettings`) or as the library's own (WX-1229C-05).
+    #[test]
+    fn every_setting_is_classified_for_profiles() {
+        let mut primary = crate::Settings {
+            ibus_terminal_preedit: true,
+            terminal_apps: vec!["org.kde.konsole".into()],
+            terminal_paste: crate::TerminalPaste::Always,
+            ..crate::Settings::default()
+        };
+        primary.max_buffer_chars = 64;
+        let mut profile = crate::Settings {
+            max_buffer_chars: 96,
+            ..crate::Settings::default()
+        };
+        InstallationSettings::of(&primary).apply_to(&mut profile);
+        let crate::Settings {
+            // The library's own.
+            max_buffer_chars,
+            undo_chord: _,
+            template_env: _,
+            allow_clipboard: _,
+            clipboard_mode: _,
+            disabled_groups: _,
+            // Installation-wide.
+            font_scale: _,
+            libei_token_persistence: _,
+            fcitx5_direct_commit: _,
+            usage_stats: _,
+            compatibility_mode: _,
+            keystroke_max_chars: _,
+            ibus_commit_max_chars: _,
+            terminal_apps,
+            raw_capture_apps: _,
+            raw_capture_fallback_enabled: _,
+            terminal_paste,
+            terminal_paste_allow_clipboard_loss: _,
+            terminal_paste_allow_multiline_typing: _,
+            terminal_paste_selection: _,
+            refusal_notifications: _,
+            ibus_terminal_preedit,
+        } = profile;
+        assert_eq!(max_buffer_chars, 96);
+        assert!(ibus_terminal_preedit);
+        assert_eq!(terminal_apps, ["org.kde.konsole"]);
+        assert_eq!(terminal_paste, crate::TerminalPaste::Always);
+    }
+
     use super::ProfileAssignments;
     use std::{
         collections::BTreeMap,
@@ -492,6 +911,73 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
+    }
+
+    /// WX-1229D-02/03: inspecting a moved-aside file recognizes a snippet
+    /// library (snippets or hotkeys only), never blocks on a FIFO, never
+    /// follows a link, rejects oversized and non-UTF-8 files, and leaves the
+    /// file unchanged.
+    #[test]
+    fn inspecting_a_moved_aside_file_is_bounded_and_never_follows_links() {
+        let directory = private_directory();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let snippets = write(
+            "snippets",
+            b"[[expansion]]\ntrigger = ';sig'\nreplacement = 'Best'\n",
+        );
+        let hotkeys = write(
+            "hotkeys",
+            b"[[hotkey]]\nchord = 'Ctrl+Alt+T'\ncommand = { program = 'konsole' }\n",
+        );
+        let assignments = write("assignments", b"[applications]\n'org.example' = 'work'\n");
+        let malformed = write("malformed", b"[[expansion]\ntrigger = \n");
+        let not_utf8 = write(
+            "not-utf8",
+            b"[[expansion]]\ntrigger = ';\xff'\nreplacement = 'x'\n",
+        );
+        let oversized = directory.join("oversized");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(crate::limits::MAX_CONFIG_BYTES as u64 + 1)
+            .unwrap();
+        let fifo = directory.join("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let link_to_file = directory.join("link-to-file");
+        std::os::unix::fs::symlink(&snippets, &link_to_file).unwrap();
+        let link_to_fifo = directory.join("link-to-fifo");
+        std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
+
+        let before = std::fs::read(&snippets).unwrap();
+        assert!(ProfileAssignments::holds_snippet_library(&snippets));
+        assert!(ProfileAssignments::holds_snippet_library(&hotkeys));
+        assert_eq!(std::fs::read(&snippets).unwrap(), before);
+        for path in [
+            &assignments,
+            &malformed,
+            &not_utf8,
+            &oversized,
+            &fifo,
+            &link_to_file,
+            &link_to_fifo,
+            &directory,
+            &directory.join("missing"),
+        ] {
+            assert!(
+                !ProfileAssignments::holds_snippet_library(path),
+                "{}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

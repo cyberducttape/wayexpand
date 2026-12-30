@@ -7,7 +7,7 @@
 `wayexpand health` reports whether the local configuration and live daemon can
 currently match expansions and whether the output worker is healthy. Its
 versioned JSON contract is available with `wayexpand health --json`
-(`schema_version: 8`). Its `application_coverage.focused_app_scope_state`
+(`schema_version: 9`). Its `application_coverage.focused_app_scope_state`
 reports `allowed`, `outside_allowlist`, `unknown`, or `unrestricted` without
 exposing the focused application's identity. Exit codes are stable for monitoring: 0 operationally
 ready, 1 degraded, 2 daemon unavailable, 3 invalid configuration, 4
@@ -19,13 +19,30 @@ Use `wayexpand health --details` for backend and route-safety evidence; JSON
 always includes the complete monitoring report.
 An otherwise valid configuration with zero enabled expansions is reported as
 `configuration_problem` with stable error ID `WX-CONFIG-002` and exit code 3.
+A daemon that started without a readable application profile assignment
+file (`profile_assignments_unavailable` in its status) keeps running with
+matching paused in every application, and health reports
+`configuration_problem` with reason `profile_assignments_unavailable`, error
+ID `WX-IBUS-PROFILES-001` and exit code 3; its status also reports
+`matching_available=false` with reason `profile_assignments_unavailable`.
+`wayexpand profile reset-assignments` recovers. It requests the reload
+itself only when it moves a file aside for the default configuration; after
+a permission repair, a manual fix, or with a custom configuration, run
+`wayexpand reload` against the daemon serving that configuration.
 The daemon section reports loaded enabled and disabled expansion counts so an
 operator can distinguish an empty library from a matcher or output failure.
 When the daemon reports unhealthy configuration, health returns
 `WX-CONFIG-001`; paused matching returns `WX-INPUT-001`; and a replacement
 refused by the safety policy returns `WX-POLICY-001`. These findings include
 subsystem-specific next steps instead of attributing every matching failure to
-the output backend. If the CLI and daemon status schemas differ, health returns
+the output backend. When setup selected the IBus route, the IBus engine
+matches and replaces, and the daemon (if any) is only its control companion,
+which never captures: health is then decided by the engine's own checks and
+by the pause both recorded and applied (`route.decided_by: "ibus_engine"`,
+with `ibus_configuration`, `ibus_operational` and `expansion_pause_state`),
+not by the companion's capture state. A failing IBus check returns
+`ibus_not_ready` with `WX-IBUS-001`; a recorded or pending pause returns
+`paused`. Schema 9 adds `route`. If the CLI and daemon status schemas differ, health returns
 `WX-VERSION-001` and points to `wayexpand upgrade --check` before recommending
 any restart or upgrade.
 Each item in `errors` has stable `id`, `component`, `message`,
@@ -663,6 +680,40 @@ condition.
 stopping the daemon. `wayexpand resume` re-enables matching. The current pause
 state is included in `wayexpand status`, which makes this useful as an
 emergency privacy control before handling sensitive text.
+
+The pause reaches every process that expands triggers. The daemon records it
+in a small state file beside its socket (`wayexpand.sock.paused` in the same
+private runtime directory) and applies it to its own capture route; the
+WayExpand IBus engine, a separate process on the IBus route, watches that
+file and applies it to every input field. Every pause and every resume is
+its own operation with its own revision, and each process publishes the
+operation it has applied, so a request is confirmed only by its own
+operation: if another pause or resume is recorded before yours is confirmed,
+yours is reported as superseded rather than confirmed by the other one. A
+state file that is unreadable, malformed or not private to you counts as
+paused.
+
+A trigger prefix held as terminal preedit is committed unchanged before the
+next key, and pending command-backed results are discarded. An edit that had
+already been authorized when the pause arrived finishes whole, and the pause
+is confirmed only after it has; no new expansion is authorized once the
+pause is confirmed. `wayexpand pause` and `wayexpand resume` (and the GUI's
+and TUI's pause controls) report success only when the daemon has applied
+the operation and the running IBus engine has confirmed it, or when no
+WayExpand IBus engine process runs for your user. A running engine whose
+status is missing or stale, several running engines, or an engine that
+predates the shared pause are reported as not confirmed, with what to do
+next. Only engines that use the same runtime directory and control socket
+count. `wayexpand ibus status` compares the recorded pause with the one the
+engine applies: it shows `Expansion: PAUSED` only when the engine applied
+the recorded pause itself, and `PAUSE REQUESTED` or `RESUME REQUESTED` while
+the engine lags behind. Its `--json` form includes `expansion_paused`,
+`expansion_pause_operation` and `expansion_pause_state` (`running`,
+`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`).
+The pause lasts for the login session, survives a daemon or IBus restart,
+and is never cleared by an application-profile change, a configuration
+reload, or a sensitive field. Resuming does not override a sensitive field
+or an organization policy.
 
 Machine-readable list, preview, and status forms are available with `--json`.
 They are intended for desktop UI integrations and scripts; status values such

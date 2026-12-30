@@ -5048,6 +5048,8 @@ fn live_ibus_reading(
             ibus_daemon_pid: None,
             parent_pid: None,
             application_profiles: None,
+            expansion_paused: None,
+            expansion_pause_operation: None,
             started_unix,
             updated_unix: started_unix,
             config_active_path: None,
@@ -5351,6 +5353,8 @@ fn gnome_route_readiness_follows_the_engine_not_the_companion_daemon() {
                 ibus_daemon_pid: None,
                 parent_pid: None,
                 application_profiles: None,
+                expansion_paused: None,
+                expansion_pause_operation: None,
                 started_unix: engine_started,
                 updated_unix: engine_started,
                 config_active_path: None,
@@ -7244,4 +7248,32 @@ fn ibus_fields_show_the_served_profile_or_the_pause() {
     field.profile_pause = Some("paused-profile-unavailable".into());
     let (text, paused) = field_profile_line(&strings, &field, true).unwrap();
     assert!(paused && text.contains("unavailable"));
+}
+
+/// WX-1230B-06: a pause sampled before the latest pause or resume was asked
+/// for or settled, or while one is pending, is not shown.
+#[test]
+fn a_stale_pause_sample_never_overrides_the_latest_operation() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-stale-pause-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let before = Instant::now();
+    assert!(app.pause_sample_is_current(before));
+    // Asked for: nothing sampled meanwhile is current.
+    app.pause_pending = true;
+    app.pause_changed_at = Some(Instant::now());
+    assert!(!app.pause_sample_is_current(Instant::now()));
+    // Settled: a sample begun before settling is stale, one begun after is
+    // current (an external pause shows).
+    app.pause_pending = false;
+    let settled = Instant::now();
+    app.pause_changed_at = Some(settled);
+    assert!(!app.pause_sample_is_current(before));
+    assert!(!app.pause_sample_is_current(settled));
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(app.pause_sample_is_current(Instant::now()));
+    let _ = fs::remove_file(&path);
 }

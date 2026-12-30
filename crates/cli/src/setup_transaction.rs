@@ -1048,6 +1048,12 @@ fn install_cancellation_handler() {
     });
 }
 
+/// Tests that drive the process-wide transaction state, or that call code
+/// which reads it (anything reaching [`check_cancelled`]), take this, so a
+/// test that briefly simulates a cancellation cannot fail another one.
+#[cfg(test)]
+pub(crate) static TRANSACTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Fail with a cancellation error once SIGTERM or SIGINT arrived during the
 /// route switch. Long waits call this so the rollback can run.
 pub(crate) fn check_cancelled() -> Result<()> {
@@ -2597,8 +2603,7 @@ mod tests {
         assert!(reversals.contains(&Reversal::StartPrevious("wayexpand-evdev.service".into())));
     }
 
-    /// Tests that drive the process-wide transaction state take this.
-    static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TRANSACTION_TEST_LOCK as GLOBAL_STATE;
 
     fn scratch(name: &str) -> PathBuf {
         let directory = env::temp_dir().join(format!("wx-journal-{name}-{}", std::process::id()));

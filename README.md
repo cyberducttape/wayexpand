@@ -232,7 +232,11 @@ If something does not expand, run:
 
 ```sh
 wayexpand why              # the most likely cause, with one next step
+wayexpand why ';sig'       # the same, and checks that trigger too
 ```
+
+`wayexpand status` says in a few words whether WayExpand is expanding and, if
+not, why.
 
 It is usually the only command you need. For a new desktop, run
 `wayexpand setup`; it offers a harmless insertion test after setup. If
