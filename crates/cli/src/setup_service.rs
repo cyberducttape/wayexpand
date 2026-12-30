@@ -1962,6 +1962,11 @@ mod tests {
 
     #[test]
     fn the_shared_readiness_wait_returns_what_the_poll_decides() {
+        // The wait checks the process-wide cancellation state, which a
+        // setup_transaction test sets to "cancelled" for a moment.
+        let _guard = crate::setup_transaction::TRANSACTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut polls = 0;
         let ready = wait_for_readiness(|| {
             polls += 1;
