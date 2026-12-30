@@ -125,6 +125,10 @@ cursor_placement = "Cursorposition: Zeichen {position}"
 template_error = "Vorlagenfehler: {error}"
 ibus_route_not_ready = "Nicht bereit — zuerst beheben: {failed_check}"
 ibus_field_counts = "{keys} Tasten · {output_emissions} Ausgabe(n) gesendet, nicht verifiziert"
+ibus_field_profile = "Profil: {name}"
+ibus_field_primary_library = "Hauptbibliothek"
+ibus_field_paused_unknown_application = "Pausiert: Die Anwendung wurde nicht erkannt, daher kann kein Profil gewählt werden"
+ibus_field_paused_profile_unavailable = "Pausiert: Das Profil der Anwendung ist nicht verfügbar"
 
 [diagnostics_ui]
 dg_in_inspect_the_field_where_you = "Prüfen Sie in {} das Feld, in das Sie {} tippen wollten. Tippen Sie das Kürzel nicht erneut."

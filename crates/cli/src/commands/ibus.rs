@@ -273,7 +273,11 @@ fn print_check(state: IbusCheckState, title: &str, detail: &str, fix: Option<&st
     }
 }
 
-fn describe_field(field: &IbusFieldActivity) -> String {
+/// `profiles_reported` is whether the engine publishes application-profile
+/// state at all: an engine that does names the primary library explicitly,
+/// while one from before profile support says nothing about the library
+/// rather than imply it served the primary one (WX-1229C-07).
+fn describe_field(field: &IbusFieldActivity, profiles_reported: bool) -> String {
     let verdict = IbusFieldVerdict::of(field);
     // WX-1229B-07: which library the field's matcher served, or why
     // application-profile selection paused it.
@@ -284,6 +288,7 @@ fn describe_field(field: &IbusFieldActivity) -> String {
         (Some("paused-profile-unavailable"), _) => ", paused: profile unavailable".to_owned(),
         (Some(other), _) => format!(", paused: {other}"),
         (None, Some(name)) => format!(", profile {name}"),
+        (None, None) if profiles_reported => ", primary library".to_owned(),
         (None, None) => String::new(),
     };
     format!(
@@ -311,6 +316,12 @@ fn watch_line_due(previous: Option<&IbusFieldActivity>, field: &IbusFieldActivit
     });
     let was_paused = previous.is_some_and(|previous| previous.profile_pause.is_some());
     changed && (field.keys > 0 || field.profile_pause.is_some() || was_paused)
+}
+
+/// Field sequence numbers restart with each engine process, so a field
+/// is compared only with one the same engine published (WX-1229C-07).
+fn same_engine_instance(previous: &telemetry::IbusStatus, current: &telemetry::IbusStatus) -> bool {
+    previous.pid == current.pid && previous.started_unix == current.started_unix
 }
 
 /// Print the checks in human form. Returns whether the route is ready.
@@ -369,8 +380,9 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
     match &report.activity {
         Some(reading) if !reading.status.recent_fields.is_empty() => {
             println!("Recent fields (newest last; no text is recorded):");
+            let profiles_reported = reading.status.application_profiles.is_some();
             for field in &reading.status.recent_fields {
-                println!("  {}", describe_field(field));
+                println!("  {}", describe_field(field, profiles_reported));
             }
         }
         _ => {}
@@ -476,15 +488,22 @@ fn watch_command(mut args: Args) -> Result<()> {
         match telemetry::read_status_at(&path) {
             Some(reading) if reading.live => {
                 warned_missing = false;
+                let profiles_reported = reading.status.application_profiles.is_some();
+                let same_engine = last_seen
+                    .as_ref()
+                    .filter(|seen| same_engine_instance(seen, &reading.status));
+                if last_seen.is_some() && same_engine.is_none() {
+                    println!("The IBus engine restarted; its fields are numbered from 1 again.");
+                }
                 for field in &reading.status.recent_fields {
-                    let previous = last_seen.as_ref().and_then(|status| {
+                    let previous = same_engine.and_then(|status| {
                         status
                             .recent_fields
                             .iter()
                             .find(|seen| seen.sequence == field.sequence)
                     });
                     if watch_line_due(previous, field) {
-                        println!("{}", describe_field(field));
+                        println!("{}", describe_field(field, profiles_reported));
                     }
                 }
                 last_seen = Some(reading.status);
@@ -594,19 +613,38 @@ mod tests {
         assert!(!watch_line_due(Some(&fresh), &fresh));
     }
 
+    /// A restarted engine numbers its fields from 1 again, so a field of
+    /// the new engine is not compared with the old engine's field #1.
+    #[test]
+    fn watch_compares_fields_only_within_one_engine_process() {
+        let first = telemetry::IbusTelemetry::new().snapshot();
+        let mut restarted = first.clone();
+        assert!(same_engine_instance(&first, &restarted));
+        restarted.pid = first.pid.wrapping_add(1);
+        assert!(!same_engine_instance(&first, &restarted));
+        // A reused pid with a new start time is still another process.
+        restarted.pid = first.pid;
+        restarted.started_unix = first.started_unix + 1;
+        assert!(!same_engine_instance(&first, &restarted));
+    }
+
     #[test]
     fn field_lines_name_the_served_profile_or_the_pause() {
         let mut field = IbusFieldActivity {
             sequence: 3,
             ..IbusFieldActivity::default()
         };
-        assert!(!describe_field(&field).contains("profile"));
+        // An engine from before profile support names no library.
+        assert!(!describe_field(&field, false).contains("profile"));
+        assert!(!describe_field(&field, false).contains("library"));
+        // One with profile support names the primary library explicitly.
+        assert!(describe_field(&field, true).contains(", primary library:"));
         field.profile = Some("work".into());
-        assert!(describe_field(&field).contains(", profile work:"));
+        assert!(describe_field(&field, true).contains(", profile work:"));
         field.profile_pause = Some("paused-unknown-application".into());
-        assert!(describe_field(&field).contains("paused: application not identified"));
+        assert!(describe_field(&field, true).contains("paused: application not identified"));
         field.profile_pause = Some("paused-profile-unavailable".into());
-        assert!(describe_field(&field).contains("paused: profile unavailable"));
+        assert!(describe_field(&field, true).contains("paused: profile unavailable"));
     }
 
     #[test]
