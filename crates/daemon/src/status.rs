@@ -60,6 +60,22 @@ fn matching_scope_unavailable_reason(
     }
 }
 
+/// WX-1229D-06: an unreadable assignment file pauses every application (see
+/// `focus.rs`), so the one effective answer says so, unless a reason that
+/// explains more (the user's pause, a configuration failure, a route fault)
+/// already applies. It is applied before application scope, which it
+/// outranks.
+fn effective_matching_reason(
+    route_reason: &'static str,
+    profile_assignments_unavailable: bool,
+) -> &'static str {
+    if profile_assignments_unavailable && route_reason == "none" {
+        "profile_assignments_unavailable"
+    } else {
+        route_reason
+    }
+}
+
 fn replacement_is_admitted(
     injection: &InjectorCapabilities,
     mode: wayexpand_core::CompatibilityMode,
@@ -344,6 +360,16 @@ fn evdev_input_diagnostics() -> (u64, u64, u64) {
     )
 }
 
+/// Set while no valid application assignment file has been read
+/// (WX-1229C-06): every field pauses rather than guess which library an
+/// application should get. Reported as `profile_assignments_unavailable`.
+static PROFILE_ASSIGNMENTS_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_profile_assignments_unavailable(unavailable: bool) {
+    PROFILE_ASSIGNMENTS_UNAVAILABLE.store(unavailable, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn set_terminal_apps_only(enabled: bool) {
     TERMINAL_APPS_ONLY.store(enabled, std::sync::atomic::Ordering::Relaxed);
     set_capture_app_scope_state(enabled, false, false);
@@ -442,6 +468,8 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
             .unwrap_or_else(|_| "{}".to_owned());
     let route_id = wayexpand_backend_selection::route_id_for(source, backend);
     let terminal_apps_only = TERMINAL_APPS_ONLY.load(std::sync::atomic::Ordering::Relaxed);
+    let profile_assignments_unavailable =
+        PROFILE_ASSIGNMENTS_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
     let terminal_paste = crate::paste::active_mode().as_str();
     let terminal_paste_destination = crate::paste::active_destination();
     let terminal_paste_shortcut = crate::paste::active_shortcut();
@@ -503,6 +531,12 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         paused,
         config_state,
     );
+    // Assignments before application scope: an unreadable assignment file
+    // pauses every application, which focusing another one cannot repair.
+    let route_matching_unavailable_reason = effective_matching_reason(
+        route_matching_unavailable_reason,
+        profile_assignments_unavailable,
+    );
     let matching_unavailable_reason = matching_scope_unavailable_reason(
         route_matching_unavailable_reason,
         terminal_apps_only,
@@ -516,7 +550,7 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         window_process_name_available,
     ) = window_context_state();
     let mut body = format!(
-                "source={source}\nbackend={backend}\nroute_id={route_id}\nbackend_mode={backend_mode}\nstatus_schema={CONTROL_STATUS_SCHEMA}\ndaemon_commit={}\ndaemon_version={}\nstate={state}\nroute_available={route_available}\nmatching_available={matching_available}\nmatching_unavailable_reason={matching_unavailable_reason}\nbackend_policy_blocked={backend_policy_blocked}\npaused={}\nconfig={}\nconfig_active_path={}\nconfig_state={}\nconfig_generation={}\nconfig_loaded_at_unix={}\nconfig_last_successful_reload_unix={}\nconfig_enabled_expansions={}\nconfig_disabled_expansions={}\nconfig_generate_only_expansions={}\nconfig_last_reload_failure={}\nconfig_validation_error_count={}\nconfig_validation_errors={}\nconfig_watcher={config_watcher}\ncapture_sensitive_focus={}\ncapture_exclusive={}\ncapture_reliable_key_state={}\ncapture_key_passthrough={}\ncapture_composition_aware={}\ncapture_local_compose_aware={}\ncapture_layout_aware={}\ncapture_layout_state={capture_layout_state}\nwindow_tracker_connected={}\nwindow_tracker_state={}\nwindow_tracker_reconnect_attempts_total={}\nwindow_tracker_disconnects_total={}\nwindow_tracker_last_failure_reason={}\nwindow_tracker_last_connected_unix={}\nwindow_tracker_reconnect_backoff_ms={}\nwindow_tracker_identity_source={}\nwindow_process_identity_state={}\nwindow_identity_exact={}\ninject_atomic_replace={}\ninject_full_unicode={}\ninject_layout_checked_text={}\ninject_cursor_reposition={}\ninject_key_passthrough={}\ninject_insertion_mode={}\ninject_max_text_chars={}\ninject_expected_throughput_chars_per_sec={}\ncommand_worker_threads={}\nhotkey_worker_threads={}\ncommand_queue_depth={}\ncommand_in_flight={}\nexpansion_command_queue_depth={}\nexpansion_command_in_flight={}\nhotkey_queue_depth={}\nhotkey_in_flight={}\ncommand_queue_rejected_total={}\ncommand_timeout_total={}\ncommand_cancelled_total={}\ncommand_failure_total={}\ninjection_latency_sample_count={}\ninjection_latency_window_count={}\ninjection_latency_mean_us={}\ninjection_latency_p50_us={}\ninjection_latency_p95_us={}\ninjection_latency_p99_us={}\ninjection_latency_dropped_total={}\ninjection_latency_profile_dropped_total={}\ninjection_latency_profiles={}\nmatcher_latency_sample_count={}\nmatcher_latency_window_count={}\nmatcher_latency_dropped_total={}\nmatcher_latency_p50_us={}\nmatcher_latency_p95_us={}\nmatcher_latency_p99_us={}\nusage_flush_max_duration_us={}\nusage_flushes_total={}\nusage_serialized_bytes_total={}\nusage_directory_sync_failures_total={}\nusage_flush_failures_total={}\nusage_worker_failures_total={}\nusage_queue_rejected_total={}\nusage_events_recorded_total={}\nusage_events_persisted_total={}\nusage_events_dropped_total={}\nclipboard_worker_threads={}\nclipboard_reads_in_flight={}\nclipboard_reads_total={}\nclipboard_read_failures_total={}\nclipboard_deadline_misses_total={}\nclipboard_read_max_duration_us={}\noutput_health={}\noutput_uncertain_total={}\noutput_partial_total={}\npartial_write_total={}\noutput_retiring_workers={}\noutput_stalled_ms={}\nbackend_shutdown_workers_active={}\nbackend_shutdown_workers_started_total={}\nbackend_shutdown_workers_acknowledged_total={}\nbackend_shutdown_workers_timed_out_total={}\nbackend_shutdown_workers_failed_total={}\ninsertion_assurance={}\nreplacement_assurance={}\ncompatibility_mode={}\nfocus_assurance={}\noutput_refused_total={}\noutput_last_refusal={}\noutput_unsupported_total={}\noutput_last_unsupported={}\nrecent_expansion_failures={}\nrecent_expansion_outcomes={}\nsuppressed_expansions_total={}\noutput_reconnect_total={}\ninput_reconnect_total={}\ninput_connection_failures_total={}\noutput_connection_failures_total={}\ninput_overflow_total={}\nevdev_quarantined_events_total={}\nevdev_keyboard_access={}\ninput_method_boundary_discarded_key_presses_total={}\ncontrol_rejected_total={}\nmemory_rss_kib={}\nmemory_high_water_kib={}\ncommand_containment={}\ncommand_containment_mode={}\ncommand_containment_self_test={}\ncommand_cleanup_pending_jobs={}\ncommand_cleanup_failed_attempts={}\ncommand_cleanup_degraded={}\nconnect_workers_active={}\nconnect_workers_started_total={}\nconnect_workers_completed_total={}\nconnect_workers_cancelled_total={}\nconnect_workers_rejected_total={}\nsandbox_security={sandbox_security}\nterminal_apps_only={terminal_apps_only}\ncapture_app_scope_state={capture_app_scope_state}\nraw_capture_fallback_enabled={raw_capture_fallback_enabled}\nraw_capture_app_count={raw_capture_app_count}\ninput_events_total={}\nevdev_raw_key_events_total={}\nevdev_layout_unavailable_key_events_total={}\nevdev_stale_key_events_total={}\nmatcher_evaluations_total={}\nmatches_found_total={}\nexpansion_attempts_total={}\nexpansion_output_acknowledgements_total={}\nexpansions_rejected_total={}\ndiagnostic_events_dropped_total={}\ninput_connection_state={}\noutput_connection_state={}\ninput_last_connected_unix={}\noutput_last_connected_unix={}\ninput_last_disconnect_reason={}\noutput_last_disconnect_reason={}\ninput_reconnect_attempts={}\noutput_reconnect_attempts={}\ninput_reconnect_backoff_ms={}\noutput_reconnect_backoff_ms={}\nlast_output_acknowledged_unix={}\noutput_queue_latency_sample_count={}\noutput_queue_latency_window_count={}\noutput_queue_latency_p50_us={}\noutput_queue_latency_p95_us={}\noutput_queue_latency_p99_us={}\noutput_queue_latency_dropped_total={}\nterminal_paste={terminal_paste}\nterminal_paste_total={terminal_paste_total}\nterminal_paste_fallbacks_total={terminal_paste_fallbacks_total}\nterminal_paste_unread_total={terminal_paste_unread_total}\nterminal_paste_last_failure={terminal_paste_last_failure}\nrecovery_withdrawals_unconfirmed={recovery_withdrawals_unconfirmed}\nrecovery_withdrawals_untracked_total={recovery_withdrawals_untracked_total}\nrecovery_withdrawals_tracking={recovery_withdrawals_tracking}",
+                "source={source}\nbackend={backend}\nroute_id={route_id}\nbackend_mode={backend_mode}\nstatus_schema={CONTROL_STATUS_SCHEMA}\ndaemon_commit={}\ndaemon_version={}\nstate={state}\nroute_available={route_available}\nmatching_available={matching_available}\nmatching_unavailable_reason={matching_unavailable_reason}\nbackend_policy_blocked={backend_policy_blocked}\npaused={}\nconfig={}\nconfig_active_path={}\nconfig_state={}\nconfig_generation={}\nconfig_loaded_at_unix={}\nconfig_last_successful_reload_unix={}\nconfig_enabled_expansions={}\nconfig_disabled_expansions={}\nconfig_generate_only_expansions={}\nconfig_last_reload_failure={}\nconfig_validation_error_count={}\nconfig_validation_errors={}\nconfig_watcher={config_watcher}\ncapture_sensitive_focus={}\ncapture_exclusive={}\ncapture_reliable_key_state={}\ncapture_key_passthrough={}\ncapture_composition_aware={}\ncapture_local_compose_aware={}\ncapture_layout_aware={}\ncapture_layout_state={capture_layout_state}\nwindow_tracker_connected={}\nwindow_tracker_state={}\nwindow_tracker_reconnect_attempts_total={}\nwindow_tracker_disconnects_total={}\nwindow_tracker_last_failure_reason={}\nwindow_tracker_last_connected_unix={}\nwindow_tracker_reconnect_backoff_ms={}\nwindow_tracker_identity_source={}\nwindow_process_identity_state={}\nwindow_identity_exact={}\ninject_atomic_replace={}\ninject_full_unicode={}\ninject_layout_checked_text={}\ninject_cursor_reposition={}\ninject_key_passthrough={}\ninject_insertion_mode={}\ninject_max_text_chars={}\ninject_expected_throughput_chars_per_sec={}\ncommand_worker_threads={}\nhotkey_worker_threads={}\ncommand_queue_depth={}\ncommand_in_flight={}\nexpansion_command_queue_depth={}\nexpansion_command_in_flight={}\nhotkey_queue_depth={}\nhotkey_in_flight={}\ncommand_queue_rejected_total={}\ncommand_timeout_total={}\ncommand_cancelled_total={}\ncommand_failure_total={}\ninjection_latency_sample_count={}\ninjection_latency_window_count={}\ninjection_latency_mean_us={}\ninjection_latency_p50_us={}\ninjection_latency_p95_us={}\ninjection_latency_p99_us={}\ninjection_latency_dropped_total={}\ninjection_latency_profile_dropped_total={}\ninjection_latency_profiles={}\nmatcher_latency_sample_count={}\nmatcher_latency_window_count={}\nmatcher_latency_dropped_total={}\nmatcher_latency_p50_us={}\nmatcher_latency_p95_us={}\nmatcher_latency_p99_us={}\nusage_flush_max_duration_us={}\nusage_flushes_total={}\nusage_serialized_bytes_total={}\nusage_directory_sync_failures_total={}\nusage_flush_failures_total={}\nusage_worker_failures_total={}\nusage_queue_rejected_total={}\nusage_events_recorded_total={}\nusage_events_persisted_total={}\nusage_events_dropped_total={}\nclipboard_worker_threads={}\nclipboard_reads_in_flight={}\nclipboard_reads_total={}\nclipboard_read_failures_total={}\nclipboard_deadline_misses_total={}\nclipboard_read_max_duration_us={}\noutput_health={}\noutput_uncertain_total={}\noutput_partial_total={}\npartial_write_total={}\noutput_retiring_workers={}\noutput_stalled_ms={}\nbackend_shutdown_workers_active={}\nbackend_shutdown_workers_started_total={}\nbackend_shutdown_workers_acknowledged_total={}\nbackend_shutdown_workers_timed_out_total={}\nbackend_shutdown_workers_failed_total={}\ninsertion_assurance={}\nreplacement_assurance={}\ncompatibility_mode={}\nfocus_assurance={}\noutput_refused_total={}\noutput_last_refusal={}\noutput_unsupported_total={}\noutput_last_unsupported={}\nrecent_expansion_failures={}\nrecent_expansion_outcomes={}\nsuppressed_expansions_total={}\noutput_reconnect_total={}\ninput_reconnect_total={}\ninput_connection_failures_total={}\noutput_connection_failures_total={}\ninput_overflow_total={}\nevdev_quarantined_events_total={}\nevdev_keyboard_access={}\ninput_method_boundary_discarded_key_presses_total={}\ncontrol_rejected_total={}\nmemory_rss_kib={}\nmemory_high_water_kib={}\ncommand_containment={}\ncommand_containment_mode={}\ncommand_containment_self_test={}\ncommand_cleanup_pending_jobs={}\ncommand_cleanup_failed_attempts={}\ncommand_cleanup_degraded={}\nconnect_workers_active={}\nconnect_workers_started_total={}\nconnect_workers_completed_total={}\nconnect_workers_cancelled_total={}\nconnect_workers_rejected_total={}\nsandbox_security={sandbox_security}\nterminal_apps_only={terminal_apps_only}\nprofile_assignments_unavailable={profile_assignments_unavailable}\ncapture_app_scope_state={capture_app_scope_state}\nraw_capture_fallback_enabled={raw_capture_fallback_enabled}\nraw_capture_app_count={raw_capture_app_count}\ninput_events_total={}\nevdev_raw_key_events_total={}\nevdev_layout_unavailable_key_events_total={}\nevdev_stale_key_events_total={}\nmatcher_evaluations_total={}\nmatches_found_total={}\nexpansion_attempts_total={}\nexpansion_output_acknowledgements_total={}\nexpansions_rejected_total={}\ndiagnostic_events_dropped_total={}\ninput_connection_state={}\noutput_connection_state={}\ninput_last_connected_unix={}\noutput_last_connected_unix={}\ninput_last_disconnect_reason={}\noutput_last_disconnect_reason={}\ninput_reconnect_attempts={}\noutput_reconnect_attempts={}\ninput_reconnect_backoff_ms={}\noutput_reconnect_backoff_ms={}\nlast_output_acknowledged_unix={}\noutput_queue_latency_sample_count={}\noutput_queue_latency_window_count={}\noutput_queue_latency_p50_us={}\noutput_queue_latency_p95_us={}\noutput_queue_latency_p99_us={}\noutput_queue_latency_dropped_total={}\nterminal_paste={terminal_paste}\nterminal_paste_total={terminal_paste_total}\nterminal_paste_fallbacks_total={terminal_paste_fallbacks_total}\nterminal_paste_unread_total={terminal_paste_unread_total}\nterminal_paste_last_failure={terminal_paste_last_failure}\nrecovery_withdrawals_unconfirmed={recovery_withdrawals_unconfirmed}\nrecovery_withdrawals_untracked_total={recovery_withdrawals_untracked_total}\nrecovery_withdrawals_tracking={recovery_withdrawals_tracking}",
         build_info::COMMIT,
         build_info::VERSION,
         paused,
@@ -1049,5 +1083,23 @@ mod matching_reason_tests {
             capture_app_scope_state(true, true, false),
             "outside_allowlist"
         );
+    }
+
+    #[test]
+    fn unreadable_assignments_make_matching_unavailable_with_their_own_reason() {
+        use super::effective_matching_reason as effective;
+        assert_eq!(effective("none", true), "profile_assignments_unavailable");
+        assert_eq!(effective("none", false), "none");
+        for explains_more in ["paused", "configuration_unhealthy", "capture_disconnected"] {
+            assert_eq!(effective(explains_more, true), explains_more);
+        }
+        // Application scope cannot hide it: focusing another application
+        // does not repair the assignment file.
+        for scope in ["unknown", "outside_allowlist"] {
+            assert_eq!(
+                super::matching_scope_unavailable_reason(effective("none", true), true, scope),
+                "profile_assignments_unavailable"
+            );
+        }
     }
 }

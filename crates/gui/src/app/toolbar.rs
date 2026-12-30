@@ -884,6 +884,7 @@ impl GuiApp {
                 | P::TerminalRouteNoInput
                 | P::ApplicationOutsideScope
                 | P::ApplicationIdentityUnavailable => (S::Limited, palette.warning),
+                P::ProfileAssignmentsUnavailable => (S::Paused, palette.warning),
                 P::ApplicationDeliveryUnverified
                 | P::IbusInputNotObserved
                 | P::FieldTextMismatch

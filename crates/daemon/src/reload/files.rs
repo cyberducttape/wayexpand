@@ -145,6 +145,10 @@ pub(super) struct ConfigWatcher {
     /// but only the old directory was watched.
     pub(super) config_path: PathBuf,
     pub(super) resolved_parent: Option<PathBuf>,
+    /// The primary library a served profile inherits from, and the
+    /// directory it resolved to, likewise.
+    pub(super) primary_path: Option<PathBuf>,
+    pub(super) resolved_primary_parent: Option<PathBuf>,
 }
 
 impl ConfigWatcher {
@@ -155,6 +159,8 @@ impl ConfigWatcher {
     /// the integrity poll.
     pub(super) fn layout_changed(&self) -> bool {
         resolved_parent(&self.config_path) != self.resolved_parent
+            || self.primary_path.as_deref().and_then(resolved_parent)
+                != self.resolved_primary_parent
             || self
                 .fleet_directories
                 .iter()
@@ -181,6 +187,7 @@ pub(super) fn directory_identity(path: &Path) -> Option<(u64, u64)> {
 
 pub(super) fn start_config_watcher(
     path: &Path,
+    inherit_from: Option<&Path>,
     fleet: bool,
     dirty: Arc<AtomicBool>,
 ) -> Option<ConfigWatcher> {
@@ -208,6 +215,26 @@ pub(super) fn start_config_watcher(
             watched_paths.insert(parent.to_path_buf());
         }
         filter.files.push(resolved);
+    }
+    // WX-1229D-04: a served profile inherits the installation settings of
+    // the primary library, so an edit there (or to the file it resolves to)
+    // must rebuild the profile too, without waiting for `reload`.
+    let resolved_primary_directory = inherit_from.and_then(resolved_parent);
+    if let Some(primary) = inherit_from {
+        filter.files.push(primary.to_path_buf());
+        let primary_parent = primary
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        filter.trees.push(primary_parent.join("snippets.d"));
+        watched_paths.insert(primary_parent);
+        if let Ok(resolved) = fs::canonicalize(primary) {
+            if let Some(parent) = resolved.parent() {
+                filter.trees.push(parent.join("snippets.d"));
+                watched_paths.insert(parent.to_path_buf());
+            }
+            filter.files.push(resolved);
+        }
     }
     let fleet_directories = if fleet {
         FleetConfig::standard_source_directories()
@@ -267,5 +294,7 @@ pub(super) fn start_config_watcher(
         fleet_directories: fleet_identities,
         config_path: path.to_path_buf(),
         resolved_parent: resolved_directory,
+        primary_path: inherit_from.map(Path::to_path_buf),
+        resolved_primary_parent: resolved_primary_directory,
     })
 }

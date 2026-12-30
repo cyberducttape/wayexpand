@@ -961,19 +961,30 @@ mod tests {
         });
 
         let mut refreshed = false;
+        let mut disconnected_after_refresh = false;
         while let Ok(snapshot) = receiver.recv_timeout(Duration::from_secs(2)) {
-            if snapshot
+            let app = snapshot
                 .as_ref()
-                .and_then(|context| context.app_id.as_deref())
-                == Some("fresh.app")
-            {
+                .and_then(|context| context.app_id.as_deref());
+            if app == Some("fresh.app") {
                 refreshed = true;
+            } else if refreshed && snapshot.is_none() {
+                // The second disconnect clears the window after counting
+                // itself. The sender stores the window before waking the
+                // receiver, so `fresh.app` can be read (and the receiver
+                // dropped) before its own send returns; dropping only now
+                // keeps that send, and the disconnect after it, from failing.
+                disconnected_after_refresh = true;
                 break;
             }
         }
         drop(receiver);
         supervisor.join().unwrap();
         assert!(refreshed, "reconnected tracker must publish a fresh window");
+        assert!(
+            disconnected_after_refresh,
+            "the second disconnect was not published"
+        );
         let snapshot = diagnostics.snapshot();
         assert_eq!(snapshot.state, "stopped");
         assert_eq!(snapshot.reconnect_attempts_total, 2);

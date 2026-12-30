@@ -1438,6 +1438,7 @@ mod tests {
                 status_publisher: StatusPublisher::default(),
                 focus_state: FocusState::new(None),
                 profile_assignments: wayexpand_core::ProfileAssignments::default(),
+                profile_assignments_unavailable: false,
                 profile_switch_pending: false,
                 connection_state: "connected",
                 paused: false,
@@ -2669,5 +2670,52 @@ mod tests {
         harness.daemon.update_profile_for_focus().unwrap();
         assert!(!harness.daemon.profile_switch_pending);
         assert!(!harness.daemon.config.engine.is_user_paused());
+    }
+
+    /// WX-1229C-06: unreadable assignments no longer stop the daemon. It
+    /// pauses every application (a known one too) until a reload reads a
+    /// valid file, then resumes.
+    #[test]
+    fn unreadable_assignments_pause_every_application_until_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut harness = Harness::new(false);
+        harness.daemon.profile_assignments_unavailable = true;
+        harness
+            .daemon
+            .config
+            .engine
+            .process(InputEvent::WindowChanged(Some(WindowContext {
+                app_id: Some("org.example.personal".into()),
+                title: None,
+                instance_id: Some("w1".into()),
+            })));
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(harness.daemon.profile_switch_pending);
+        assert!(harness.daemon.config.engine.is_user_paused());
+
+        // Still broken: a reload keeps the pause.
+        let profiles = wayexpand_core::profile_root(&harness.daemon.path);
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let map = profiles.join("applications.toml");
+        std::fs::write(&map, "[applications\nbroken").unwrap();
+        std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
+        harness.daemon.reload_profile_assignments();
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(harness.daemon.profile_assignments_unavailable);
+        assert!(harness.daemon.config.engine.is_user_paused());
+
+        // Repaired by hand, then reloaded: matching resumes.
+        std::fs::write(&map, "[applications]\n").unwrap();
+        harness.daemon.reload_profile_assignments();
+        harness.daemon.update_profile_for_focus().unwrap();
+        assert!(!harness.daemon.profile_assignments_unavailable);
+        assert!(!harness.daemon.profile_switch_pending);
+        assert!(!harness.daemon.config.engine.is_user_paused());
+        // A later breakage keeps the last valid assignments.
+        std::fs::write(&map, "[applications\nbroken").unwrap();
+        harness.daemon.reload_profile_assignments();
+        assert!(!harness.daemon.profile_assignments_unavailable);
+        let _ = std::fs::remove_dir_all(&profiles);
     }
 }
