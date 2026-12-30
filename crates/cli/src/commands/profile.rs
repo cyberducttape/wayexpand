@@ -428,8 +428,14 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
             let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
                 .map_err(|error| config_error(error.safe_summary()))?;
             println!("Moved the assignment file to {}.", backup.display());
-            if let Some(name) = repair_reserved_active_marker(&path.with_file_name("active"))? {
-                reserved_marker_note(&name);
+            // The assignment file is already moved: a marker that cannot be
+            // read must not stop the reload below, or matching stays paused.
+            match repair_reserved_active_marker(&path.with_file_name("active")) {
+                Ok(Some(name)) => reserved_marker_note(&name),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("warning: the active-profile marker was not checked: {error}")
+                }
             }
             // An older version let `profile create applications` write a
             // snippet library here; its snippets are kept in the backup.

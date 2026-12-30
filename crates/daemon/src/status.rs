@@ -63,15 +63,16 @@ fn matching_scope_unavailable_reason(
 /// WX-1229D-06: an unreadable assignment file pauses every application (see
 /// `focus.rs`), so the one effective answer says so, unless a reason that
 /// explains more (the user's pause, a configuration failure, a route fault)
-/// already applies.
+/// already applies. It is applied before application scope, which it
+/// outranks.
 fn effective_matching_reason(
-    scope_reason: &'static str,
+    route_reason: &'static str,
     profile_assignments_unavailable: bool,
 ) -> &'static str {
-    if profile_assignments_unavailable && scope_reason == "none" {
+    if profile_assignments_unavailable && route_reason == "none" {
         "profile_assignments_unavailable"
     } else {
-        scope_reason
+        route_reason
     }
 }
 
@@ -530,13 +531,17 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         paused,
         config_state,
     );
+    // Assignments before application scope: an unreadable assignment file
+    // pauses every application, which focusing another one cannot repair.
+    let route_matching_unavailable_reason = effective_matching_reason(
+        route_matching_unavailable_reason,
+        profile_assignments_unavailable,
+    );
     let matching_unavailable_reason = matching_scope_unavailable_reason(
         route_matching_unavailable_reason,
         terminal_apps_only,
         capture_app_scope_state,
     );
-    let matching_unavailable_reason =
-        effective_matching_reason(matching_unavailable_reason, profile_assignments_unavailable);
     let matching_available = matching_unavailable_reason == "none";
     let (
         window_context_available,
@@ -1087,6 +1092,14 @@ mod matching_reason_tests {
         assert_eq!(effective("none", false), "none");
         for explains_more in ["paused", "configuration_unhealthy", "capture_disconnected"] {
             assert_eq!(effective(explains_more, true), explains_more);
+        }
+        // Application scope cannot hide it: focusing another application
+        // does not repair the assignment file.
+        for scope in ["unknown", "outside_allowlist"] {
+            assert_eq!(
+                super::matching_scope_unavailable_reason(effective("none", true), true, scope),
+                "profile_assignments_unavailable"
+            );
         }
     }
 }

@@ -1419,13 +1419,13 @@ impl Strings {
                 "Siapkan rute input melalui penyiapan terpandu. Quick Picker tetap tersedia untuk salin dan tempel."
             }
             (Problem::ProfileAssignmentsUnavailable, En) => {
-                "Run `wayexpand profile reset-assignments` in a terminal. It explains the problem, names a permission repair, or moves the file aside and keeps it. Then check again."
+                "Run `wayexpand profile reset-assignments` in a terminal (add the library's path if the service uses a custom one). It explains the problem, names a permission repair, or moves the file aside and keeps it. After a permission repair, a manual fix or with a custom library, run `wayexpand reload` with the service's `WAYEXPAND_CONFIG` and `WAYEXPAND_SOCKET`. Then check again."
             }
             (Problem::ProfileAssignmentsUnavailable, De) => {
-                "Führen Sie `wayexpand profile reset-assignments` in einem Terminal aus. Es erklärt das Problem, nennt eine Rechtekorrektur oder legt die Datei beiseite und behält sie. Prüfen Sie dann erneut."
+                "Führen Sie `wayexpand profile reset-assignments` in einem Terminal aus (mit dem Pfad der Bibliothek, wenn der Dienst eine eigene nutzt). Es erklärt das Problem, nennt eine Rechtekorrektur oder legt die Datei beiseite und behält sie. Nach einer Rechtekorrektur, einer Korrektur von Hand oder mit eigener Bibliothek führen Sie `wayexpand reload` mit `WAYEXPAND_CONFIG` und `WAYEXPAND_SOCKET` des Dienstes aus. Prüfen Sie dann erneut."
             }
             (Problem::ProfileAssignmentsUnavailable, Id) => {
-                "Jalankan `wayexpand profile reset-assignments` di terminal. Perintah itu menjelaskan masalahnya, menyebut perbaikan izin, atau memindahkan berkas dan menyimpannya. Lalu periksa lagi."
+                "Jalankan `wayexpand profile reset-assignments` di terminal (tambahkan jalur pustaka jika layanan memakai pustaka khusus). Perintah itu menjelaskan masalahnya, menyebut perbaikan izin, atau memindahkan berkas dan menyimpannya. Setelah perbaikan izin, perbaikan manual, atau dengan pustaka khusus, jalankan `wayexpand reload` dengan `WAYEXPAND_CONFIG` dan `WAYEXPAND_SOCKET` milik layanan. Lalu periksa lagi."
             }
             (_, En) => {
                 "Follow the action shown here, then refresh this diagnosis. Quick Picker can copy a snippet for manual paste while expansion is unavailable."
