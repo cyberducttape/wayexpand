@@ -9,6 +9,22 @@ All notable changes to WayExpand are documented here.
   and the support bundle) includes the engine's profile state: counts,
   publication generation, and whether every field pauses because the
   assignment file is unavailable or the profile files keep changing.
+  A field the primary library served says so, while status from an engine
+  without profile support names no library; `--watch` notices an engine
+  restart instead of comparing the new engine's fields with the old one's.
+  The GUI's IBus diagnostics show the same profile or pause for each field,
+  including paused fields that have not counted a key.
+- An edit to an application profile of the default library is checked
+  against the shared snippet layers, as the default library is; it was
+  checked alone although the daemon and the IBus engine serve profiles with
+  those layers, so a save could make the profile fail to load and pause its
+  applications.
+- Finishing a GNOME IBus setup after the required logout keeps the
+  `--terminals` choice made before it; the finishing run (the GUI's Finish
+  setup or a bare `wayexpand setup`) used to drop it.
+- A failed IBus setup no longer restarts a terminal-scoped evdev service
+  without its scope while IBus stays selected, when the scope file could
+  not be restored.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after

@@ -824,6 +824,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     if install_system_integration && backend != "ibus" {
         usage_bail!("--install-system-integration applies only to the IBus backend");
     }
+    // A run finishing a GNOME setup paused for logout passes no flags (the
+    // GUI's Finish setup, or a bare `wayexpand setup`); it keeps the
+    // `--terminals` choice the pause recorded. Decided once, so the plan
+    // shown and approved below is the plan that runs.
+    let terminals_replayed = !terminals
+        && backend == "ibus"
+        && resume_pending
+        && wayexpand_core::gnome_ibus_setup_resume_plan(&config_path)
+            .is_some_and(|plan| wayexpand_core::gnome_setup_plan_terminals(&plan));
+    let terminals = backend == "ibus" && (terminals || terminals_replayed);
     println!("\nSetup plan (read-only):");
     if let Some(blocker) = &gnome_shell_blocker {
         println!("GNOME setup requirement: {blocker}");
@@ -865,6 +875,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 }
                 if !accept_non_atomic_replacement {
                     println!("  Safety: automatic typing stays off until you accept the replacement risk. Quick Picker remains available to copy and paste snippets.");
+                }
+                if terminals {
+                    println!(
+                        "  Terminals: expand in terminals through IBus{}.",
+                        if terminals_replayed {
+                            " (chosen before the logout)"
+                        } else {
+                            ""
+                        }
+                    );
                 }
             }
             "input-method" => {
@@ -954,8 +974,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             assume_yes,
             accept_non_atomic_replacement,
             // Beside IBus, terminals expand through IBus itself (terminal
-            // preedit); no second capture route is set up.
-            terminals: backend == "ibus" && terminals,
+            // preedit); no second capture route is set up. Includes a
+            // choice replayed from a paused setup (decided above).
+            terminals,
             evdev_apps: backend == "evdev" && evdev_apps_requested,
             real_insertion_verified: false,
             verify_insertion,
