@@ -205,16 +205,25 @@ pub fn await_engine_pause(operation: &ExpansionPauseState, timeout: Duration) ->
     }
 }
 
-/// The pause the running IBus engine applies, for front ends that cannot
-/// ask the daemon; `None` unless exactly one engine serves this route and
-/// the status is its own (the same evidence a pause confirmation needs,
-/// WX-1230B-03).
+/// The pause in effect through the running IBus engine, for front ends
+/// that cannot ask the daemon; `None` unless exactly one engine serves this
+/// route, the status is its own (the same evidence a pause confirmation
+/// needs, WX-1230B-03), and what it applies agrees with what is recorded:
+/// a pending pause or resume is unknown, never shown as done (WX-1230B-08).
 pub fn engine_paused() -> Option<bool> {
     let reading = crate::telemetry::read_status()?;
     let single = matches!(engine_processes().as_deref(), Ok([pid]) if *pid == reading.status.pid);
-    (reading.live && single)
-        .then_some(reading.status.expansion_paused)
-        .flatten()
+    if !(reading.live && single) {
+        return None;
+    }
+    match current_pause_agreement(
+        reading.status.expansion_paused,
+        reading.status.expansion_pause_operation.as_deref(),
+    ) {
+        PauseAgreement::Paused => Some(true),
+        PauseAgreement::Running => Some(false),
+        _ => None,
+    }
 }
 
 /// The user's pause as asked for and as the IBus engine applies it, in one
