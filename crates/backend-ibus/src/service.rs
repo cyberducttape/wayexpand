@@ -3392,6 +3392,96 @@ replacement = "signature"
         assert_eq!(harness.commits(Duration::from_millis(500)), ["o", "k"]);
     }
 
+    /// WX-1229D-08: the generation admission order, driven step by step.
+    /// A key is admitted under the library `apply` chose; a profile
+    /// publication that lands while its command runs decides the result:
+    /// a publication that changes this context's library (or makes its
+    /// profile unavailable) retires it, and one that reuses the same
+    /// library (unchanged sources) lets it through. `publish` swaps the
+    /// libraries slot exactly as the loader does.
+    fn publish_while_a_command_runs(
+        name: &str,
+        publish: impl FnOnce(&Harness),
+    ) -> (Harness, BrokerFixture) {
+        let broker = BrokerFixture::start(name, "from-broker", Duration::from_millis(300));
+        let harness = Harness::start(BROKER_CONFIG);
+        *harness.gnome_focus.lock().unwrap() = Some(WindowContext {
+            app_id: Some("org.example.work".into()),
+            title: None,
+            instance_id: Some("w1".into()),
+        });
+        harness.focus_text_field();
+        harness.type_trigger();
+        broker.wait_for_request();
+        publish(&harness);
+        (harness, broker)
+    }
+
+    fn next_generation(
+        harness: &Harness,
+        assignments: &[(&str, &str)],
+        libraries: &[(&str, Option<Arc<ValidatedConfig>>)],
+    ) {
+        let mut slot = harness.profiles.libraries.lock().unwrap();
+        let mut next = crate::profiles::ProfileLibraries::for_tests(assignments, libraries);
+        next.generation = slot.generation + 1;
+        *slot = Arc::new(next);
+    }
+
+    #[test]
+    fn a_publication_that_changes_the_library_retires_a_pending_result() {
+        let (harness, mut broker) = publish_while_a_command_runs("republished", |harness| {
+            let work: Config = toml::from_str(
+                "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+                 [[expansion]]\ntrigger = ';w'\nreplacement = 'Work'\n",
+            )
+            .unwrap();
+            let work = validate_config_for_policy(&work, &OrganizationPolicy::default()).unwrap();
+            next_generation(
+                harness,
+                &[("org.example.work", "work")],
+                &[("work", Some(work))],
+            );
+        });
+        broker.answered();
+        assert_eq!(harness.commits(Duration::from_millis(600)), ["o", "k"]);
+    }
+
+    #[test]
+    fn a_profile_that_becomes_unavailable_retires_a_pending_result() {
+        let (harness, mut broker) = publish_while_a_command_runs("unavailable", |harness| {
+            next_generation(harness, &[("org.example.work", "work")], &[("work", None)]);
+        });
+        broker.answered();
+        assert_eq!(harness.commits(Duration::from_millis(600)), ["o", "k"]);
+        let instances = harness.instances.lock().unwrap();
+        let adapter = instances[&harness.engine].adapter.lock().unwrap();
+        assert_eq!(
+            adapter.profile_pause(),
+            Some(crate::ProfilePause::ProfileUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_publication_that_reuses_the_library_keeps_a_pending_result() {
+        // A new generation in which this application still gets the same
+        // (primary) library: its admission is unaffected.
+        let (harness, mut broker) = publish_while_a_command_runs("reused", |harness| {
+            next_generation(
+                harness,
+                &[("org.example.other", "other")],
+                &[("other", None)],
+            );
+        });
+        assert_eq!(broker.answered(), "status");
+        let commits = harness.commits_through("from-broker", Duration::from_secs(35));
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("from-broker"),
+            "{commits:?}"
+        );
+    }
+
     #[test]
     fn typing_before_completion_discards_the_stale_result() {
         let mut broker =
