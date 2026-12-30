@@ -14,6 +14,12 @@ All notable changes to WayExpand are documented here.
   restart instead of comparing the new engine's fields with the old one's.
   The GUI's IBus diagnostics show the same profile or pause for each field,
   including paused fields that have not counted a key.
+- Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
+  (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
+  program off from the bus, exhaust its memory, or panic it). The
+  RUSTSEC-2026-0724 exception is dropped from deny.toml now that the
+  advisory's patched ranges (`^5.19.1` and `>= 6.9.0`) cover both zbus
+  versions in use.
 - An edit to an application profile of the default library is checked
   against the shared snippet layers, as the default library is; it was
   checked alone although the daemon and the IBus engine serve profiles with
