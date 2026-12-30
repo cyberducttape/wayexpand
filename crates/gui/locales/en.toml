@@ -128,6 +128,10 @@ cursor_placement = "Cursor placement: character {position}"
 template_error = "Template error: {error}"
 ibus_route_not_ready = "Not ready — fix this first: {failed_check}"
 ibus_field_counts = "{keys} keys · {output_emissions} output emission(s), unverified"
+ibus_field_profile = "Profile: {name}"
+ibus_field_primary_library = "Primary library"
+ibus_field_paused_unknown_application = "Paused: the application was not identified, so no profile can be chosen"
+ibus_field_paused_profile_unavailable = "Paused: the application's profile is unavailable"
 
 [diagnostics_ui]
 dg_in_inspect_the_field_where_you = "In {}, inspect the field where you attempted to type {}. Do not type the trigger again."
@@ -404,6 +408,7 @@ save_continue = "Save and continue"
 discard = "Discard"
 delete_button = "Delete snippet"
 profile_automatic_active = "Application-selected profile: {name}"
+profile_service_active = "Quick Picker and hotkey profile: {name}"
 
 [editor]
 trigger = "Trigger"
