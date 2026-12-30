@@ -3521,6 +3521,36 @@ replacement = "signature"
         assert_eq!(harness.commits(Duration::from_millis(500)), ["o", "k", "x"]);
     }
 
+    /// An adapter holding a completed `:ok` command result, in a text field
+    /// whose surrounding text confirms the trigger; not yet drained.
+    fn completed_broker_result(name: &str) -> IbusEngineAdapter {
+        let mut broker = BrokerFixture::start(name, "from-broker", Duration::from_millis(50));
+        let config: Config = toml::from_str(BROKER_CONFIG).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine_mut()
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        let (sender, completion) = mpsc::channel();
+        adapter.set_completion_notifier(Some(Arc::new(move || {
+            let _ = sender.send(());
+        })));
+        adapter.focus_in();
+        adapter.set_capabilities(crate::IBUS_CAP_SURROUNDING_TEXT);
+        adapter.set_content_type(0, 0);
+        for (key, before) in [(':', ""), ('o', ":"), ('k', ":o")] {
+            let cursor = before.chars().count() as u32;
+            adapter.set_surrounding_text(before, cursor, cursor);
+            adapter.process_key_event(key as u32, 0, 0);
+        }
+        adapter.set_surrounding_text(":ok", 3, 3);
+        broker.answered();
+        completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The result is complete; the fixture (which holds a process-wide
+        // guard) must go before the next one starts.
+        drop(broker);
+        adapter
+    }
+
     /// WX-1229D-08: the four things that can become of a completed command
     /// result, told apart. Each starts from the same completed `:ok` result
     /// in a field whose surrounding text confirms the trigger:
@@ -3535,33 +3565,7 @@ replacement = "signature"
     #[test]
     fn completed_results_fall_into_four_distinct_output_categories() {
         use crate::{IbusExpansionOutcome as Outcome, IbusReplacementState as State};
-        let completed = |name: &str| {
-            let mut broker = BrokerFixture::start(name, "from-broker", Duration::from_millis(50));
-            let config: Config = toml::from_str(BROKER_CONFIG).unwrap();
-            let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
-            adapter
-                .engine_mut()
-                .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
-            let (sender, completion) = mpsc::channel();
-            adapter.set_completion_notifier(Some(Arc::new(move || {
-                let _ = sender.send(());
-            })));
-            adapter.focus_in();
-            adapter.set_capabilities(crate::IBUS_CAP_SURROUNDING_TEXT);
-            adapter.set_content_type(0, 0);
-            for (key, before) in [(':', ""), ('o', ":"), ('k', ":o")] {
-                let cursor = before.chars().count() as u32;
-                adapter.set_surrounding_text(before, cursor, cursor);
-                adapter.process_key_event(key as u32, 0, 0);
-            }
-            adapter.set_surrounding_text(":ok", 3, 3);
-            broker.answered();
-            completion.recv_timeout(Duration::from_secs(5)).unwrap();
-            // The result is complete; the fixture (which holds a process-wide
-            // guard) must go before the next one starts.
-            drop(broker);
-            adapter
-        };
+        let completed = completed_broker_result;
         let drain = |adapter: &mut IbusEngineAdapter, fail: bool| {
             let mut emitted = Vec::new();
             let result = adapter.drain_completed_commands_with(|actions| {
@@ -3638,6 +3642,26 @@ replacement = "signature"
                 "{categories:?}"
             );
         }
+    }
+
+    /// WX-1229D-08: a safety setting changed while the command ran applies
+    /// to its result. Admission is checked again when the result is drained,
+    /// so turning replacement off refuses it, emits nothing, and leaves the
+    /// typed trigger in place.
+    #[test]
+    fn a_safety_setting_changed_during_a_command_refuses_its_result() {
+        let mut adapter = completed_broker_result("safety-changed");
+        adapter
+            .engine_mut()
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::Off);
+        let mut emitted = Vec::new();
+        let drained = adapter.drain_completed_commands_with(|actions| {
+            emitted.extend_from_slice(actions);
+            Ok::<(), &str>(())
+        });
+        assert_eq!(drained, Ok(0));
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert_eq!(adapter.last_expansion_outcome(), None);
     }
 
     #[test]
