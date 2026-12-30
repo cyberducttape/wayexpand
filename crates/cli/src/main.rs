@@ -296,9 +296,10 @@ static CURRENT_COMMAND: std::sync::OnceLock<&'static str> = std::sync::OnceLock:
 
 fn where_you_stand() -> String {
     let config_exists = default_config_path().exists();
-    let status = config_exists
-        .then(|| control_operation(wayexpand_core::DaemonOperation::Status).ok())
-        .flatten()
+    // Asked even without the default file: a daemon can serve a custom
+    // configuration, and a live answer outranks the missing file.
+    let status = control_operation(wayexpand_core::DaemonOperation::Status)
+        .ok()
         .and_then(|body| crate::doctor::status::status_as_json(&body).ok());
     let companion = status
         .as_ref()
@@ -318,10 +319,14 @@ pub(crate) fn where_you_stand_line(
             .and_then(|s| s.get(key))
             .and_then(serde_json::Value::as_bool)
     };
-    if !config_exists {
+    if status.is_none() && !config_exists {
         "WayExpand is not set up yet. Start here: wayexpand setup"
     } else if status.is_none() {
         "WayExpand is not running. To see what to do: wayexpand setup --check"
+    } else if ibus_companion && flag("paused") == Some(true) {
+        // On the IBus route the engine matches; this service's pause is
+        // not proof that typing stopped expanding.
+        "WayExpand's service is paused. Whether the IBus engine follows: wayexpand ibus status"
     } else if flag("paused") == Some(true) {
         "WayExpand is paused. To resume: wayexpand resume"
     } else if ibus_companion || flag("matching_available") == Some(true) {

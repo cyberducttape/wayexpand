@@ -73,6 +73,11 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
         out.push_str("WayExpand is running on the IBus route.\n");
         out.push_str("  Expanding: done by the WayExpand IBus input source; check it with `wayexpand ibus status`.\n");
         out.push_str("  This service: Quick Picker and hotkey output.\n");
+        if flag("paused") == Some(true) {
+            // The engine, not this service, matches: say what was paused
+            // and where the engine's own state is shown.
+            out.push_str("  Paused: this service is paused; `wayexpand ibus status` shows whether the IBus engine is paused too. `wayexpand resume` resumes.\n");
+        }
     } else {
         out.push_str(&format!(
             "WayExpand is {}.\n",
@@ -94,6 +99,10 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
                         "no way to type the replacement is connected",
                     "replacement_not_admitted" => "the safety setting refuses replacing text here",
                     "configuration_unhealthy" => "the snippet library did not load",
+                    "organization_policy_route_incompatible" =>
+                        "your organization's policy does not allow this typing route",
+                    "profile_assignments_unavailable" =>
+                        "the application profile assignment file cannot be read (run `wayexpand profile reset-assignments`)",
                     "application_scope_unknown" => "the focused application is not identified",
                     "application_scope_denied" =>
                         "the focused application is not in the allowed list",
@@ -118,7 +127,11 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
             .unwrap_or_default();
         let state = match text("config_state") {
             Some("ok") | None => String::new(),
-            Some(_) => " — last edit rejected; run `wayexpand validate`".to_owned(),
+            // A library switch (an application profile) or a reload is
+            // still being loaded; nothing is wrong with it yet.
+            Some("loading") => " — loading".to_owned(),
+            Some("reload-rejected") => " — last edit rejected; run `wayexpand validate`".to_owned(),
+            Some(other) => format!(" — {other}; run `wayexpand validate`"),
         };
         out.push_str(&format!("  Library: {config}{snippets}{state}\n"));
     }

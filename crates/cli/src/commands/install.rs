@@ -1304,6 +1304,23 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
         ))
     });
     let route_configured = activation_active || configured_backend == Some(setup_backend);
+    // WX-1229D-10: what persists on disk, independent of whether the
+    // service runs or the input source is selected right now.
+    let persistent = PersistentSetup {
+        services_enabled: {
+            let inventory = crate::services::ServiceInventory::probe();
+            crate::services::UserService::ALL
+                .iter()
+                .any(|service| inventory.state(*service).enabled)
+        },
+        awaiting_logout: wayexpand_core::gnome_ibus_setup_resume_pending(
+            &wayexpand_core::default_config_path(),
+        ),
+        ibus_registered: {
+            let readiness = ibus_report.readiness();
+            readiness.registered && readiness.component_installed
+        },
+    };
     let (next_action, next_action_reason) = setup_next_action(
         &integration,
         &operational,
@@ -1392,7 +1409,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
                 &next_action_reason,
                 ready,
                 activation_active,
-                route_configured
+                persistent.state(route_configured)
             )
         );
     } else {
@@ -1554,7 +1571,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     if !ready {
         if details || json {
             bail!("setup prerequisites are incomplete; see the failed checks")
-        } else if !route_configured {
+        } else if persistent.state(route_configured) == SetupState::NotSetUp {
             bail!("WayExpand is not set up yet; run the command shown above")
         } else {
             bail!("setup prerequisites are incomplete; run `wayexpand setup --check --details` for the failed check")
@@ -1563,21 +1580,63 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     Ok(())
 }
 
+/// Setup evidence that persists across logins, read without relying on a
+/// running service or the input source selected right now (WX-1229D-10).
+#[derive(Clone, Copy, Debug, Default)]
+struct PersistentSetup {
+    /// A WayExpand user service is enabled.
+    services_enabled: bool,
+    /// A GNOME IBus setup was applied and waits for the user to log out.
+    awaiting_logout: bool,
+    /// The WayExpand IBus engine is installed and registered with IBus
+    /// (selected or not).
+    ibus_registered: bool,
+}
+
+/// How far setup got, for the one-line summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupState {
+    /// Nothing WayExpand set up is present.
+    NotSetUp,
+    /// Applied; finishes after the user logs out and back in.
+    AwaitingLogout,
+    /// Set up before (an enabled service or the registered IBus engine),
+    /// but not active now: stopped, or another input source is selected.
+    ConfiguredInactive,
+    /// The live route is the configured one.
+    Configured,
+}
+
+impl PersistentSetup {
+    fn state(self, route_configured: bool) -> SetupState {
+        if self.awaiting_logout {
+            SetupState::AwaitingLogout
+        } else if route_configured {
+            SetupState::Configured
+        } else if self.services_enabled || self.ibus_registered {
+            SetupState::ConfiguredInactive
+        } else {
+            SetupState::NotSetUp
+        }
+    }
+}
+
 fn concise_setup_check(
     next_action: &str,
     reason: &str,
     ready: bool,
     running: bool,
-    configured: bool,
+    setup: SetupState,
 ) -> String {
-    let state = if ready && running {
-        "Set up and running — try a snippet to confirm"
-    } else if !configured && !running {
-        "Not set up yet — the command below does it"
-    } else if ready {
-        "Ready to configure"
-    } else {
-        "Needs attention"
+    let state = match setup {
+        _ if ready && running => "Set up and running — try a snippet to confirm",
+        SetupState::AwaitingLogout => "Set up — log out and back in to finish",
+        SetupState::NotSetUp if !running => "Not set up yet — the command below does it",
+        SetupState::ConfiguredInactive if !running => {
+            "Set up before, but not active now — the command below turns it back on"
+        }
+        _ if ready => "Ready to configure",
+        _ => "Needs attention",
     };
     format!(
         "WayExpand setup check\n\n{state}\nNext: {next_action}\n{}\n\nThis check did not insert text into an application.\nFor the full report, run `wayexpand setup --check --details` (or `--json`).\n",
@@ -1975,35 +2034,83 @@ mod tests {
 
     #[test]
     fn concise_setup_check_reports_one_action_and_keeps_runtime_test_separate() {
+        use super::SetupState::*;
         let check = super::concise_setup_check;
         let summary = check(
             "wayexpand upgrade --check",
             "The running daemon has a different build.",
             false,
             false,
-            true,
+            Configured,
         );
         assert!(check(
             "wayexpand debug --test ';;hello'",
             "running",
             true,
             true,
-            true
+            Configured
         )
         .contains("Set up and running"));
-        assert!(
-            check("wayexpand setup --apply", "not yet", true, false, true)
-                .contains("Ready to configure")
+        assert!(check(
+            "wayexpand setup --apply",
+            "not yet",
+            true,
+            false,
+            Configured
+        )
+        .contains("Ready to configure"));
+        assert!(check(
+            "wayexpand setup --apply",
+            "first run",
+            false,
+            false,
+            NotSetUp
+        )
+        .contains("Not set up yet"));
+        // WX-1229D-10: a route set up before is never "not set up".
+        let inactive = check(
+            "wayexpand setup --apply",
+            "stopped",
+            false,
+            false,
+            ConfiguredInactive,
         );
+        assert!(inactive.contains("not active now"), "{inactive}");
+        assert!(!inactive.contains("Not set up"));
         assert!(
-            check("wayexpand setup --apply", "first run", false, false, false)
-                .contains("Not set up yet")
+            check("wayexpand setup", "logout", false, false, AwaitingLogout)
+                .contains("log out and back in")
         );
         assert!(summary.contains("Needs attention"));
         assert!(summary.contains("Next: wayexpand upgrade --check"));
         assert!(summary.contains("did not insert text"));
         assert!(summary.contains("setup --check --details"));
         assert!(!summary.contains("Evidence: installed artifacts"));
+    }
+
+    /// WX-1229D-10: persistent evidence decides whether setup happened; an
+    /// unselected IBus input source or a stopped service is not "missing".
+    #[test]
+    fn persistent_evidence_distinguishes_inactive_from_missing() {
+        use super::{PersistentSetup, SetupState};
+        let none = PersistentSetup::default();
+        assert_eq!(none.state(false), SetupState::NotSetUp);
+        assert_eq!(none.state(true), SetupState::Configured);
+        let registered = PersistentSetup {
+            ibus_registered: true,
+            ..none
+        };
+        assert_eq!(registered.state(false), SetupState::ConfiguredInactive);
+        let enabled = PersistentSetup {
+            services_enabled: true,
+            ..none
+        };
+        assert_eq!(enabled.state(false), SetupState::ConfiguredInactive);
+        let waiting = PersistentSetup {
+            awaiting_logout: true,
+            ..none
+        };
+        assert_eq!(waiting.state(true), SetupState::AwaitingLogout);
     }
 
     use super::*;

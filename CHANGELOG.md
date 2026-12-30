@@ -4,6 +4,19 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --check` tells a route that was set up before but is not
+  active now (a stopped service, another input source selected) or that
+  waits for a logout from one never set up, using enabled services, the
+  registered IBus engine and the logout continuation rather than only the
+  running service. With IBus as the route, `wayexpand debug` reports a
+  refused replacement consent and the engine's unreadable profile
+  assignments as errors. `wayexpand status` explains an organization-policy
+  refusal and shows a library still loading as loading, not as a rejected
+  edit; the bare `wayexpand` line asks the running service even without the
+  default configuration and, on the IBus route, does not present the
+  service's pause as the engine's. `wayexpand why -- '-sig'` checks a trigger
+  that starts with a dash; a trigger check has no `--json` form, and the
+  help says the check shows the trigger given (WX-1229D-10..12).
 - First setup and troubleshooting are simpler:
   - `wayexpand debug` no longer reports "the active capture route cannot
     currently match text" on the IBus route, where the running service

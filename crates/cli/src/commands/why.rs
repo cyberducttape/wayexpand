@@ -19,7 +19,7 @@ use super::Args;
 use crate::errors::{classified_error, CliErrorKind};
 use crate::*;
 
-const USAGE: &str = "usage: wayexpand why [TRIGGER] [--json]";
+const USAGE: &str = "usage: wayexpand why [--json]\n       wayexpand why [--] TRIGGER   (`--` before a trigger that starts with `-`)";
 
 /// The keyboard-route half: a capturing daemon and what its status says.
 struct DaemonRoute {
@@ -185,16 +185,27 @@ fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn why_command(args: Args) -> Result<()> {
-    let mut rest: Vec<String> = args.collect();
-    let json = take_json_flag(&mut rest);
-    // `wayexpand why ';sig'`: the trigger that did not expand, checked in
-    // the same run instead of a second `explain` command.
-    let trigger = match rest.as_slice() {
-        [] => None,
-        [trigger] if !json && !trigger.starts_with('-') => Some(trigger.clone()),
+/// `why [--json]` or `why [--] TRIGGER`: the trigger is checked in the same
+/// run instead of a second `explain` command. `--` lets a trigger start
+/// with `-`; a trigger check prints text, so it has no JSON form.
+pub(crate) fn parse_why_args(args: Vec<String>) -> Result<(bool, Option<String>)> {
+    let mut options = args;
+    let after_terminator = options
+        .iter()
+        .position(|argument| argument == "--")
+        .map(|at| options.split_off(at).split_off(1));
+    let json = take_json_flag(&mut options);
+    let trigger = match (options.as_slice(), after_terminator.as_deref()) {
+        ([], None) => None,
+        ([], Some([trigger])) if !json => Some(trigger.clone()),
+        ([trigger], None) if !json && !trigger.starts_with('-') => Some(trigger.clone()),
         _ => usage_bail!("{USAGE}"),
     };
+    Ok((json, trigger))
+}
+
+pub(crate) fn why_command(args: Args) -> Result<()> {
+    let (json, trigger) = parse_why_args(args.collect())?;
     // The report's own verdict (and exit code) stands; the trigger check
     // still runs after a report that ends in an error.
     let report = why_report(json);
