@@ -19,7 +19,10 @@ use std::{
     collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tracing::warn;
@@ -123,34 +126,94 @@ pub(crate) struct ProfileRouting {
     pub(crate) libraries: Arc<Mutex<Arc<ProfileLibraries>>>,
     pub(crate) primary: Option<Arc<Mutex<Arc<ValidatedConfig>>>>,
     /// The user's expansion pause, shared by every context and kept current
-    /// from the pause marker (WX-1229D-01). Applied with every routing
+    /// from the shared pause state (WX-1229D-01). Applied with every routing
     /// decision, so it covers keys and asynchronous completions alike, and
     /// independent of the profile pause, which a library choice clears.
     pub(crate) user_pause: Arc<UserPause>,
 }
 
-/// The user's pause and how many times it changed, in one atomic word.
+/// The user's pause and how many times it changed, in one atomic word, and
+/// the outputs admitted under it (WX-1230-04).
+///
 /// A context applies the change count too: a pause followed by a resume
 /// that both happened between two of its events must still retire the work
 /// started before the pause, which the level alone would not show.
+///
+/// The linearization point of an automatic edit is its admission: with the
+/// adapter locked, a key or completion is counted as in flight and only
+/// then reads the pause (see [`ProfileRouting::admit_output`]). The pause
+/// watcher changes the pause and then waits until no output is in flight
+/// before it publishes the change. Both sides use sequentially consistent
+/// operations, so either the admission sees the new pause, or the watcher
+/// sees the admission and waits for its edit to finish: an acknowledged
+/// pause is never followed by a newly authorized edit, and an edit already
+/// authorized finishes whole instead of being cut off half way.
 #[derive(Default)]
-pub(crate) struct UserPause(std::sync::atomic::AtomicU64);
+pub(crate) struct UserPause {
+    word: AtomicU64,
+    in_flight: AtomicU64,
+}
+
+/// One admitted output; it stops counting as in flight when dropped, also
+/// across `.await` and on every error path.
+pub(crate) struct OutputAdmission(Arc<UserPause>);
+
+impl Drop for OutputAdmission {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl UserPause {
     /// Record `paused`; a repeated state is not a change.
     pub(crate) fn set(&self, paused: bool) {
-        use std::sync::atomic::Ordering;
         let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            .word
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
                 ((word & 1 == 1) != paused).then(|| (((word >> 1) + 1) << 1) | u64::from(paused))
+            });
+    }
+
+    /// Record a new pause or resume operation: always a change, even when
+    /// it repeats the level, so contexts retire work begun before it.
+    pub(crate) fn change(&self, paused: bool) {
+        let _ = self
+            .word
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                Some((((word >> 1) + 1) << 1) | u64::from(paused))
             });
     }
 
     /// The change count and the current level.
     pub(crate) fn get(&self) -> (u64, bool) {
-        let word = self.0.load(std::sync::atomic::Ordering::Acquire);
+        let word = self.word.load(Ordering::SeqCst);
         (word >> 1, word & 1 == 1)
+    }
+
+    /// Count one output as in flight until the returned admission drops.
+    /// The caller reads the pause only after this.
+    pub(crate) fn admit(self: &Arc<Self>) -> OutputAdmission {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        OutputAdmission(Arc::clone(self))
+    }
+
+    /// Wait up to `timeout` until no admitted output is in flight.
+    pub(crate) fn drain(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -166,6 +229,16 @@ impl ProfileRouting {
     fn apply_user_pause(&self, adapter: &mut super::IbusEngineAdapter) {
         let (epoch, paused) = self.user_pause.get();
         adapter.set_user_pause(epoch, paused);
+    }
+
+    /// Admit one key or completion for output, with `adapter` locked: count
+    /// it as in flight first, then apply the pause in effect now, which
+    /// decides whether it may expand (WX-1230-04). Keep the admission until
+    /// its output has been emitted or has failed.
+    pub(crate) fn admit_output(&self, adapter: &mut super::IbusEngineAdapter) -> OutputAdmission {
+        let admission = self.user_pause.admit();
+        self.apply_user_pause(adapter);
+        admission
     }
 
     /// Choose and apply the library for `adapter`'s focused application.
@@ -512,6 +585,32 @@ fn refresh_with(
 
 #[cfg(test)]
 mod tests {
+    /// WX-1230-04: an output admitted before a pause change holds back
+    /// the change's acknowledgement until it finishes; one admitted after
+    /// the change reads it.
+    #[test]
+    fn a_pause_is_acknowledged_only_after_outputs_admitted_before_it_finish() {
+        let pause = Arc::new(super::UserPause::default());
+        let before = pause.admit();
+        assert_eq!(pause.get(), (0, false));
+        pause.change(true);
+        assert!(!pause.drain(std::time::Duration::from_millis(20)));
+        // Admitted after the change: it reads the pause.
+        let after = pause.admit();
+        assert_eq!(pause.get(), (1, true));
+        drop(after);
+        assert!(!pause.drain(std::time::Duration::from_millis(5)));
+        drop(before);
+        assert!(pause.drain(std::time::Duration::from_millis(5)));
+        assert_eq!(pause.in_flight(), 0);
+        // Every operation is a change, even one repeating the level; a
+        // plain `set` of the same level is not.
+        pause.change(true);
+        assert_eq!(pause.get(), (2, true));
+        pause.set(true);
+        assert_eq!(pause.get(), (2, true));
+    }
+
     use super::*;
     use std::collections::BTreeMap;
     use wayexpand_core::Config;

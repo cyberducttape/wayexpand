@@ -236,6 +236,7 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "config_reload_error": reading.status.config_reload_error,
             "config_watcher": reading.status.config_watcher,
             "expansion_paused": reading.status.expansion_paused,
+            "expansion_pause_operation": reading.status.expansion_pause_operation,
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,

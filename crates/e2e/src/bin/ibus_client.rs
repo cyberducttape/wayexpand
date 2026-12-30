@@ -547,14 +547,19 @@ fn check_snippet_layers(
     Ok(())
 }
 
-/// Wait until the engine publishes that it applies `paused` everywhere.
-fn wait_for_engine_pause(status_file: &std::path::Path, paused: bool) -> bool {
+/// Wait until the engine publishes that it applied `operation` everywhere:
+/// that very pause or resume, not merely the same true or false.
+fn wait_for_engine_pause(
+    status_file: &std::path::Path,
+    operation: &wayexpand_core::ExpansionPauseState,
+) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        if wayexpand_backend_ibus::telemetry::read_status_at(status_file)
-            .and_then(|reading| reading.status.expansion_paused)
-            == Some(paused)
-        {
+        if wayexpand_backend_ibus::telemetry::read_status_at(status_file).is_some_and(|reading| {
+            reading.status.expansion_paused == Some(operation.paused)
+                && reading.status.expansion_pause_operation.as_deref()
+                    == Some(operation.token().as_str())
+        }) {
             return true;
         }
         thread::sleep(Duration::from_millis(25));
@@ -570,10 +575,10 @@ fn pause_scenario(
     editor: &mut Field<'_>,
     results: &mut Results,
 ) -> Result<()> {
-    wayexpand_core::set_expansion_paused(true).context("recording the pause")?;
+    let pause = wayexpand_core::record_expansion_pause(true).context("recording the pause")?;
     results.check(
         "pause-acknowledged",
-        wait_for_engine_pause(status_file, true),
+        wait_for_engine_pause(status_file, &pause),
         "the engine published the pause it applies",
     );
     editor.clear()?;
@@ -586,10 +591,10 @@ fn pause_scenario(
             editor.contents()
         ),
     );
-    wayexpand_core::set_expansion_paused(false).context("clearing the pause")?;
+    let resume = wayexpand_core::record_expansion_pause(false).context("clearing the pause")?;
     results.check(
         "resume-acknowledged",
-        wait_for_engine_pause(status_file, false),
+        wait_for_engine_pause(status_file, &resume),
         "the engine published the resume",
     );
     editor.clear()?;
