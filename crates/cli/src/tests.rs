@@ -2470,3 +2470,18 @@ fn the_ibus_companion_is_not_a_capture_fault() {
     let healthy = serde_json::json!({"route_available": true, "matching_available": true});
     assert!(!crate::diagnostics::daemon_cannot_match(&healthy, false));
 }
+
+/// A bare `wayexpand` starts with where you stand and one next command.
+#[test]
+fn bare_wayexpand_says_where_you_stand() {
+    use crate::where_you_stand_line as line;
+    assert!(line(false, None, false).contains("wayexpand setup"));
+    assert!(line(true, None, false).contains("not running"));
+    let paused = serde_json::json!({"paused": true, "matching_available": false});
+    assert!(line(true, Some(&paused), false).contains("wayexpand resume"));
+    let off = serde_json::json!({"paused": false, "matching_available": false});
+    assert!(line(true, Some(&off), false).contains("not expanding"));
+    assert!(line(true, Some(&off), true).contains("wayexpand why"));
+    let on = serde_json::json!({"paused": false, "matching_available": true});
+    assert!(line(true, Some(&on), false).contains("wayexpand why"));
+}

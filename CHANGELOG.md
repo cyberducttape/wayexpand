@@ -10,6 +10,9 @@ All notable changes to WayExpand are documented here.
     captures no typing by design.
   - `wayexpand status` at a terminal says in a few lines whether WayExpand
     is expanding and, if not, why; scripts and `--raw` keep the full report.
+  - A bare `wayexpand` at a terminal starts with one line saying where you
+    stand (not set up, not running, paused, not expanding, or running) and
+    the command to run next.
   - `wayexpand why ';sig'` checks the trigger in the same run, instead of a
     second `wayexpand explain` command.
   - `wayexpand setup --check` says "Not set up yet" and sends a first-time

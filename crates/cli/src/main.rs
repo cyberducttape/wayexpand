@@ -212,7 +212,15 @@ fn run() -> Result<()> {
         Some("insert") => insert_command(args)?,
         Some("help") => help_command(args)?,
         Some("completions") => completions_command(args)?,
-        Some("--help") | Some("-h") | None => print_help(),
+        Some("--help") | Some("-h") => print_help(),
+        None => {
+            // A bare `wayexpand` at a terminal starts with where you stand
+            // and the one command to run next.
+            if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                println!("{}\n", where_you_stand());
+            }
+            print_help()
+        }
         Some(command) => usage_bail!("{}", unknown_command_message(command)),
     }
     Ok(())
@@ -285,6 +293,43 @@ fn control_operation(operation: wayexpand_core::DaemonOperation) -> Result<Strin
 
 /// The command being run, so a usage error can point at its help.
 static CURRENT_COMMAND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn where_you_stand() -> String {
+    let config_exists = default_config_path().exists();
+    let status = config_exists
+        .then(|| control_operation(wayexpand_core::DaemonOperation::Status).ok())
+        .flatten()
+        .and_then(|body| crate::doctor::status::status_as_json(&body).ok());
+    let companion = status
+        .as_ref()
+        .is_some_and(crate::doctor::status::is_ibus_control_companion);
+    where_you_stand_line(config_exists, status.as_ref(), companion).to_owned()
+}
+
+/// One line for a bare `wayexpand`: not set up, not running, paused, not
+/// expanding, or running — each with the single command to run next.
+pub(crate) fn where_you_stand_line(
+    config_exists: bool,
+    status: Option<&serde_json::Value>,
+    ibus_companion: bool,
+) -> &'static str {
+    let flag = |key: &str| {
+        status
+            .and_then(|s| s.get(key))
+            .and_then(serde_json::Value::as_bool)
+    };
+    if !config_exists {
+        "WayExpand is not set up yet. Start here: wayexpand setup"
+    } else if status.is_none() {
+        "WayExpand is not running. To see what to do: wayexpand setup --check"
+    } else if flag("paused") == Some(true) {
+        "WayExpand is paused. To resume: wayexpand resume"
+    } else if ibus_companion || flag("matching_available") == Some(true) {
+        "WayExpand is running. A trigger did not expand? wayexpand why ';yourtrigger'"
+    } else {
+        "WayExpand is running but not expanding. To see why: wayexpand status"
+    }
+}
 
 fn print_help() {
     help::print_main_help(build_info::VERSION, false);
