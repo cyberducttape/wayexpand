@@ -4,6 +4,69 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --check` tells a route that was set up before but is not
+  active now (a stopped service, another input source selected) or that
+  waits for a logout from one never set up, using enabled services, the
+  registered IBus engine and the logout continuation rather than only the
+  running service. With IBus as the route, `wayexpand debug` reports a
+  refused replacement consent and the engine's unreadable profile
+  assignments as errors. `wayexpand status` explains an organization-policy
+  refusal and shows a library still loading as loading, not as a rejected
+  edit; the bare `wayexpand` line asks the running service even without the
+  default configuration and, on the IBus route, does not present the
+  service's pause as the engine's. `wayexpand why -- '-sig'` checks a trigger
+  that starts with a dash; a trigger check has no `--json` form, and the
+  help says the check shows the trigger given (WX-1229D-10..12).
+- First setup and troubleshooting are simpler:
+  - `wayexpand debug` no longer reports "the active capture route cannot
+    currently match text" on the IBus route, where the running service
+    captures no typing by design.
+  - `wayexpand status` at a terminal says in a few lines whether WayExpand
+    is expanding and, if not, why; scripts and `--raw` keep the full report.
+  - A bare `wayexpand` at a terminal starts with one line saying where you
+    stand (not set up, not running, paused, not expanding, or running) and
+    the command to run next.
+  - `wayexpand why ';sig'` checks the trigger in the same run, instead of a
+    second `wayexpand explain` command.
+  - `wayexpand setup --check` says "Not set up yet" and sends a first-time
+    user to `wayexpand setup --apply` rather than to one of its repair
+    steps, and says "Set up and running" once it is.
+- A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
+  in its plan, every choice recorded before the logout that it does not
+  repeat (a raw-keyboard fallback recorded by an earlier release, which is
+  not repeated because app-scoped evdev beside IBus is currently
+  unavailable; a changed compatibility mode; an updated build) instead of
+  finishing silently with a different plan. Showing that plan reads the
+  configuration without migrating it.
+- Profiles (WX-1229D-02..07, 14): `profile reset-assignments` inspects the
+  moved-aside file through one non-blocking, no-follow descriptor with a
+  size limit (a FIFO, symlink or oversized file no longer blocks or misleads
+  recovery) and also recognizes a hotkeys-only library. The `profiles/active`
+  marker is read the same way; one naming the now-reserved `applications`
+  no longer breaks every profile command: it is repaired under the profiles
+  directory lock, including after an interrupted recovery, and no command
+  writes the current library back to `applications.toml`. `profile create`
+  saves the current library into the previously active profile first, and
+  switching to the active profile no longer discards edits made since it was
+  activated. Installation settings carried into an inline `settings = {...}`
+  table keep the profile valid TOML. While a profile is served the daemon
+  also watches the primary library, so its installation settings reach the
+  profile without `wayexpand reload`, and the IBus engine pauses an assigned
+  application rather than serve a profile built for an older primary. Status
+  reports `matching_available=false` with reason
+  `profile_assignments_unavailable` while the assignment file is unreadable,
+  and `wayexpand why`, health, setup and the GUI explain it.
+- The IBus engine reloads only the application profiles that changed;
+  with 100 assigned profiles an edit to one now takes about 12 ms instead of
+  rebuilding all of them (about 1.2 s).
+- Application profiles no longer override installation settings. Capture
+  and output routing, terminal handling (`ibus_terminal_preedit`,
+  `terminal_apps`, `terminal_paste*`), `compatibility_mode` and front-end
+  preferences always come from the primary library, both while an assigned
+  application is served and after `profile switch`; a profile keeps its
+  snippets and library settings. Previously, assigning Konsole to a profile
+  written before IBus terminal support was set up turned that support off
+  for Konsole. See docs/PROFILES.md.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,
@@ -31,6 +94,21 @@ All notable changes to WayExpand are documented here.
 - A failed IBus setup no longer restarts a terminal-scoped evdev service
   without its scope while IBus stays selected, when the scope file could
   not be restored.
+- The daemon no longer refuses to start when the application profile
+  assignment file cannot be read. It pauses matching in every application,
+  keeps its control socket and status available, reports
+  `profile_assignments_unavailable` (status schema 49) and a
+  `WX-IBUS-PROFILES-001` health finding, and resumes after the file is
+  repaired and reloaded.
+- The profile name `applications` is reserved: `profiles/applications.toml`
+  holds the application assignments, and `profile create applications`
+  could overwrite it with a snippet library. `profile list` no longer shows
+  the assignment file, and `profile reset-assignments` keeps a library an
+  older version wrote there and says how to restore it as a profile.
+- Profile operations (create, switch, remove, assign-app, unassign-app,
+  reset-assignments, from the CLI or the GUI) run one at a time, so an
+  application can no longer be assigned to a profile that another command
+  is removing, and two creates or switches can no longer interleave.
 - `wayexpand profile reset-assignments` recovers from a profile assignment
   file the other profile commands cannot load: it names the permission
   repair, or moves an unusable file aside (kept, never deleted) after
