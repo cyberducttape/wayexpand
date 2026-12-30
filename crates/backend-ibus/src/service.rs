@@ -1087,6 +1087,10 @@ fn dispatch_completion(
 /// publication races its admission, before it is left unexpanded.
 const MAX_KEY_ROUTINGS: u32 = 3;
 
+/// How often a key's admission is tried again while a profile slot is
+/// merely held by someone else for a moment, before it is left unexpanded.
+const MAX_BUSY_ADMISSIONS: u32 = 1000;
+
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
 
@@ -1277,6 +1281,7 @@ impl EngineObject {
         // emitted, so a pause is acknowledged only after an edit it did not
         // stop has finished whole.
         let mut routings = 0;
+        let mut busy = 0;
         let (result, admission) = loop {
             if !self.profiles.apply(&self.adapter, |adapter| {
                 adapter.update_gnome_focus(focus.as_ref())
@@ -1287,12 +1292,27 @@ impl EngineObject {
                 return false;
             };
             let admission = self.profiles.admit_output(&mut adapter);
-            if !self.profiles.adapter_is_current(&adapter) {
-                routings += 1;
-                if routings >= MAX_KEY_ROUTINGS {
-                    return false;
+            match self.profiles.adapter_currency(&adapter) {
+                crate::profiles::Currency::Current => {}
+                crate::profiles::Currency::Stale => {
+                    routings += 1;
+                    if routings >= MAX_KEY_ROUTINGS {
+                        return false;
+                    }
+                    continue;
                 }
-                continue;
+                // Another context holding a slot for a moment is no reload
+                // race: try again without spending a routing, within bounds.
+                crate::profiles::Currency::Busy => {
+                    busy += 1;
+                    if busy >= MAX_BUSY_ADMISSIONS {
+                        return false;
+                    }
+                    drop(admission);
+                    drop(adapter);
+                    std::thread::yield_now();
+                    continue;
+                }
             }
             let result = adapter.process_key_event(keyval, keycode, state);
             if !result.actions.is_empty() {
@@ -3104,10 +3124,21 @@ replacement = "signature"
         assert!(harness.profiles.apply(&adapter, |_| {}));
         assert!(current());
 
-        // A publication in progress (the slot held) is not current either.
+        // A slot held at the moment (a publication in progress, or another
+        // context routing) is not current either, but busy, not stale: the
+        // key path tries again without spending a routing.
+        let currency = || {
+            let adapter = adapter.lock().unwrap();
+            harness.profiles.adapter_currency(&adapter)
+        };
         let held = primary.lock().unwrap();
         assert!(!current());
+        assert_eq!(currency(), crate::profiles::Currency::Busy);
         drop(held);
+        let held = harness.profiles.libraries.lock().unwrap();
+        assert_eq!(currency(), crate::profiles::Currency::Busy);
+        drop(held);
+        assert_eq!(currency(), crate::profiles::Currency::Current);
 
         // The real key path routes again and expands from what is current.
         harness.call_on(&harness.engine, "Reset", &());
