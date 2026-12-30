@@ -122,6 +122,11 @@ impl ProfileLibraries {
 pub(crate) struct ProfileRouting {
     pub(crate) libraries: Arc<Mutex<Arc<ProfileLibraries>>>,
     pub(crate) primary: Option<Arc<Mutex<Arc<ValidatedConfig>>>>,
+    /// The user's expansion pause, shared by every context and kept current
+    /// from the pause marker (WX-1229D-01). Applied with every routing
+    /// decision, so it covers keys and asynchronous completions alike, and
+    /// independent of the profile pause, which a library choice clears.
+    pub(crate) user_pause: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProfileRouting {
@@ -129,7 +134,12 @@ impl ProfileRouting {
         Self {
             libraries: Arc::default(),
             primary: Some(primary),
+            user_pause: Arc::default(),
         }
+    }
+
+    fn user_paused(&self) -> bool {
+        self.user_pause.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Choose and apply the library for `adapter`'s focused application.
@@ -144,6 +154,7 @@ impl ProfileRouting {
             return match adapter.lock() {
                 Ok(mut adapter) => {
                     prepare(&mut adapter);
+                    adapter.set_user_paused(self.user_paused());
                     true
                 }
                 Err(_) => false,
@@ -160,6 +171,7 @@ impl ProfileRouting {
             return false;
         };
         prepare(&mut adapter);
+        adapter.set_user_paused(self.user_paused());
         let choice = libraries.choose(adapter.focused_app_id(), &primary);
         drop(primary);
         adapter.apply_profile_choice(choice);

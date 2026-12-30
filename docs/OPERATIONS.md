@@ -664,6 +664,22 @@ stopping the daemon. `wayexpand resume` re-enables matching. The current pause
 state is included in `wayexpand status`, which makes this useful as an
 emergency privacy control before handling sensitive text.
 
+The pause reaches every process that expands triggers. The daemon records it
+in a marker beside its socket (`wayexpand.sock.paused` in the same private
+runtime directory) and applies it to its own capture route; the WayExpand
+IBus engine, a separate process on the IBus route, watches that marker and
+applies it to every input field. A trigger prefix held as terminal preedit
+is committed unchanged before the next key, and pending command-backed
+results are discarded. `wayexpand pause` and `wayexpand resume` (and the
+GUI's pause button) report success only after the running IBus engine
+confirms the new state in its status; an engine that predates the shared
+pause is reported as unable to pause, with `wayexpand ibus restart` as the
+fix. `wayexpand ibus status` shows `Expansion: PAUSED` while paused, and its
+`--json` form includes `expansion_paused`. The pause lasts for the login
+session, survives a daemon or IBus restart, and is never cleared by an
+application-profile change, a configuration reload, or a sensitive field.
+Resuming does not override a sensitive field or an organization policy.
+
 Machine-readable list, preview, and status forms are available with `--json`.
 They are intended for desktop UI integrations and scripts; status values such
 as `paused` and booleans are emitted as typed JSON values rather than parsed

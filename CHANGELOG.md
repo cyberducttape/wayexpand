@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
+  daemon is only a control service and the IBus engine, a separate process,
+  matches triggers, so the pause stayed in the daemon. The pause is now a
+  private marker in the runtime directory that the daemon and the IBus engine
+  both obey; the engine applies it to every field, keeps held terminal
+  preedit intact, drops pending command results, publishes
+  `expansion_paused` in its status, and an application-profile change no
+  longer clears it. `wayexpand pause`/`resume` and the GUI report success
+  only after the running engine confirms (WX-1229D-01).
 - Security: zbus is updated to 5.19.2 and 6.11.0 and zvariant to 5.15.2
   (RUSTSEC-2026-0740, RUSTSEC-2026-0741: a single D-Bus message could cut a
   program off from the bus, exhaust its memory, or panic it). The

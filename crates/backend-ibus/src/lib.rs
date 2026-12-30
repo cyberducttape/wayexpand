@@ -141,6 +141,7 @@ pub use availability::{
 };
 pub mod chain;
 pub mod gnome_input_sources;
+pub mod pause;
 mod profiles;
 pub mod restart;
 pub mod telemetry;
@@ -277,6 +278,9 @@ pub struct IbusEngineAdapter {
     active_profile: Option<String>,
     /// Generation of the profile libraries this adapter last applied.
     pub(crate) profile_generation: u64,
+    /// The user's expansion pause (WX-1229D-01), separate from
+    /// `profile_pause`.
+    user_paused: bool,
     /// Matching is paused because the focused application's library cannot
     /// be chosen or loaded (WX-1229-02).
     profile_pause: Option<ProfilePause>,
@@ -387,10 +391,8 @@ impl IbusEngineAdapter {
     pub(crate) fn apply_profile_choice(&mut self, choice: ProfileChoice) {
         match choice {
             ProfileChoice::Pause(reason) => {
-                if self.profile_pause.is_none() {
-                    self.engine.process(InputEvent::PauseChanged(true));
-                }
                 self.profile_pause = Some(reason);
+                self.sync_pause();
             }
             ProfileChoice::Library { profile, validated } => {
                 let same = self
@@ -401,9 +403,8 @@ impl IbusEngineAdapter {
                     self.replace_validated_config(validated);
                 }
                 self.active_profile = profile;
-                if self.profile_pause.take().is_some() {
-                    self.engine.process(InputEvent::PauseChanged(false));
-                }
+                self.profile_pause = None;
+                self.sync_pause();
             }
         }
         if let Some(telemetry) = &self.telemetry {
@@ -412,6 +413,29 @@ impl IbusEngineAdapter {
                 self.active_profile.as_deref(),
                 self.profile_pause.map(ProfilePause::as_str),
             );
+        }
+    }
+
+    /// The user's expansion pause (WX-1229D-01). Pausing drops any partial
+    /// trigger and makes the engine refuse pending asynchronous results;
+    /// held terminal preedit is committed unchanged before the next key, as
+    /// for any key the engine does not handle. A library choice never
+    /// clears it.
+    pub(crate) fn set_user_paused(&mut self, paused: bool) {
+        self.user_paused = paused;
+        self.sync_pause();
+    }
+
+    /// Whether the user paused expansion in this context.
+    pub fn user_paused(&self) -> bool {
+        self.user_paused
+    }
+
+    /// The engine is paused while the user paused or profile selection did.
+    fn sync_pause(&mut self) {
+        let wanted = self.user_paused || self.profile_pause.is_some();
+        if wanted != self.engine.is_user_paused() {
+            self.engine.process(InputEvent::PauseChanged(wanted));
         }
     }
 
@@ -476,6 +500,7 @@ impl IbusEngineAdapter {
             served: None,
             active_profile: None,
             profile_generation: 0,
+            user_paused: false,
             profile_pause: None,
         }
     }
@@ -3620,6 +3645,27 @@ replacement = "Hello there"
             assert_eq!(terminal.sent, "ls Best, Sam!");
             assert!(terminal.preedit.is_empty());
         }
+    }
+
+    /// WX-1229D-01: pausing while a trigger prefix is held as terminal
+    /// preedit loses nothing: the held text is committed unchanged before
+    /// the next key, which reaches the terminal, and nothing expands.
+    #[test]
+    fn a_pause_releases_held_preedit_unchanged_and_stops_expansion() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "ls :si");
+        assert_eq!(terminal.preedit, ":si");
+        adapter.set_user_paused(true);
+        terminal.type_text(&mut adapter, "g");
+        assert_eq!(terminal.sent, "ls :sig");
+        assert!(terminal.preedit.is_empty());
+        terminal.type_text(&mut adapter, " :sig");
+        assert_eq!(terminal.sent, "ls :sig :sig");
+
+        adapter.set_user_paused(false);
+        terminal.type_text(&mut adapter, " :sig");
+        assert_eq!(terminal.sent, "ls :sig :sig Best, Sam!");
     }
 
     #[test]

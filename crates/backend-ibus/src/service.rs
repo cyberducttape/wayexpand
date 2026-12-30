@@ -100,6 +100,43 @@ fn spawn_session_focus_tracker(
     Ok(())
 }
 
+/// How often the engine looks at the pause marker. `wayexpand pause` waits
+/// for the engine to publish the pause it applied, so this bounds how long
+/// a pause takes to be acknowledged, not whether one is missed.
+const EXPANSION_PAUSE_POLL: Duration = Duration::from_millis(100);
+
+/// Keep every context's user pause current from the shared marker the
+/// daemon writes (WX-1229D-01), and publish the applied state. The flag is
+/// set before the state is published, so once `wayexpand pause` sees the
+/// acknowledgement, every later key and completion is refused.
+fn spawn_expansion_pause_watcher(
+    pause: Arc<std::sync::atomic::AtomicBool>,
+    telemetry: Arc<IbusTelemetry>,
+) -> Result<(), IbusServiceError> {
+    let marker = wayexpand_core::expansion_pause_path();
+    let read = move || {
+        marker
+            .as_deref()
+            .is_some_and(wayexpand_core::expansion_paused_at)
+    };
+    let mut last = read();
+    pause.store(last, Ordering::Release);
+    telemetry.set_expansion_paused(last);
+    std::thread::Builder::new()
+        .name("wayexpand-ibus-pause".into())
+        .spawn(move || loop {
+            std::thread::sleep(EXPANSION_PAUSE_POLL);
+            let paused = read();
+            if paused != last {
+                pause.store(paused, Ordering::Release);
+                telemetry.set_expansion_paused(paused);
+                last = paused;
+            }
+        })
+        .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
+    Ok(())
+}
+
 /// Keep IBus's app-scoped handoff tied to a live evdev companion. The daemon
 /// status request is bounded by DaemonClient's absolute I/O deadline. Any
 /// missing, stale, paused, disconnected, unhealthy, or out-of-scope status
@@ -1519,6 +1556,10 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     // than enabling tracking from a desktop-name heuristic.
     spawn_session_focus_tracker(Arc::clone(&gnome_focus))?;
     let profile_routing = ProfileRouting::new(Arc::clone(&factory_config));
+    spawn_expansion_pause_watcher(
+        Arc::clone(&profile_routing.user_pause),
+        Arc::clone(&telemetry),
+    )?;
     super::profiles::start_profile_loader(
         &profile_routing,
         path.clone(),
@@ -2877,6 +2918,70 @@ replacement = "signature"
             profile_of().1,
             Some(crate::ProfilePause::UnknownApplication)
         );
+    }
+
+    /// WX-1229D-01: the user's pause stops expansion in the IBus engine,
+    /// including in a context whose application profile is (re)chosen while
+    /// paused, lets keys through to the application, and lifts on resume.
+    #[test]
+    fn the_user_pause_stops_ibus_expansion_until_resumed() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'home'\n",
+        );
+        let work: Config = toml::from_str(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\
+             [[expansion]]\ntrigger = ';ok'\nreplacement = 'work'\n",
+        )
+        .unwrap();
+        let work = validate_config_for_policy(&work, &OrganizationPolicy::default()).unwrap();
+        *harness.profiles.libraries.lock().unwrap() =
+            Arc::new(crate::profiles::ProfileLibraries::for_tests(
+                &[("org.example.work", "work")],
+                &[("work", Some(work))],
+            ));
+        *harness.gnome_focus.lock().unwrap() = Some(WindowContext {
+            app_id: Some("org.example.work".into()),
+            title: None,
+            instance_id: Some("w1".into()),
+        });
+        harness.focus_text_field();
+        let expand = || {
+            let handled: Vec<bool> = [(';', ""), ('o', ";"), ('k', ";o")]
+                .into_iter()
+                .map(|(key, before)| harness.key_on(&harness.engine, key, before))
+                .collect();
+            (handled, harness.commits(Duration::from_millis(150)))
+        };
+        let paused_in_adapter = || {
+            let instances = harness.instances.lock().unwrap();
+            let adapter = instances[&harness.engine].adapter.lock().unwrap();
+            adapter.user_paused()
+        };
+
+        harness
+            .profiles
+            .user_pause
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (handled, commits) = expand();
+        assert!(handled.iter().all(|handled| !handled), "{handled:?}");
+        assert!(commits.is_empty(), "{commits:?}");
+        // The work profile was chosen for this context while paused; the
+        // library choice did not clear the user's pause.
+        assert!(paused_in_adapter());
+
+        harness
+            .profiles
+            .user_pause
+            .store(false, std::sync::atomic::Ordering::Release);
+        harness.call_on(&harness.engine, "Reset", &());
+        let (_, commits) = expand();
+        assert_eq!(
+            commits.last().map(String::as_str),
+            Some("work"),
+            "{commits:?}"
+        );
+        assert!(!paused_in_adapter());
     }
 
     /// WX-1229-02: each IBus context serves its focused application's

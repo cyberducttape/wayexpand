@@ -297,7 +297,12 @@ impl ControlServer {
         let socket_identity = Some((metadata.dev(), metadata.ino()));
         let reload_requested = Arc::new(AtomicBool::new(false));
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let pause_requested = Arc::new(AtomicBool::new(false));
+        // A pause recorded before this daemon started (by an earlier daemon
+        // of this session) still holds (WX-1229D-01).
+        let pause_marker = Arc::new(wayexpand_core::expansion_pause_path_for(&path));
+        let pause_requested = Arc::new(AtomicBool::new(wayexpand_core::expansion_paused_at(
+            &pause_marker,
+        )));
         let admission = Arc::new(Mutex::new(ControlAdmissionState::default()));
         let control_rejected_total = Arc::new(AtomicU64::new(0));
         let insert_requested = Arc::new(Mutex::new(None));
@@ -383,6 +388,7 @@ impl ControlServer {
                         stop: Arc::clone(&stop_flag),
                         admission: Arc::clone(&admission_for_listener),
                         pause: Arc::clone(&pause_flag),
+                        pause_marker: Some(Arc::clone(&pause_marker)),
                         insert: Arc::clone(&insert_slot),
                         insert_outcomes: Arc::clone(&insert_outcomes_slot),
                         require_verified_insert,
@@ -670,6 +676,9 @@ struct Flags {
     stop: Arc<AtomicBool>,
     admission: Arc<Mutex<ControlAdmissionState>>,
     pause: Arc<AtomicBool>,
+    /// The shared pause marker beside this socket, which the IBus engine
+    /// also obeys (WX-1229D-01); `None` in tests that use no socket.
+    pause_marker: Option<Arc<PathBuf>>,
     insert: Arc<Mutex<Option<InsertRequest>>>,
     insert_outcomes: Arc<Mutex<InsertOutcomes>>,
     require_verified_insert: bool,
@@ -1368,6 +1377,7 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         stop,
         admission,
         pause,
+        pause_marker,
         insert,
         insert_outcomes,
         require_verified_insert,
@@ -1550,15 +1560,25 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
             crate::waker::wake_slot(&waker);
             "stopping\n".to_string()
         }
-        "pause" => {
-            pause.store(true, Ordering::Release);
-            crate::waker::wake_slot(&waker);
-            "paused\n".to_string()
-        }
-        "resume" => {
-            pause.store(false, Ordering::Release);
-            crate::waker::wake_slot(&waker);
-            "resumed\n".to_string()
+        "pause" | "resume" => {
+            let paused = command.trim() == "pause";
+            // Record the shared marker first: a pause the IBus engine
+            // cannot see must not be acknowledged (WX-1229D-01).
+            let recorded = pause_marker.as_deref().map_or(Ok(()), |marker| {
+                wayexpand_core::set_expansion_paused_at(marker, paused)
+            });
+            match recorded {
+                Ok(()) => {
+                    pause.store(paused, Ordering::Release);
+                    crate::waker::wake_slot(&waker);
+                    if paused { "paused\n" } else { "resumed\n" }.to_string()
+                }
+                Err(error) => format!(
+                    "error=pause\nmessage=could not record the {} for every expansion route: {}\n",
+                    if paused { "pause" } else { "resume" },
+                    error.kind()
+                ),
+            }
         }
         _ => "unknown command; expected status, focus, focused-app-id, reload, pause, resume, stop, insert <trigger>, or explain <text>\n"
             .to_string(),
@@ -1989,6 +2009,66 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// WX-1229D-01: `pause` and `resume` record the shared marker the IBus
+    /// engine obeys, and are not acknowledged when it cannot be recorded.
+    #[test]
+    fn pause_and_resume_record_the_shared_marker() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-control-pause-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let marker = directory.join("wayexpand.sock.paused");
+        let pause = Arc::new(AtomicBool::new(false));
+        let flags_for = |marker: PathBuf| Flags {
+            reload: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
+            pause: Arc::clone(&pause),
+            pause_marker: Some(Arc::new(marker)),
+            insert: Arc::new(Mutex::new(None)),
+            require_verified_insert: false,
+            insert_outcomes: Arc::default(),
+            disable_control_socket_mutations: false,
+            focus: Arc::new(Mutex::new(FocusSnapshot::default())),
+            explain: std::sync::mpsc::sync_channel(EXPLAIN_QUEUE_CAPACITY).0,
+            usage_clear: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new("running".into())),
+            session_context: Arc::new(Mutex::new(
+                crate::session_context::SessionContextStore::default(),
+            )),
+            waker: Arc::default(),
+        };
+        let send = |flags: &Flags, command: &str| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(command.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            handle_request(server, flags.clone()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        let flags = flags_for(marker.clone());
+        assert_eq!(send(&flags, "pause\n"), "paused\n");
+        assert!(wayexpand_core::expansion_paused_at(&marker));
+        assert!(pause.load(Ordering::Acquire));
+        assert_eq!(send(&flags, "resume\n"), "resumed\n");
+        assert!(!wayexpand_core::expansion_paused_at(&marker));
+        assert!(!pause.load(Ordering::Acquire));
+
+        // A marker that cannot be written (its directory is missing) is
+        // refused rather than acknowledged, and the pause is not applied.
+        let unwritable = flags_for(directory.join("missing").join("wayexpand.sock.paused"));
+        let reply = send(&unwritable, "pause\n");
+        assert!(reply.starts_with("error=pause\n"), "{reply}");
+        assert!(!pause.load(Ordering::Acquire));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn focus_read_does_not_authorize_insert_target_in_restricted_mode() {
         let insert = Arc::new(Mutex::new(None));
@@ -2003,6 +2083,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2061,6 +2142,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2227,6 +2309,7 @@ mod tests {
                     stop: stop_worker,
                     admission,
                     pause: pause_worker,
+                    pause_marker: None,
                     insert,
                     require_verified_insert: false,
                     insert_outcomes: Arc::default(),
@@ -2302,6 +2385,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
             insert: Arc::clone(&insert),
             require_verified_insert: true,
             insert_outcomes: Arc::default(),
@@ -2344,6 +2428,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
             insert: Arc::clone(&insert),
             require_verified_insert: false,
             insert_outcomes: Arc::clone(&outcomes),
@@ -2453,6 +2538,7 @@ mod tests {
             stop,
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause,
+            pause_marker: None,
             insert: Arc::clone(&insert),
             require_verified_insert: false,
             insert_outcomes: Arc::default(),
@@ -2857,6 +2943,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(ControlAdmissionState::default())),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_marker: None,
             insert: Arc::new(Mutex::new(None)),
             require_verified_insert: false,
             insert_outcomes: Arc::default(),
