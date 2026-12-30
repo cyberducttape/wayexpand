@@ -97,8 +97,12 @@ fn engine_processes() -> std::io::Result<Vec<u32>> {
             Err(error) if gone(&error) => continue,
             Err(error) => return Err(error),
         }
-        let serves_this_route = std::fs::read(entry.path().join("environ"))
-            .map_or(true, |environ| same_route(&environ, &ours));
+        let serves_this_route = match std::fs::read(entry.path().join("environ")) {
+            Ok(environ) => same_route(&environ, &ours),
+            Err(error) if gone(&error) => continue,
+            // Unreadable but running: it may serve this route.
+            Err(_) => true,
+        };
         if serves_this_route {
             pids.push(pid);
         }
