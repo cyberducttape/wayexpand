@@ -1491,6 +1491,8 @@ mod tests {
             DIGEST,
             now
         ));
+        // The marker lives in the shared state directory, not in `dir`.
+        clear_gnome_ibus_setup_resume(&config).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1677,12 +1679,21 @@ mod tests {
         let config = read_only.join("expansions.toml");
         fs::write(&config, "").unwrap();
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+        // A failed assertion must not leave the directory read-only: its
+        // file could then not be deleted, not even by `rm -rf`.
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let writable = Writable(&read_only);
         mark_gnome_ibus_setup_resume(&config, None).unwrap();
         assert!(gnome_ibus_setup_resume_transaction_pending(&config));
         assert_eq!(fs::read_dir(&read_only).unwrap().count(), 1);
         clear_gnome_ibus_setup_resume(&config).unwrap();
         assert!(!gnome_ibus_setup_resume_marker_present(&config));
-        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(writable);
         clear_gnome_ibus_setup_resume(&chain).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1919,6 +1930,7 @@ mod tests {
         let entry = fs::read_to_string(&path).unwrap();
         assert!(entry_belongs_to(&entry, &personal));
         assert!(!entry_belongs_to(&entry, &work));
+        clear_gnome_ibus_setup_resume(&personal).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

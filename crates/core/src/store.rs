@@ -395,6 +395,15 @@ mod tests {
         write_private(&temporary, contents);
         fs::rename(temporary, path).unwrap();
     }
+    /// Loading a file leaves `.<name>.wayexpand.lock` beside it; remove both
+    /// so test runs do not litter the temporary directory.
+    fn remove_with_lock(path: &Path) {
+        let _ = fs::remove_file(path);
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let _ =
+                fs::remove_file(parent.join(format!(".{}.wayexpand.lock", name.to_string_lossy())));
+        }
+    }
     fn path() -> PathBuf {
         // Parallel tests can read the same clock value; the counter keeps
         // their files apart.
@@ -425,7 +434,7 @@ mod tests {
         assert!(store.reload_if_changed().unwrap());
         assert_eq!(receiver.recv().unwrap(), 1);
         assert_eq!(store.snapshot().config.expansion[0].replacement, "new");
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -441,7 +450,7 @@ mod tests {
         assert_eq!(store.snapshot().source.as_deref(), Some(second));
         store.atomically_replace(Config::parse("").unwrap());
         assert_eq!(store.snapshot().source, None);
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -476,7 +485,7 @@ mod tests {
             "version-b"
         );
         assert!(!store.reload_if_changed().unwrap());
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -496,7 +505,7 @@ mod tests {
             !store.reload_if_changed().unwrap(),
             "unchanged invalid content must not be reparsed"
         );
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -548,7 +557,7 @@ mod tests {
         assert_eq!(attempts.get(), 2);
         assert_eq!(store.snapshot().generation, 1);
         assert_eq!(store.snapshot().config.expansion[0].replacement, "new");
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -592,7 +601,7 @@ mod tests {
             .unwrap());
         assert_eq!(attempts.get(), 2);
         assert_eq!(store.snapshot().config.expansion[0].replacement, "new");
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -613,7 +622,7 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.config.expansion[0].replacement, "value-7");
         assert_eq!(snapshot.generation, 8);
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -635,7 +644,7 @@ mod tests {
         assert_eq!(receiver.recv().unwrap(), 1);
         assert!(receiver.try_recv().is_err());
         assert_eq!(snapshot.config.expansion[0].replacement, "value-63");
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -668,7 +677,7 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.generation, 500);
         assert_eq!(snapshot.config.expansion[0].replacement, "generation-500");
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -755,7 +764,7 @@ mod tests {
             snapshot.config.expansion[0].replacement,
             format!("generation-{WRITES}")
         );
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 
     #[test]
@@ -798,6 +807,6 @@ mod tests {
                 generation: 1,
             }
         );
-        let _ = fs::remove_file(path);
+        remove_with_lock(&path);
     }
 }
