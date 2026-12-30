@@ -569,6 +569,10 @@ pub(crate) fn summarize_reports(
                 "keys": copy(field, "keys"),
                 "expansions": copy(field, "expansions"),
                 "refusals": refusal_counts(&field["refusals"]),
+                // Why profile selection paused the field, and whether it
+                // served a profile; profile names are the user's labels.
+                "profile_pause": safe_token(field.get("profile_pause")),
+                "profile_served": field.get("profile").is_some_and(serde_json::Value::is_string),
             })
         })
         .collect::<Vec<_>>();
@@ -742,6 +746,20 @@ pub(crate) fn summarize_reports(
                 "state": safe_token(ibus_route["other_route"].get("state")),
             },
             "engine_live": copy(&ibus_route["activity"], "live"),
+            // WX-1229B-07: the profile state the engine serves. Counts and
+            // flags only; the assignment error is reported as present.
+            "application_profiles": ibus_route["activity"]
+                .get("application_profiles")
+                .filter(|profiles| profiles.is_object())
+                .map(|profiles| serde_json::json!({
+                    "assigned_applications": number(profiles, "assigned_applications"),
+                    "profiles_loaded": number(profiles, "profiles_loaded"),
+                    "profiles_failed": number(profiles, "profiles_failed"),
+                    "generation": number(profiles, "generation"),
+                    "assignments_unavailable": profiles.get("assignments_unavailable").and_then(serde_json::Value::as_bool),
+                    "sources_unsettled": profiles.get("sources_unsettled").and_then(serde_json::Value::as_bool),
+                    "assignments_error_present": profiles.get("assignments_error").is_some_and(serde_json::Value::is_string),
+                })),
             "config_generation_diagnostics_available": copy(&ibus_route["activity"], "config_generation_diagnostics_available"),
             "config_generation": number(&ibus_route["activity"], "config_generation"),
             "config_generation_requested": number(&ibus_route["activity"], "config_generation_requested"),
@@ -959,7 +977,19 @@ mod tests {
                 "schema": 2,
                 "configuration_readiness": "pass",
                 "operational_readiness": "unknown",
-                "checks": [{"id":"gnome-source-registered","state":"fail","problem_id":"WX-GNOME-IM-001","detail":"/home/alice/private setting"}]
+                "checks": [{"id":"gnome-source-registered","state":"fail","problem_id":"WX-GNOME-IM-001","detail":"/home/alice/private setting"}],
+                "activity": {
+                    "application_profiles": {
+                        "assigned_applications": 2, "profiles_loaded": 1, "profiles_failed": 1,
+                        "generation": 7, "assignments_unavailable": false, "sources_unsettled": true,
+                        "assignments_error": "/home/alice/private profile error"
+                    },
+                    "recent_fields": [{
+                        "verdict": "no-input", "keys": 0, "expansions": 0,
+                        "profile": "alice-private-profile",
+                        "profile_pause": "paused-unknown-application"
+                    }]
+                }
             }},
             "automatic_selection": { "source": "stdin", "backend": "libei", "ready": false },
             "backends": [{
@@ -1011,10 +1041,19 @@ mod tests {
             "private snippet",
             "/home/alice/private reason",
             "input-method-v2 manager and Wayland seat probe",
+            "alice-private-profile",
         ] {
             assert!(!serialized.contains(forbidden), "leaked {forbidden}");
         }
         assert_eq!(summary["ibus"]["configuration_readiness"], "pass");
+        let profiles = &summary["ibus"]["application_profiles"];
+        assert_eq!(profiles["generation"], 7);
+        assert_eq!(profiles["profiles_failed"], 1);
+        assert_eq!(profiles["sources_unsettled"], true);
+        assert_eq!(profiles["assignments_error_present"], true);
+        let field = &summary["ibus"]["recent_fields"][0];
+        assert_eq!(field["profile_pause"], "paused-unknown-application");
+        assert_eq!(field["profile_served"], true);
         assert_eq!(summary["ibus"]["schema"], 2);
         assert_eq!(summary["ibus"]["operational_readiness"], "unknown");
         assert!(summary["ibus"]["checks"]
