@@ -2491,6 +2491,21 @@ replacement = "signature"
         message_reader: Option<std::thread::JoinHandle<()>>,
     }
 
+    impl Harness {
+        /// A retired result is its own output category: nothing emitted and
+        /// nothing recorded as emitted or uncertain (it was not refused by a
+        /// safety check either; it simply no longer applied).
+        fn assert_retired_without_output(&self) {
+            let status = self.telemetry.snapshot();
+            assert!(
+                status.recent_outputs.is_empty(),
+                "{:?}",
+                status.recent_outputs
+            );
+            assert_eq!(status.last_transaction_id, None);
+        }
+    }
+
     impl Drop for Harness {
         fn drop(&mut self) {
             // The test server owns Factory, and Factory owns this slot. Clear
@@ -3445,6 +3460,7 @@ replacement = "signature"
         });
         broker.answered();
         assert_eq!(harness.commits(Duration::from_millis(600)), ["o", "k"]);
+        harness.assert_retired_without_output();
     }
 
     #[test]
@@ -3454,6 +3470,7 @@ replacement = "signature"
         });
         broker.answered();
         assert_eq!(harness.commits(Duration::from_millis(600)), ["o", "k"]);
+        harness.assert_retired_without_output();
         let instances = harness.instances.lock().unwrap();
         let adapter = instances[&harness.engine].adapter.lock().unwrap();
         assert_eq!(
@@ -3480,6 +3497,15 @@ replacement = "signature"
             Some("from-broker"),
             "{commits:?}"
         );
+        // Delivered: the one output category that records an emission.
+        let outputs = harness.telemetry.snapshot().recent_outputs;
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|output| output.outcome.as_str())
+                .collect::<Vec<_>>(),
+            ["emitted-unverified"]
+        );
     }
 
     #[test]
@@ -3493,6 +3519,125 @@ replacement = "signature"
         assert!(harness.key('x', ":ok"));
         broker.answered();
         assert_eq!(harness.commits(Duration::from_millis(500)), ["o", "k", "x"]);
+    }
+
+    /// WX-1229D-08: the four things that can become of a completed command
+    /// result, told apart. Each starts from the same completed `:ok` result
+    /// in a field whose surrounding text confirms the trigger:
+    /// - delivered: emitted, recorded as emitted but unverified;
+    /// - partial: emission failed midway, recorded as uncertain, never
+    ///   retried, and matching stops until a new focus lifecycle;
+    /// - refused: the field's text no longer confirms the trigger, so
+    ///   nothing is emitted and the state says refused;
+    /// - retired: the result no longer applies (here the context's profile
+    ///   became unavailable), so nothing is emitted and nothing is recorded,
+    ///   neither as an output nor as a refusal.
+    #[test]
+    fn completed_results_fall_into_four_distinct_output_categories() {
+        use crate::{IbusExpansionOutcome as Outcome, IbusReplacementState as State};
+        let completed = |name: &str| {
+            let mut broker = BrokerFixture::start(name, "from-broker", Duration::from_millis(50));
+            let config: Config = toml::from_str(BROKER_CONFIG).unwrap();
+            let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+            adapter
+                .engine_mut()
+                .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+            let (sender, completion) = mpsc::channel();
+            adapter.set_completion_notifier(Some(Arc::new(move || {
+                let _ = sender.send(());
+            })));
+            adapter.focus_in();
+            adapter.set_capabilities(crate::IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            for (key, before) in [(':', ""), ('o', ":"), ('k', ":o")] {
+                let cursor = before.chars().count() as u32;
+                adapter.set_surrounding_text(before, cursor, cursor);
+                adapter.process_key_event(key as u32, 0, 0);
+            }
+            adapter.set_surrounding_text(":ok", 3, 3);
+            broker.answered();
+            completion.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The result is complete; the fixture (which holds a process-wide
+            // guard) must go before the next one starts.
+            drop(broker);
+            adapter
+        };
+        let drain = |adapter: &mut IbusEngineAdapter, fail: bool| {
+            let mut emitted = Vec::new();
+            let result = adapter.drain_completed_commands_with(|actions| {
+                emitted.extend_from_slice(actions);
+                if fail {
+                    Err("commit signal failed")
+                } else {
+                    Ok(())
+                }
+            });
+            (result, emitted)
+        };
+
+        let mut delivered = completed("category-delivered");
+        let (result, emitted) = drain(&mut delivered, false);
+        assert_eq!(result, Ok(1));
+        assert!(emitted.contains(&IbusAction::CommitText("from-broker".into())));
+        let delivered = (
+            delivered.last_replacement_state(),
+            delivered.last_expansion_outcome(),
+        );
+        assert_eq!(
+            delivered,
+            (Some(State::Emitted), Some(Outcome::EmittedUnverified))
+        );
+
+        let mut partial = completed("category-partial");
+        let (result, emitted) = drain(&mut partial, true);
+        assert_eq!(result, Err("commit signal failed"));
+        assert!(!emitted.is_empty());
+        assert_eq!(
+            drain(&mut partial, false),
+            (Ok(0), Vec::new()),
+            "never retried"
+        );
+        let partial = (
+            partial.last_replacement_state(),
+            partial.last_expansion_outcome(),
+        );
+        assert_eq!(
+            partial,
+            (
+                Some(State::PartialUnknown),
+                Some(Outcome::UnknownPartialEmission)
+            )
+        );
+
+        let mut refused = completed("category-refused");
+        refused.set_surrounding_text("other", 5, 5);
+        assert_eq!(drain(&mut refused, false), (Ok(0), Vec::new()));
+        let refused = (
+            refused.last_replacement_state(),
+            refused.last_expansion_outcome(),
+        );
+        assert_eq!(refused, (Some(State::Refused), None));
+
+        let mut retired = completed("category-retired");
+        let before = retired.last_replacement_state();
+        retired.apply_profile_choice(crate::ProfileChoice::Pause(
+            crate::ProfilePause::ProfileUnavailable,
+        ));
+        assert_eq!(drain(&mut retired, false), (Ok(0), Vec::new()));
+        let retired = (
+            retired.last_replacement_state(),
+            retired.last_expansion_outcome(),
+        );
+        assert_eq!(retired, (before, None));
+        assert_ne!(retired.0, Some(State::Refused));
+
+        let categories = [delivered, partial, refused, retired];
+        for (index, category) in categories.iter().enumerate() {
+            assert!(
+                !categories[index + 1..].contains(category),
+                "{categories:?}"
+            );
+        }
     }
 
     #[test]
