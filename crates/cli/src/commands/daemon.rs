@@ -2,11 +2,13 @@
 
 use super::Args;
 use crate::*;
+use std::io::IsTerminal;
 
 pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
     let status_argument = args.next();
     let requested_json = status_argument.as_deref() == Some("--json");
-    if status_argument.is_some() && !requested_json {
+    let requested_raw = requested == "status" && status_argument.as_deref() == Some("--raw");
+    if status_argument.is_some() && !requested_json && !requested_raw {
         usage_bail!("usage: wayexpand {requested} [--json]");
     }
     if args.next().is_some() {
@@ -44,6 +46,13 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
             status["daemon_build_warning"] = serde_json::json!(build_warning);
         }
         println!("{status}");
+    } else if requested == "status" && !requested_raw && std::io::stdout().is_terminal() {
+        // A person at a terminal gets a short answer; pipes and scripts keep
+        // the full key=value report (also `--raw`).
+        print!("{}", human_status(&status_as_json(&response)?));
+        if let Some(warning) = build_warning {
+            eprintln!("warning: {warning}");
+        }
     } else {
         print!("{response}");
         if let Some(warning) = build_warning {
@@ -51,6 +60,87 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A few lines a person can read: is it running, is it expanding (and if
+/// not, why, in words), which library, and where to go next.
+pub(crate) fn human_status(status: &serde_json::Value) -> String {
+    let text = |key: &str| status.get(key).and_then(serde_json::Value::as_str);
+    let flag = |key: &str| status.get(key).and_then(serde_json::Value::as_bool);
+    let mut out = String::new();
+    let companion = crate::doctor::status::is_ibus_control_companion(status);
+    if companion {
+        out.push_str("WayExpand is running on the IBus route.\n");
+        out.push_str("  Expanding: done by the WayExpand IBus input source; check it with `wayexpand ibus status`.\n");
+        out.push_str("  This service: Quick Picker and hotkey output.\n");
+        if flag("paused") == Some(true) {
+            // The engine, not this service, matches: say what was paused
+            // and where the engine's own state is shown.
+            out.push_str("  Paused: this service is paused; `wayexpand ibus status` shows whether the IBus engine is paused too. `wayexpand resume` resumes.\n");
+        }
+    } else {
+        out.push_str(&format!(
+            "WayExpand is {}.\n",
+            match text("state") {
+                Some("running" | "connected") => "running",
+                Some(other) => other,
+                None => "in an unknown state",
+            }
+        ));
+        let expanding = match (flag("paused"), flag("matching_available")) {
+            (Some(true), _) => "no, paused (run `wayexpand resume`)".to_owned(),
+            (_, Some(true)) => "yes".to_owned(),
+            (_, Some(false)) => format!(
+                "no, {}",
+                match text("matching_unavailable_reason").unwrap_or("unknown") {
+                    "capture_disconnected" => "no keyboard capture is connected",
+                    "keyboard_layout_unavailable" => "the keyboard layout is unknown",
+                    "replacement_route_unavailable" =>
+                        "no way to type the replacement is connected",
+                    "replacement_not_admitted" => "the safety setting refuses replacing text here",
+                    // The daemon reports this reason while the library is
+                    // still loading too; only a finished load can have failed.
+                    "configuration_unhealthy" if text("config_state") == Some("loading") =>
+                        "waiting for the snippet library to load",
+                    "configuration_unhealthy" => "the snippet library did not load",
+                    "organization_policy_route_incompatible" =>
+                        "your organization's policy does not allow this typing route",
+                    "profile_assignments_unavailable" =>
+                        "the application profile assignment file cannot be read (run `wayexpand profile reset-assignments`)",
+                    "application_scope_unknown" => "the focused application is not identified",
+                    "application_scope_denied" =>
+                        "the focused application is not in the allowed list",
+                    "paused" => "paused (run `wayexpand resume`)",
+                    other => other,
+                }
+            ),
+            _ => "unknown".to_owned(),
+        };
+        out.push_str(&format!("  Expanding: {expanding}\n"));
+        if let (Some(source), Some(backend)) = (text("source"), text("backend")) {
+            out.push_str(&format!(
+                "  Route: reads keys with {source}, types with {backend}\n"
+            ));
+        }
+    }
+    if let Some(config) = text("config") {
+        let snippets = status
+            .get("config_enabled_expansions")
+            .and_then(serde_json::Value::as_u64)
+            .map(|count| format!(", {count} snippet(s) enabled"))
+            .unwrap_or_default();
+        let state = match text("config_state") {
+            Some("ok") | None => String::new(),
+            // A library switch (an application profile) or a reload is
+            // still being loaded; nothing is wrong with it yet.
+            Some("loading") => " — loading".to_owned(),
+            Some("reload-rejected") => " — last edit rejected; run `wayexpand validate`".to_owned(),
+            Some(other) => format!(" — {other}; run `wayexpand validate`"),
+        };
+        out.push_str(&format!("  Library: {config}{snippets}{state}\n"));
+    }
+    out.push_str("Problems: `wayexpand debug`   Everything: `wayexpand status --raw`\n");
+    out
 }
 
 fn daemon_build_warning(

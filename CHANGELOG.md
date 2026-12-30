@@ -4,6 +4,33 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --check` tells a route that was set up before but is not
+  active now (a stopped service, another input source selected) or that
+  waits for a logout from one never set up, using enabled services, the
+  registered IBus engine and the logout continuation rather than only the
+  running service. With IBus as the route, `wayexpand debug` reports a
+  refused replacement consent and the engine's unreadable profile
+  assignments as errors. `wayexpand status` explains an organization-policy
+  refusal and shows a library still loading as loading, not as a rejected
+  edit; the bare `wayexpand` line asks the running service even without the
+  default configuration and, on the IBus route, does not present the
+  service's pause as the engine's. `wayexpand why -- '-sig'` checks a trigger
+  that starts with a dash; a trigger check has no `--json` form, and the
+  help says the check shows the trigger given (WX-1229D-10..12).
+- First setup and troubleshooting are simpler:
+  - `wayexpand debug` no longer reports "the active capture route cannot
+    currently match text" on the IBus route, where the running service
+    captures no typing by design.
+  - `wayexpand status` at a terminal says in a few lines whether WayExpand
+    is expanding and, if not, why; scripts and `--raw` keep the full report.
+  - A bare `wayexpand` at a terminal starts with one line saying where you
+    stand (not set up, not running, paused, not expanding, or running) and
+    the command to run next.
+  - `wayexpand why ';sig'` checks the trigger in the same run, instead of a
+    second `wayexpand explain` command.
+  - `wayexpand setup --check` says "Not set up yet" and sends a first-time
+    user to `wayexpand setup --apply` rather than to one of its repair
+    steps, and says "Set up and running" once it is.
 - A `wayexpand setup` run finishing a GNOME setup paused for logout lists,
   in its plan, every choice recorded before the logout that it does not
   repeat (a raw-keyboard fallback recorded by an earlier release, which is
