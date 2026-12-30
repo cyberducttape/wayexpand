@@ -60,6 +60,21 @@ fn matching_scope_unavailable_reason(
     }
 }
 
+/// WX-1229D-06: an unreadable assignment file pauses every application (see
+/// `focus.rs`), so the one effective answer says so, unless a reason that
+/// explains more (the user's pause, a configuration failure, a route fault)
+/// already applies.
+fn effective_matching_reason(
+    scope_reason: &'static str,
+    profile_assignments_unavailable: bool,
+) -> &'static str {
+    if profile_assignments_unavailable && scope_reason == "none" {
+        "profile_assignments_unavailable"
+    } else {
+        scope_reason
+    }
+}
+
 fn replacement_is_admitted(
     injection: &InjectorCapabilities,
     mode: wayexpand_core::CompatibilityMode,
@@ -520,6 +535,8 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         terminal_apps_only,
         capture_app_scope_state,
     );
+    let matching_unavailable_reason =
+        effective_matching_reason(matching_unavailable_reason, profile_assignments_unavailable);
     let matching_available = matching_unavailable_reason == "none";
     let (
         window_context_available,
@@ -1061,5 +1078,15 @@ mod matching_reason_tests {
             capture_app_scope_state(true, true, false),
             "outside_allowlist"
         );
+    }
+
+    #[test]
+    fn unreadable_assignments_make_matching_unavailable_with_their_own_reason() {
+        use super::effective_matching_reason as effective;
+        assert_eq!(effective("none", true), "profile_assignments_unavailable");
+        assert_eq!(effective("none", false), "none");
+        for explains_more in ["paused", "configuration_unhealthy", "capture_disconnected"] {
+            assert_eq!(effective(explains_more, true), explains_more);
+        }
     }
 }

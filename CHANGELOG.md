@@ -4,6 +4,24 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Profiles (WX-1229D-02..07, 14): `profile reset-assignments` inspects the
+  moved-aside file through one non-blocking, no-follow descriptor with a
+  size limit (a FIFO, symlink or oversized file no longer blocks or misleads
+  recovery) and also recognizes a hotkeys-only library. The `profiles/active`
+  marker is read the same way; one naming the now-reserved `applications`
+  no longer breaks every profile command: it is repaired under the profiles
+  directory lock, including after an interrupted recovery, and no command
+  writes the current library back to `applications.toml`. `profile create`
+  saves the current library into the previously active profile first, and
+  switching to the active profile no longer discards edits made since it was
+  activated. Installation settings carried into an inline `settings = {...}`
+  table keep the profile valid TOML. While a profile is served the daemon
+  also watches the primary library, so its installation settings reach the
+  profile without `wayexpand reload`, and the IBus engine pauses an assigned
+  application rather than serve a profile built for an older primary. Status
+  reports `matching_available=false` with reason
+  `profile_assignments_unavailable` while the assignment file is unreadable,
+  and `wayexpand why`, health, setup and the GUI explain it.
 - The IBus engine reloads only the application profiles that changed;
   with 100 assigned profiles an edit to one now takes about 12 ms instead of
   rebuilding all of them (about 1.2 s).

@@ -658,6 +658,15 @@ impl Strings {
             (Problem::RouteStatusUnknown, Id) => {
                 "Layanan berjalan, tetapi rute pengetikan aktif tidak dapat diketahui."
             }
+            (Problem::ProfileAssignmentsUnavailable, En) => {
+                "The application profile assignment file cannot be read, so expansion is paused in every application."
+            }
+            (Problem::ProfileAssignmentsUnavailable, De) => {
+                "Die Datei mit den Anwendungsprofil-Zuordnungen ist nicht lesbar, daher ist die Ersetzung in jeder Anwendung pausiert."
+            }
+            (Problem::ProfileAssignmentsUnavailable, Id) => {
+                "Berkas penetapan profil aplikasi tidak dapat dibaca, jadi ekspansi dijeda di setiap aplikasi."
+            }
         }
     }
 
@@ -1408,6 +1417,15 @@ impl Strings {
             }
             (Problem::NoTypingRoute, Id) => {
                 "Siapkan rute input melalui penyiapan terpandu. Quick Picker tetap tersedia untuk salin dan tempel."
+            }
+            (Problem::ProfileAssignmentsUnavailable, En) => {
+                "Run `wayexpand profile reset-assignments` in a terminal. It explains the problem, names a permission repair, or moves the file aside and keeps it. Then check again."
+            }
+            (Problem::ProfileAssignmentsUnavailable, De) => {
+                "Führen Sie `wayexpand profile reset-assignments` in einem Terminal aus. Es erklärt das Problem, nennt eine Rechtekorrektur oder legt die Datei beiseite und behält sie. Prüfen Sie dann erneut."
+            }
+            (Problem::ProfileAssignmentsUnavailable, Id) => {
+                "Jalankan `wayexpand profile reset-assignments` di terminal. Perintah itu menjelaskan masalahnya, menyebut perbaikan izin, atau memindahkan berkas dan menyimpannya. Lalu periksa lagi."
             }
             (_, En) => {
                 "Follow the action shown here, then refresh this diagnosis. Quick Picker can copy a snippet for manual paste while expansion is unavailable."

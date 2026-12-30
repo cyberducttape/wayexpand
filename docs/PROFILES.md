@@ -74,13 +74,30 @@ permissions it prints the exact `chmod`/`chown` to run and moves nothing; a
 file that is invalid, too large or not a regular file is moved aside to
 `applications.toml.broken-<time>` beside it (after confirmation, or with
 `--yes`), leaving no assignments. Nothing is deleted, so the old assignments
-can be copied back by hand.
+can be copied back by hand. If the moved file holds snippets or hotkeys (an
+older release let `profile create applications` write a library there), the
+command says so and names where to copy it to keep it as a profile.
+
+An older release could also leave `profiles/active` naming `applications`.
+Every profile command now repairs that marker under the profiles directory
+lock: the current library, which that profile served, is left unchanged, no
+profile is marked active, and no command ever writes the current library
+back to `applications.toml`. `reset-assignments` repairs it too, including
+after an earlier recovery that moved the file aside but was interrupted
+before the marker was fixed.
 
 A daemon that starts while the assignment file cannot be read keeps running
 with matching paused in every application, rather than refusing to start or
 serving an application the wrong library; `wayexpand health` and `wayexpand
-status` say so. After the file is repaired, `wayexpand reload` (which
-`reset-assignments` sends itself) resumes matching. A file that breaks after
+status` say so (`matching_available=false` with
+`matching_unavailable_reason=profile_assignments_unavailable`, unless the
+user's pause or a configuration failure explains more). After the file is
+repaired, a reload resumes matching. When `reset-assignments` moves a file
+aside for the default configuration it requests that reload itself; after a
+permission repair (the `chmod`/`chown` it prints), a manual fix, or when
+WayExpand runs with a custom configuration, run `wayexpand reload` yourself,
+with the same `WAYEXPAND_CONFIG` and `WAYEXPAND_SOCKET` as the daemon that
+serves that configuration so the reload reaches the right service. A file that breaks after
 a successful start keeps the last valid assignments, as the IBus engine
 does.
 The GUI shows the runtime-selected profile and distinguishes an in-progress

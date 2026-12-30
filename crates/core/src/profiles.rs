@@ -111,6 +111,16 @@ impl InstallationSettings {
         {
             document.insert("settings", toml_edit::table());
         }
+        // An inline `settings = { ... }` cannot hold the primary's values
+        // as written: a trailing comment or a commented multi-line array
+        // would end the inline table early and make the profile invalid
+        // TOML. Such a table becomes a regular `[settings]` table, which
+        // holds any value the primary's own table could (WX-1229D-05).
+        if let Some(item) = document.get_mut("settings") {
+            if let Some(inline) = item.as_inline_table().cloned() {
+                *item = toml_edit::Item::Table(inline.into_table());
+            }
+        }
         if let Some(settings) = document
             .get_mut("settings")
             .and_then(toml_edit::Item::as_table_like_mut)
@@ -118,7 +128,13 @@ impl InstallationSettings {
             for key in Self::KEYS {
                 match primary_settings.and_then(|table| table.get(key)) {
                     Some(value) => {
-                        settings.insert(key, value.clone());
+                        let mut value = value.clone();
+                        // Values from an inline primary table carry no
+                        // line structure; give each the usual ` = ` spacing.
+                        if let Some(value) = value.as_value_mut() {
+                            value.decor_mut().set_prefix(" ");
+                        }
+                        settings.insert(key, value);
                     }
                     None => {
                         settings.remove(key);
@@ -567,6 +583,37 @@ impl ProfileAssignments {
         }
     }
 
+    /// Whether a moved-aside assignment file is really a snippet library (an
+    /// older release let `profile create applications` write one here), so
+    /// recovery can say where its snippets went. Inspection never blocks or
+    /// follows links: the file is opened once with `O_NOFOLLOW|O_NONBLOCK`,
+    /// must be a regular file by its descriptor, and is read only up to the
+    /// configuration size limit. Anything else (a FIFO, a symlink, a device,
+    /// an oversized or non-UTF-8 file, unparsable TOML) answers `false`; the
+    /// file is never modified (WX-1229D-02, WX-1229D-03).
+    pub fn holds_snippet_library(path: &Path) -> bool {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return false;
+        };
+        let limit = crate::limits::MAX_CONFIG_BYTES as u64;
+        match file.metadata() {
+            Ok(opened) if opened.file_type().is_file() && opened.len() <= limit => {}
+            _ => return false,
+        }
+        let mut bytes = Vec::new();
+        if file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit {
+            return false;
+        }
+        std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| crate::Config::parse(text).ok())
+            .is_some_and(|config| !config.expansion.is_empty() || !config.hotkey.is_empty())
+    }
+
     /// Move an unusable assignment file aside to `applications.toml.broken-
     /// <seconds>` beside it (nothing is deleted), leaving no assignments.
     /// Refuses unless [`Self::recovery`] says the file must be set aside.
@@ -731,6 +778,68 @@ mod tests {
         assert!(carried.config.settings.ibus_terminal_preedit);
     }
 
+    /// WX-1229D-05: carrying installation settings yields valid TOML for
+    /// every layout of the profile's and the primary's settings, and keeps
+    /// the profile's snippets (including legacy ones without IDs).
+    #[test]
+    fn carried_settings_are_valid_toml_for_every_layout() {
+        let loaded = |text: &str| crate::LoadedConfig::from_text(text.to_owned()).unwrap();
+        let commented = loaded(
+            "[settings]\nibus_terminal_preedit = true # chosen by setup\nterminal_apps = [\n  \"org.kde.konsole\", # KDE\n  \"org.gnome.Ptyxis\",\n]\n",
+        );
+        let inline_primary = loaded(
+            "settings = { ibus_terminal_preedit = true, terminal_apps = [\"org.kde.konsole\", \"org.gnome.Ptyxis\"] }\n",
+        );
+        let dotted_primary = loaded(
+            "settings.ibus_terminal_preedit = true\nsettings.terminal_apps = [\"org.kde.konsole\", \"org.gnome.Ptyxis\"]\n",
+        );
+        let snippets = "[[expansion]]\ntrigger = \";w\"\nreplacement = \"Work\"\n";
+        let profiles = [
+            format!(
+                "settings = {{ max_buffer_chars = 96, terminal_paste = \"always\" }}\n{snippets}"
+            ),
+            format!("[settings]\nmax_buffer_chars = 96 # mine\n\n{snippets}"),
+            format!("settings.max_buffer_chars = 96\n{snippets}"),
+            snippets.to_owned(),
+            String::new(),
+        ];
+        for primary in [&commented, &inline_primary, &dotted_primary] {
+            for profile in &profiles {
+                let carried = InstallationSettings::carry_into(&loaded(profile), primary)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{profile:?} from {:?}: {}",
+                            primary.source(),
+                            error.safe_summary()
+                        )
+                    });
+                // The result parses on its own, as the switch will save it.
+                let reparsed = crate::LoadedConfig::from_text(carried.source().to_owned())
+                    .unwrap_or_else(|error| {
+                        panic!("{}: {}", carried.source(), error.safe_summary())
+                    });
+                let settings = &reparsed.config.settings;
+                assert!(settings.ibus_terminal_preedit, "{}", carried.source());
+                assert_eq!(
+                    settings.terminal_apps,
+                    ["org.kde.konsole", "org.gnome.Ptyxis"],
+                    "{}",
+                    carried.source()
+                );
+                assert_eq!(settings.terminal_paste, crate::TerminalPaste::default());
+                if profile.contains("96") {
+                    assert_eq!(settings.max_buffer_chars, 96, "{}", carried.source());
+                }
+                assert_eq!(
+                    reparsed.config.expansion.len(),
+                    usize::from(profile.contains("[[expansion]]")),
+                    "{}",
+                    carried.source()
+                );
+            }
+        }
+    }
+
     /// Every `[settings]` field is classified: a new field fails to build
     /// here until it is listed as installation-wide (copied by
     /// `InstallationSettings`) or as the library's own (WX-1229C-05).
@@ -802,6 +911,73 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
+    }
+
+    /// WX-1229D-02/03: inspecting a moved-aside file recognizes a snippet
+    /// library (snippets or hotkeys only), never blocks on a FIFO, never
+    /// follows a link, rejects oversized and non-UTF-8 files, and leaves the
+    /// file unchanged.
+    #[test]
+    fn inspecting_a_moved_aside_file_is_bounded_and_never_follows_links() {
+        let directory = private_directory();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let snippets = write(
+            "snippets",
+            b"[[expansion]]\ntrigger = ';sig'\nreplacement = 'Best'\n",
+        );
+        let hotkeys = write(
+            "hotkeys",
+            b"[[hotkey]]\nchord = 'Ctrl+Alt+T'\ncommand = { program = 'konsole' }\n",
+        );
+        let assignments = write("assignments", b"[applications]\n'org.example' = 'work'\n");
+        let malformed = write("malformed", b"[[expansion]\ntrigger = \n");
+        let not_utf8 = write(
+            "not-utf8",
+            b"[[expansion]]\ntrigger = ';\xff'\nreplacement = 'x'\n",
+        );
+        let oversized = directory.join("oversized");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(crate::limits::MAX_CONFIG_BYTES as u64 + 1)
+            .unwrap();
+        let fifo = directory.join("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let link_to_file = directory.join("link-to-file");
+        std::os::unix::fs::symlink(&snippets, &link_to_file).unwrap();
+        let link_to_fifo = directory.join("link-to-fifo");
+        std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
+
+        let before = std::fs::read(&snippets).unwrap();
+        assert!(ProfileAssignments::holds_snippet_library(&snippets));
+        assert!(ProfileAssignments::holds_snippet_library(&hotkeys));
+        assert_eq!(std::fs::read(&snippets).unwrap(), before);
+        for path in [
+            &assignments,
+            &malformed,
+            &not_utf8,
+            &oversized,
+            &fifo,
+            &link_to_file,
+            &link_to_fifo,
+            &directory,
+            &directory.join("missing"),
+        ] {
+            assert!(
+                !ProfileAssignments::holds_snippet_library(path),
+                "{}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

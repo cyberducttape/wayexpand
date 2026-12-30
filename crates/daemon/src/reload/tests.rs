@@ -1051,6 +1051,8 @@ fn fleet_directory_changes_are_detected() {
         fleet_directories: vec![(layer.clone(), files::directory_identity(&layer))],
         config_path: root.join("missing.toml"),
         resolved_parent: None,
+        primary_path: None,
+        resolved_primary_parent: None,
     };
     assert!(!watcher.layout_changed(), "still missing");
     fs::create_dir(&layer).unwrap();
@@ -1194,7 +1196,8 @@ fn an_edit_before_a_switched_library_watcher_attaches_is_applied() {
 
     save_atomically(&second_directory, &second, "edited-before-attach");
     thread::sleep(Duration::from_millis(100));
-    let watcher = start_config_watcher(&second, config.fleet, Arc::clone(&config.watch_dirty));
+    let watcher =
+        start_config_watcher(&second, None, config.fleet, Arc::clone(&config.watch_dirty));
     assert!(watcher.is_some(), "the configuration watcher did not start");
     handoff.send((second.clone(), watcher)).unwrap();
     wait_for_insert_without_polling(
@@ -1672,5 +1675,76 @@ fn a_profile_inherits_the_primary_installation_settings() {
     config.reload_now();
     config.finish_pending_reload();
     assert_eq!(config.status_state(), "reload-rejected");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// WX-1229D-04: while a profile is served, an edit to the primary library's
+/// installation settings reaches it through the watcher alone, with the
+/// integrity poll held off and no explicit reload.
+#[test]
+fn a_served_profile_follows_primary_edits_without_a_reload() {
+    let (directory, path, mut config) = watched_test_config();
+    let profiles = directory.join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = profiles.join("work.toml");
+    write_config(&profile, &config_text("work"));
+    config.switch_path(profile.clone());
+    wait_for_insert_without_polling(&mut config, "work", "the profile was not served");
+    // Wait for the watcher for the profile (and its primary) to be installed.
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    while config.watcher_update.is_some() || config._watcher.is_none() {
+        config.last_integrity_check = Instant::now();
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        assert!(
+            Instant::now() < deadline,
+            "the profile watcher was not installed"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        config.engine.terminal_paste(),
+        wayexpand_core::TerminalPaste::default()
+    );
+    // Drain the rescan the watcher's installation requested, so only the
+    // edit below can start the next build.
+    let settle = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle
+        || config.watch_check_after.is_some()
+        || config.in_flight.is_some()
+    {
+        config.last_integrity_check = Instant::now();
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        assert!(Instant::now() < deadline, "the profile did not settle");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let temporary = directory.join("config.toml.tmp");
+    write_config(
+        &temporary,
+        &format!(
+            "[settings]\nterminal_paste = \"always\"\n{}",
+            config_text("old")
+        ),
+    );
+    fs::rename(&temporary, &path).unwrap();
+    let deadline = Instant::now() + WATCHER_DEADLINE;
+    loop {
+        config.last_integrity_check = Instant::now();
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        if config.engine.terminal_paste() == wayexpand_core::TerminalPaste::Always {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the served profile did not follow the primary's installation settings"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Still the profile's own snippets.
+    assert!(inserts(&mut config, "work"));
     fs::remove_dir_all(directory).unwrap();
 }

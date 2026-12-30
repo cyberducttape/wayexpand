@@ -50,6 +50,12 @@ pub(crate) struct ProfileLibraries {
     pub(crate) generation: u64,
     /// `None`: the profile's library could not be loaded or validated.
     libraries: HashMap<String, Option<Arc<ValidatedConfig>>>,
+    /// The primary library's installation settings these profiles were
+    /// built with. The factory publishes the primary separately, so a
+    /// context can see a newer primary before the matching profiles; it
+    /// then pauses instead of serving a profile with settings the user
+    /// already changed (WX-1229D-04). `None`: no primary to compare with.
+    installation: Option<InstallationSettings>,
 }
 
 impl ProfileLibraries {
@@ -68,6 +74,13 @@ impl ProfileLibraries {
                 validated: Arc::clone(primary),
             },
             ProfileSelection::Assigned(name) => match self.libraries.get(name) {
+                Some(Some(_))
+                    if self.installation.as_ref().is_some_and(|built_with| {
+                        *built_with != InstallationSettings::of(&primary.config().settings)
+                    }) =>
+                {
+                    ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+                }
                 Some(Some(validated)) => ProfileChoice::Library {
                     profile: Some(name.to_owned()),
                     validated: Arc::clone(validated),
@@ -94,6 +107,7 @@ impl ProfileLibraries {
             },
             assignments_unavailable: false,
             sources_unsettled: false,
+            installation: None,
             generation: 0,
             libraries: libraries
                 .iter()
@@ -534,6 +548,7 @@ fn refresh_with(
                 ProfileLibraries {
                     assignments,
                     libraries: profile_libraries,
+                    installation: before.installation.clone(),
                     ..ProfileLibraries::default()
                 },
                 assignments_error,
@@ -570,6 +585,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use wayexpand_core::Config;
+
+    /// A new private directory under the temporary directory, created
+    /// exclusively (never one that already exists) with an unpredictable
+    /// name and mode 0700 (WX-1229D-14).
+    fn private_temp_root(label: &str) -> std::path::PathBuf {
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::DirBuilderExt;
+        loop {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            );
+            let path = std::env::temp_dir().join(format!("{label}-{:016x}", hasher.finish()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("creating {}: {error}", path.display()),
+            }
+        }
+    }
 
     fn validated(source: &str) -> Arc<ValidatedConfig> {
         Arc::new(Config::parse(source).unwrap().validate_snapshot().unwrap())
@@ -629,14 +667,7 @@ mod tests {
     /// whose file did not change and loads only the changed one.
     #[test]
     fn a_rebuild_reuses_unchanged_profiles() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-reuse-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-reuse");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -683,17 +714,32 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// This process's resident memory, for the measurement below.
+    fn resident_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?
+                        .trim()
+                        .trim_end_matches(" kB")
+                        .parse()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
     /// WX-1229C-09: cost of one loader rebuild and of an unchanged poll
-    /// for 1, 10, 50 and 100 assigned profiles of 50 snippets each. Run with
+    /// for 1, 10, 50 and 100 assigned profiles of 50 snippets each, the
+    /// resident memory while they are served, and that unassigned profiles
+    /// are released (WX-1229D-14). Run with
     /// `cargo test -p wayexpand-backend-ibus --release loader_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "measurement; prints timings"]
     fn loader_cost_by_profile_count() {
         for count in [1usize, 10, 50, 100] {
-            let root = std::env::temp_dir().join(format!(
-                "wayexpand-ibus-profile-bench-{}-{count}",
-                std::process::id()
-            ));
+            let root = private_temp_root("wayexpand-ibus-profile-bench");
             private_dir(&root);
             let primary_path = root.join("expansions.toml");
             private_file(&primary_path, "");
@@ -758,11 +804,74 @@ mod tests {
                 &mut built,
             );
             let one_edit = started.elapsed();
+            let served_kib = resident_kib();
+            // WX-1229D-14: profiles no longer assigned are released, not
+            // kept by the reuse cache.
+            let kept = Arc::downgrade(
+                slot.lock().unwrap().libraries[&format!("p{}", count - 1)]
+                    .as_ref()
+                    .unwrap(),
+            );
+            private_file(&profiles.join("applications.toml"), "[applications]\n");
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            assert!(slot.lock().unwrap().libraries.is_empty());
+            assert!(
+                kept.upgrade().is_none(),
+                "an unassigned profile stayed in memory"
+            );
             eprintln!(
-                "profiles={count:>3} rebuild={rebuild:?} one_profile_edited={one_edit:?} unchanged_poll={poll:?}"
+                "profiles={count:>3} rebuild={rebuild:?} one_profile_edited={one_edit:?} unchanged_poll={poll:?} resident_kib_while_served={served_kib} resident_kib_after_unassigning={}",
+                resident_kib()
             );
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// WX-1229D-04: the primary and the profiles are published separately.
+    /// A context that sees a newer primary before the profiles rebuilt for
+    /// it pauses an assigned application instead of serving the profile
+    /// with stale installation settings.
+    #[test]
+    fn profiles_built_for_another_primary_are_not_served() {
+        let old_primary = validated("[settings]\nterminal_paste = 'off'\n");
+        let new_primary = validated("[settings]\nterminal_paste = 'always'\n");
+        let work = validated("[[expansion]]\ntrigger = ';w'\nreplacement = 'Work'\n");
+        let mut libraries =
+            ProfileLibraries::for_tests(&[("org.example.work", "work")], &[("work", Some(work))]);
+        libraries.installation = Some(InstallationSettings::of(&old_primary.config().settings));
+        // The factory published the new primary first: the old build of the
+        // profile is not served with settings the user already changed.
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &new_primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        // Applications on the primary library are unaffected.
+        assert!(matches!(
+            libraries.choose(Some("org.example.mail"), &new_primary),
+            ProfileChoice::Library { profile: None, .. }
+        ));
+        // Once the profiles are rebuilt for the new primary, it is served.
+        libraries.installation = Some(InstallationSettings::of(&new_primary.config().settings));
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &new_primary),
+            ProfileChoice::Library {
+                profile: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &old_primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
     }
 
     /// WX-1229C-05: a profile is served with the primary library's
@@ -772,14 +881,7 @@ mod tests {
     /// settings change.
     #[test]
     fn profiles_inherit_the_primary_installation_settings() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-settings-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-settings");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -842,14 +944,7 @@ mod tests {
     /// and keeps the last valid assignments when the file is rejected.
     #[test]
     fn the_loader_follows_profile_files_and_fails_closed() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profiles-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profiles");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -1007,14 +1102,7 @@ mod tests {
     /// mode) still clears a cached assignment failure.
     #[test]
     fn repairing_the_profile_directory_clears_the_pause() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-dir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-dir");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");
@@ -1062,14 +1150,7 @@ mod tests {
     /// an exact point, through the hook) are never published as built.
     #[test]
     fn only_a_coherent_generation_is_published() {
-        let root = std::env::temp_dir().join(format!(
-            "wayexpand-ibus-profile-generation-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = private_temp_root("wayexpand-ibus-profile-generation");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
         private_file(&primary_path, "");

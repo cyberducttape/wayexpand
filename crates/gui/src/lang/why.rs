@@ -161,6 +161,15 @@ impl Strings {
                 "Das Matching ist aus einem Grund aus, den diese Version nicht kennt."
             }
             (B::Other, Id) => "Pencocokan mati karena alasan yang tidak dikenal versi ini.",
+            (B::ProfileAssignmentsUnavailable, En) => {
+                "The application profile assignment file cannot be read, so matching is paused in every application."
+            }
+            (B::ProfileAssignmentsUnavailable, De) => {
+                "Die Datei mit den Anwendungsprofil-Zuordnungen ist nicht lesbar, daher ist das Matching in jeder Anwendung pausiert."
+            }
+            (B::ProfileAssignmentsUnavailable, Id) => {
+                "Berkas penetapan profil aplikasi tidak dapat dibaca, jadi pencocokan dijeda di setiap aplikasi."
+            }
         }
     }
 
@@ -176,6 +185,15 @@ impl Strings {
             }
             (B::ConfigurationUnhealthy, Id) => {
                 "Perbaiki galat yang ditampilkan di pustaka, lalu simpan."
+            }
+            (B::ProfileAssignmentsUnavailable, En) => {
+                "Run `wayexpand profile reset-assignments` in a terminal; it explains the problem and keeps the file."
+            }
+            (B::ProfileAssignmentsUnavailable, De) => {
+                "Führen Sie `wayexpand profile reset-assignments` in einem Terminal aus; es erklärt das Problem und behält die Datei."
+            }
+            (B::ProfileAssignmentsUnavailable, Id) => {
+                "Jalankan `wayexpand profile reset-assignments` di terminal; perintah itu menjelaskan masalahnya dan menyimpan berkasnya."
             }
             (_, En) => "Follow the next step shown at the top of this window.",
             (_, De) => "Folgen Sie dem nächsten Schritt oben in diesem Fenster.",

@@ -518,7 +518,7 @@ impl ReloadableConfig {
                 }
             })?;
         let watch_dirty = Arc::new(AtomicBool::new(false));
-        let watcher = start_config_watcher(&path, fleet, Arc::clone(&watch_dirty));
+        let watcher = start_config_watcher(&path, None, fleet, Arc::clone(&watch_dirty));
         publish_watcher_state(watcher.as_ref());
         let watcher_retry_at = watcher
             .as_ref()
@@ -747,13 +747,14 @@ impl ReloadableConfig {
     /// reactor. Watch setup canonicalizes paths and touches filesystem state.
     fn start_watcher_update(&mut self) {
         let path = self.path.clone();
+        let inherit_from = (self.path != self.primary_path).then(|| self.primary_path.clone());
         let fleet = self.fleet;
         let dirty = Arc::clone(&self.watch_dirty);
         let (sender, receiver) = mpsc::sync_channel(1);
         match thread::Builder::new()
             .name("wayexpand-config-watcher".into())
             .spawn(move || {
-                let watcher = start_config_watcher(&path, fleet, dirty);
+                let watcher = start_config_watcher(&path, inherit_from.as_deref(), fleet, dirty);
                 let _ = sender.send((path, watcher));
             }) {
             Ok(_) => self.watcher_update = Some(receiver),

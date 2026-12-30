@@ -139,6 +139,7 @@ fn classify_health(
                 "replacement_not_admitted" => "replacement_not_admitted",
                 "application_scope_unknown" => "focus_identity_unavailable",
                 "application_scope_denied" => "application_scope_denied",
+                "profile_assignments_unavailable" => "profile_assignments_unavailable",
                 "none" => "output_not_healthy",
                 _ => "status_incomplete",
             }

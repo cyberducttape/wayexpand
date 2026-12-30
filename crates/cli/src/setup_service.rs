@@ -1770,6 +1770,10 @@ pub(crate) fn assess_route_status(
         Some("application_scope_denied") => RouteReadiness::AwaitingCompatibleApplication {
             reason: "the focused application is outside the configured application scope".into(),
         },
+        Some("profile_assignments_unavailable") => RouteReadiness::ConnectedButBlocked {
+            reason: "the application profile assignment file cannot be read, so matching is paused in every application".into(),
+            remediation: "run `wayexpand profile reset-assignments`, then retry setup".into(),
+        },
         Some("paused") => RouteReadiness::ConnectedButBlocked {
             reason: "WayExpand is paused".into(),
             remediation: "run `wayexpand resume`, then retry setup".into(),

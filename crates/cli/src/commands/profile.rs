@@ -69,6 +69,11 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         Some(lock_profiles(&root)?)
     };
     let active_path = root.join("active");
+    if action != "list" {
+        if let Some(name) = repair_reserved_active_marker(&active_path)? {
+            reserved_marker_note(&name);
+        }
+    }
     let active = read_profile_active(&active_path)?;
     let assignments_path = root.join("applications.toml");
     let assignments = if action == "list" && !root.exists() {
@@ -143,6 +148,14 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     error.safe_summary()
                 ))
             })?;
+            // WX-1229D-07: `create` saves the current library as the new
+            // profile and makes it active. The previously active profile
+            // first gets the current library too, as `switch` does, so edits
+            // made since it was activated stay with it. A failure before
+            // the marker is written leaves the previous profile active.
+            if let Some(previous) = active.as_deref() {
+                checkpoint_profile(&root, previous, current.source())?;
+            }
             Config::save_atomic_text(&target, current.source()).map_err(|error| {
                 config_error(format!("could not save profile: {}", error.safe_summary()))
             })?;
@@ -152,6 +165,13 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         "switch" => {
             let name = name.as_deref().unwrap();
             validate_profile_name(name)?;
+            if active.as_deref() == Some(name) {
+                // The current library is this profile's live copy; loading
+                // its last checkpoint would discard edits made since
+                // (WX-1229D-07).
+                println!("profile {name} is already active");
+                return Ok(());
+            }
             let target = root.join(format!("{name}.toml"));
             let selected = Config::load_read_only(&target)
                 .map_err(|error| config_load_error(&target, error))?;
@@ -178,15 +198,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
             })?;
             ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
             if let Some(active_profile) = active.as_deref() {
-                let previous = root.join(format!("{active_profile}.toml"));
-                if previous != target {
-                    Config::save_atomic_text(&previous, current.source()).map_err(|error| {
-                        config_error(format!(
-                            "could not checkpoint active profile: {}",
-                            error.safe_summary()
-                        ))
-                    })?;
-                }
+                checkpoint_profile(&root, active_profile, current.source())?;
             }
             let activated =
                 activate_profile_text(&config_path, selected.source(), &current.revision)?;
@@ -364,12 +376,28 @@ fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError
 fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
     use wayexpand_core::AssignmentRecovery;
     let path = wayexpand_core::profile_assignments_path(config_path);
+    // An earlier, interrupted recovery may have moved the file aside but
+    // left the marker naming the reserved profile (WX-1229D-03).
+    let repair_marker = || -> Result<bool> {
+        let Some(root) = path.parent().filter(|root| root.exists()) else {
+            return Ok(false);
+        };
+        let _profiles_lock = lock_profiles(root)?;
+        let repaired = repair_reserved_active_marker(&path.with_file_name("active"))?;
+        if let Some(name) = &repaired {
+            reserved_marker_note(name);
+        }
+        Ok(repaired.is_some())
+    };
     match wayexpand_core::ProfileAssignments::recovery(&path) {
         AssignmentRecovery::Missing => {
-            println!("There is no profile assignment file; nothing to reset.");
+            if !repair_marker()? {
+                println!("There is no profile assignment file; nothing to reset.");
+            }
             Ok(())
         }
         AssignmentRecovery::Valid => {
+            repair_marker()?;
             println!("The profile assignment file is valid; change it with `wayexpand profile assign-app` or `unassign-app`.");
             Ok(())
         }
@@ -400,14 +428,13 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
             let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
                 .map_err(|error| config_error(error.safe_summary()))?;
             println!("Moved the assignment file to {}.", backup.display());
+            if let Some(name) = repair_reserved_active_marker(&path.with_file_name("active"))? {
+                reserved_marker_note(&name);
+            }
             // An older version let `profile create applications` write a
             // snippet library here; its snippets are kept in the backup.
-            if std::fs::read_to_string(&backup)
-                .ok()
-                .and_then(|text| wayexpand_core::Config::parse(&text).ok())
-                .is_some_and(|config| !config.expansion.is_empty())
-            {
-                println!("It holds snippets: it was a profile named `applications`, a name now reserved. To keep using it, copy it to {} and assign applications to that profile.", path.with_file_name("<new-name>.toml").display());
+            if wayexpand_core::ProfileAssignments::holds_snippet_library(&backup) {
+                println!("It holds snippets or hotkeys: it was a profile named `applications`, a name now reserved. To keep using it, copy it to {} and assign applications to that profile.", path.with_file_name("<new-name>.toml").display());
             }
             let using_default_config = std::fs::canonicalize(config_path)
                 .ok()
@@ -604,33 +631,111 @@ fn write_profile_active(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_profile_active(path: &Path) -> Result<Option<String>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+/// Save the current library as `profile`'s checkpoint. Only a valid,
+/// unreserved name is written, so the assignment file can never be
+/// recreated as a library (WX-1229D-03).
+fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
+    validate_profile_name(profile)?;
+    Config::save_atomic_text(root.join(format!("{profile}.toml")), source).map_err(|error| {
+        config_error(format!(
+            "could not checkpoint active profile: {}",
+            error.safe_summary()
+        ))
+    })
+}
+
+/// What the `profiles/active` marker names.
+#[derive(Debug, PartialEq, Eq)]
+enum ActiveMarker {
+    None,
+    Profile(String),
+    /// A name now reserved (an older release allowed `profile create
+    /// applications`). Its library is still the primary one; the marker is
+    /// repaired rather than obeyed, so no checkpoint recreates the reserved
+    /// file (WX-1229D-03).
+    Reserved(String),
+}
+
+/// The marker holds one profile name; anything longer is not a marker.
+const MAX_ACTIVE_MARKER_BYTES: u64 = 64;
+
+/// Read the marker through one descriptor: opened without following links
+/// or blocking, checked as a private regular file of this user by that
+/// descriptor, and read only up to a few bytes (WX-1229D-02).
+fn read_active_marker(path: &Path) -> Result<ActiveMarker> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ActiveMarker::None)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("active profile state must be a private user-owned regular file")
+        }
         Err(error) => {
             return Err(config_error(format!(
-                "could not inspect active profile state: {error}"
+                "could not open active profile state: {error}"
             )))
         }
     };
+    let metadata = file.metadata().map_err(|error| {
+        config_error(format!("could not inspect active profile state: {error}"))
+    })?;
     if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
     {
         bail!("active profile state must be a private user-owned regular file");
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| config_error(format!("could not open active profile state: {error}")))?;
-    let mut name = String::new();
-    file.read_to_string(&mut name)
+    if metadata.len() > MAX_ACTIVE_MARKER_BYTES {
+        bail!("active profile state is too large to name a profile");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ACTIVE_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| config_error(format!("could not read active profile state: {error}")))?;
+    if bytes.len() as u64 > MAX_ACTIVE_MARKER_BYTES {
+        bail!("active profile state is too large to name a profile");
+    }
+    let name = String::from_utf8(bytes)
+        .map_err(|_| config_error("active profile state is not valid UTF-8".to_owned()))?;
+    if wayexpand_core::RESERVED_PROFILE_NAMES.contains(&name.as_str()) {
+        return Ok(ActiveMarker::Reserved(name));
+    }
     validate_profile_name(&name)?;
-    Ok(Some(name))
+    Ok(ActiveMarker::Profile(name))
+}
+
+/// The active profile; a reserved name counts as none.
+fn read_profile_active(path: &Path) -> Result<Option<String>> {
+    Ok(match read_active_marker(path)? {
+        ActiveMarker::Profile(name) => Some(name),
+        ActiveMarker::None | ActiveMarker::Reserved(_) => None,
+    })
+}
+
+/// Remove a marker that names a reserved profile. The caller holds the
+/// profiles directory lock. The primary library, which that profile
+/// served, is left as it is, so nothing is lost; the marker is removed only
+/// if it still names the reserved profile.
+fn repair_reserved_active_marker(path: &Path) -> Result<Option<String>> {
+    let ActiveMarker::Reserved(name) = read_active_marker(path)? else {
+        return Ok(None);
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(Some(name)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_error(format!(
+            "could not repair active profile state: {error}"
+        ))),
+    }
+}
+
+fn reserved_marker_note(name: &str) {
+    println!("The active profile was `{name}`, a name now reserved; its snippets are the current library, which is unchanged. No profile is active now; `wayexpand profile create <new-name>` saves them as a profile.");
 }
 
 #[cfg(test)]
@@ -784,6 +889,56 @@ mod profile_tests {
         std::fs::write(&target, "personal").unwrap();
         symlink(&target, &active).unwrap();
         assert!(read_profile_active(&active).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WX-1229D-02/03: the marker is read through one non-blocking
+    /// descriptor with a small bound; a reserved name is reported, not
+    /// obeyed.
+    #[test]
+    fn active_marker_reads_are_bounded_and_never_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir();
+        let active = root.join("active");
+        let private = |bytes: &[u8]| {
+            let _ = std::fs::remove_file(&active);
+            std::fs::write(&active, bytes).unwrap();
+            std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private(b"applications");
+        assert_eq!(
+            read_active_marker(&active).unwrap(),
+            ActiveMarker::Reserved("applications".into())
+        );
+        assert_eq!(read_profile_active(&active).unwrap(), None);
+        assert_eq!(
+            repair_reserved_active_marker(&active).unwrap().as_deref(),
+            Some("applications")
+        );
+        assert!(!active.exists());
+
+        private(&[b'a'; 65]);
+        assert!(read_active_marker(&active).is_err());
+        private(b"\xffwork");
+        assert!(read_active_marker(&active).is_err());
+        private(b"work");
+        assert_eq!(repair_reserved_active_marker(&active).unwrap(), None);
+        assert_eq!(
+            read_profile_active(&active).unwrap().as_deref(),
+            Some("work")
+        );
+
+        std::fs::remove_file(&active).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &active,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        assert!(
+            read_active_marker(&active).is_err(),
+            "a FIFO is refused without blocking"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
