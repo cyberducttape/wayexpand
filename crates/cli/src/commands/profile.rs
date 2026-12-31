@@ -891,13 +891,16 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
     journal_primary(config_path).is_ok_and(|primary| primary == journal.primary)
 }
 
-/// Whether the path a record names is missing now. It may be gone for
-/// good (deleted, or moved) or only for a moment (an unmounted drive, an
-/// editor between unlink and create), so this never settles anything by
-/// itself: it only lets the refusal name the user's explicit choices.
+/// Whether the library a record names is no longer at its recorded
+/// (canonical) path: the path is missing, cannot be resolved, or now
+/// leads elsewhere (a symbolic link to a moved file). It may be gone for
+/// good or only for a moment (an unmounted drive, an editor between
+/// unlink and create), so this never settles anything by itself: it only
+/// lets the refusal name the user's explicit choices.
 fn journal_library_missing(journal: &SwitchJournal) -> bool {
-    std::fs::symlink_metadata(&journal.primary)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    std::fs::canonicalize(&journal.primary).map_or(true, |resolved| {
+        resolved.to_str() != Some(journal.primary.as_str())
+    })
 }
 
 /// The refusal for a record whose library's path is missing: only the
@@ -905,7 +908,7 @@ fn journal_library_missing(journal: &SwitchJournal) -> bool {
 /// deleted.
 fn missing_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
     config_error(format!(
-        "an interrupted profile switch of the library {} is pending in this profiles directory, and that path is missing. If it is only unavailable for now (an unmounted drive), run the command again once it is back. If this library is that one, moved, run `wayexpand profile recover <name> --adopt-moved-record` with this library; if that library was deleted, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
+        "an interrupted profile switch of the library {} is pending in this profiles directory, and that path is missing or now leads elsewhere. If it is only unavailable for now (an unmounted drive), run the command again once it is back. If this library is that one, moved, run `wayexpand profile recover <name> --adopt-moved-record` with this library; if that library was deleted, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
         journal.primary
     ))
 }
@@ -1203,6 +1206,17 @@ fn recover_switch_command(
                 && journal_library_missing(&journal)
                 && discard_unreadable_record =>
         {
+            // A library holding one side's content unchanged is that one,
+            // moved: discarding would skip the checks that keep it from
+            // being saved over the wrong profile.
+            let digest = primary_digest(config_path);
+            if digest.as_deref() == Some(journal.before.as_str())
+                || digest.as_deref() == Some(journal.after.as_str())
+            {
+                return Err(config_error(
+                    "this library holds the content of the interrupted switch unchanged, so it is that library, moved: run `wayexpand profile recover <name> --adopt-moved-record` instead. Nothing was changed",
+                ));
+            }
             if let Some(chosen) = chosen {
                 recoverable_profile(root, chosen)?;
             }
@@ -1215,6 +1229,15 @@ fn recover_switch_command(
             // The user says this library is the record's, moved: the
             // usual owner checks below apply to it.
             let adopted = choice.adopt_moved_record && journal_library_missing(&journal);
+            // Only a library that is really there can be adopted: a
+            // mistyped path would otherwise take any side of the switch
+            // and drop the record its real library still needs.
+            if adopted && primary_digest(config_path).is_none() {
+                return Err(config_error(format!(
+                    "the library {} could not be read, so it cannot adopt the interrupted switch. Nothing was changed",
+                    config_path.display()
+                )));
+            }
             if !adopted && !journal_is_for(&journal, config_path) {
                 if journal_library_missing(&journal) {
                     return Err(missing_library_refusal(&journal));
@@ -1981,6 +2004,15 @@ mod profile_tests {
         // The library still holds work's content unchanged: home is refused.
         assert!(run_profile(&moved, &["recover", "home", "--adopt-moved-record"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        // A moved library is never discarded as deleted.
+        assert!(run_profile(&moved, &["recover", "home", "--discard-unreadable-record"]).is_err());
+        // A mistyped path adopts nothing.
+        assert!(run_profile(
+            &dir.join("typo.toml"),
+            &["recover", "work", "--adopt-moved-record"]
+        )
+        .is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
         run_profile(&moved, &["recover", "work", "--adopt-moved-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         run_profile(&moved, &["switch", "home"]).unwrap();
@@ -1992,12 +2024,29 @@ mod profile_tests {
             .contains(";work"));
         std::fs::remove_dir_all(dir).unwrap();
 
-        // Deleted: an unrelated library, even one equal to a side of the
-        // switch, settles nothing by itself; discarding is a choice.
+        // Moved, with a link left at the old path: the record names the
+        // old file, which the link no longer is, so it can be adopted.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        let moved = dir.join("dotfiles.toml");
+        std::fs::rename(&config, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &config).unwrap();
+        let error = run_profile(&config, &["switch", "home"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("--adopt-moved-record"),
+            "{error:#}"
+        );
+        run_profile(&config, &["recover", "work", "--adopt-moved-record"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Deleted: an unrelated library settles nothing by itself;
+        // discarding is a choice.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         let other = dir.join("other.toml");
-        std::fs::copy(&config, &other).unwrap();
+        private_write(&other, &snippet(";other"));
         interrupt_switch(&other, "work", "after-primary");
         std::fs::remove_file(&other).unwrap();
         assert!(run_profile(&config, &["switch", "work"]).is_err());
