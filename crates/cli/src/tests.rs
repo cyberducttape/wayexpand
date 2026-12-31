@@ -2469,7 +2469,7 @@ fn the_ibus_route_status_states_the_pause_in_effect() {
         true,
     )
     .unwrap();
-    assert!(ambiguous.contains("not confirmed"), "{ambiguous}");
+    assert!(ambiguous.contains("cannot be confirmed"), "{ambiguous}");
     assert!(!ambiguous.contains("paused everywhere"), "{ambiguous}");
 }
 

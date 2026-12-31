@@ -175,9 +175,13 @@ fn engine_route(environ: &[u8], ours: Option<&RouteIdentity>) -> EngineRoute {
     };
     match ours {
         Some(ours) if theirs.pause_state == ours.pause_state => EngineRoute::This,
+        // Unrelated only when both status directories are known and
+        // differ: one that cannot be resolved may be this session's, and an
+        // engine there keeps expanding through this pause (WX-1230F-01).
         Some(ours)
-            if theirs.status_directory.is_some()
-                && theirs.status_directory == ours.status_directory =>
+            if theirs.status_directory.is_none()
+                || ours.status_directory.is_none()
+                || theirs.status_directory == ours.status_directory =>
         {
             EngineRoute::OtherInThisSession
         }
@@ -951,6 +955,15 @@ mod tests {
                     ("XDG_RUNTIME_DIR", r.clone()),
                     ("WAYEXPAND_SOCKET", format!("{r}/custom.sock")),
                 ]),
+                default_route.as_ref()
+            ),
+            OtherInThisSession
+        );
+        // An absolute socket elsewhere with no status directory of its own
+        // (no XDG_RUNTIME_DIR) may be this session's: never left out.
+        assert_eq!(
+            engine_route(
+                &environ(&[("WAYEXPAND_SOCKET", format!("{r}/custom.sock"))]),
                 default_route.as_ref()
             ),
             OtherInThisSession

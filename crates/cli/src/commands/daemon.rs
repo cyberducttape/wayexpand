@@ -89,7 +89,7 @@ pub(crate) fn companion_pause_line(
         // Never "paused everywhere" on one engine's word (WX-1230E-10).
         E::Ambiguous(reason) => {
             return Some(format!(
-                "  Pause: not confirmed for every engine: {reason}.\n"
+                "  Engines: more than one WayExpand IBus engine may be expanding, so a pause cannot be confirmed for all of them: {reason}.\n"
             ))
         }
     };
