@@ -711,7 +711,9 @@ engine applies: it shows `Expansion: PAUSED` only when the engine applied
 the recorded pause itself, and `PAUSE REQUESTED` or `RESUME REQUESTED` while
 the engine lags behind. Its `--json` form includes `expansion_paused`,
 `expansion_pause_operation` and `expansion_pause_state` (`running`,
-`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`).
+`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`;
+`null` while the engine serving this route has published no usable status,
+and `unknown` while several engines run).
 The pause lasts for the login session, survives a daemon or IBus restart,
 and is never cleared by an application-profile change, a configuration
 reload, or a sensitive field. Resuming does not override a sensitive field

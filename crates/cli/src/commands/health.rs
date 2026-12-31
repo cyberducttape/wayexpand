@@ -431,7 +431,8 @@ fn readiness_summary(
 pub(crate) struct IbusRouteHealth {
     pub(crate) configuration: wayexpand_backend_ibus::chain::IbusCheckState,
     pub(crate) operational: wayexpand_backend_ibus::chain::IbusCheckState,
-    pub(crate) pause: wayexpand_backend_ibus::pause::PauseAgreement,
+    /// `None`: this route's engine has published no usable status.
+    pub(crate) pause: Option<wayexpand_backend_ibus::pause::PauseAgreement>,
     /// Several engines may expand, so one status file cannot speak for
     /// them: reported as itself, not as a pause (WX-1230F-01).
     pub(crate) engines_ambiguous: bool,
@@ -462,19 +463,11 @@ fn ibus_route_health() -> Option<IbusRouteHealth> {
     // Only the one engine serving this route speaks for it; several
     // engines cannot be judged from one status file (WX-1230E-10).
     let (pause, engines_ambiguous) = match wayexpand_backend_ibus::pause::route_engine_pause() {
-        RouteEnginePause::Engine(agreement) => (agreement, false),
-        RouteEnginePause::Ambiguous(_) => (PauseAgreement::Unknown, true),
-        // Otherwise as before WX-1230E-10: the live reading, if any.
-        RouteEnginePause::NoStatus => {
-            let applied = report.activity.as_ref().filter(|reading| reading.live);
-            (
-                wayexpand_backend_ibus::pause::current_pause_agreement(
-                    applied.and_then(|reading| reading.status.expansion_paused),
-                    applied.and_then(|reading| reading.status.expansion_pause_operation.as_deref()),
-                ),
-                false,
-            )
-        }
+        RouteEnginePause::Engine(agreement) => (Some(agreement), false),
+        RouteEnginePause::Ambiguous(_) => (Some(PauseAgreement::Unknown), true),
+        // No status from this route's engine: no verdict, never one taken
+        // from a stale or unrelated status file.
+        RouteEnginePause::NoStatus => (None, false),
     };
     Some(IbusRouteHealth {
         configuration: report.configuration_readiness(),
@@ -505,10 +498,14 @@ fn classify_ibus_health(
     match ibus.pause {
         // A recorded pause, applied or not yet, or a state that cannot be
         // read (which counts as paused): report it, never "ready".
-        Pause::Paused | Pause::PausePending | Pause::Unknown => ("degraded", 1, "paused", false),
+        Some(Pause::Paused | Pause::PausePending | Pause::Unknown) => {
+            ("degraded", 1, "paused", false)
+        }
         // A resume the engine has not applied yet: still paused in effect.
-        Pause::ResumePending => ("degraded", 1, "paused", false),
-        Pause::Running | Pause::Unsupported => ("ready", 0, "none", true),
+        Some(Pause::ResumePending) => ("degraded", 1, "paused", false),
+        // No engine verdict: as an engine that predates the pause, the
+        // other checks decide (as before WX-1230E-10).
+        Some(Pause::Running | Pause::Unsupported) | None => ("ready", 0, "none", true),
     }
 }
 
@@ -639,7 +636,7 @@ fn health_report_for_route(
                 "decided_by": "ibus_engine",
                 "ibus_configuration": ibus.configuration.label(),
                 "ibus_operational": ibus.operational.label(),
-                "expansion_pause_state": ibus.pause.as_str(),
+                "expansion_pause_state": ibus.pause.map(|pause| pause.as_str()),
             }),
             None => serde_json::json!({ "decided_by": "daemon" }),
         },
@@ -1284,7 +1281,7 @@ mod tests {
         let ibus = |configuration, operational, pause| IbusRouteHealth {
             configuration,
             operational,
-            pause,
+            pause: Some(pause),
             engines_ambiguous: false,
         };
         // The companion's status, as the installed daemon publishes it.
