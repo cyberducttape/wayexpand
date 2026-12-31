@@ -12,7 +12,30 @@ wayexpand profile switch work
 ```
 
 `switch` activates a profile as the primary configuration. The current active
-library is checkpointed back to its profile before switching.
+library is checkpointed back to its profile before switching. If no profile is
+active, the library belongs to no profile; it is saved first as a new profile
+named `unsaved-<time>` (unless a profile already holds exactly the same
+content), so its only copy is never replaced.
+
+The profiles directory belongs to one library: the one whose profiles they are.
+`profiles/active` records that library's path along with the active profile.
+Another library beside it (`wayexpand --config other.toml profile ...`) never
+changes these profiles, their assignments or the active profile, and the
+running service never serves them for that library; `profile list` with it
+says whose they are. Keep each library in its own directory if you use more
+than one. A directory set up by an older release records only a profile name;
+it is taken as the directory's default library's (`expansions.toml`, or the
+only library file there) at the next profile change, and any other library
+must claim it.
+
+`wayexpand profile claim` gives the profiles to the library it runs with, only
+when their owner is gone: after you move the library (the active profile is
+kept, and an interrupted switch is then settled from the library's content),
+or with `--no-active` after the old library was deleted (no profile is active,
+and an interrupted switch's record is dropped; nothing is written over a
+profile). An owner whose path cannot be checked (permissions, a stale mount)
+may still be there: restore access and use it, and add `--even-if-unreachable`
+only if it is gone for good. A live owner is never displaced.
 
 A switch writes two files: the primary library, then `profiles/active`. It
 records its intent in `profiles/switch-journal` first, so a switch cut short
@@ -27,18 +50,10 @@ content unchanged, `recover` accepts only that profile. When a profile that
 may own the library is gone, the library may be its only copy: `recover` then
 accepts only that profile and saves the library as it, never replacing
 anything at its path (move a link or other file there aside first). An
-activation that reports an error is treated the same way unless the library is verifiably the old one. The record names
-the library it belongs to: with several libraries in one directory, only a
-command for that library settles it. If that library's path is missing, no
-command settles the record by itself (the path may come back, and equal
-content does not prove which library it was): run
-`wayexpand profile recover <name> --adopt-moved-record` with the library if it
-is that one, moved (the usual checks apply), or
-`--discard-unreadable-record` if it was deleted. A library whose path cannot
-be checked (permissions, a stale mount) may still be there: restore access and
-run the command again, and add `--even-if-unreachable` to the discard only if
-it is gone for good. An unreadable record is
-discarded only with
+activation that reports an error is treated the same way unless the library
+is verifiably the old one. The record names the library it belongs to; if
+that library was moved or deleted, `profile claim` (above) hands it over. An
+unreadable record is discarded only with
 `wayexpand profile recover <name> --discard-unreadable-record`. `profile
 list` reports an interrupted switch and changes nothing.
 

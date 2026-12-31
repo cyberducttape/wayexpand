@@ -610,7 +610,8 @@ fn read_sources(
     let assignments_stamp = stamp(&assignments_path);
     // Like the daemon, a rejected assignment file keeps the last valid
     // assignments; with none, every context pauses rather than guessing.
-    let (assignments, assignments_error) = match ProfileAssignments::load(&assignments_path) {
+    let (assignments, assignments_error) = match ProfileAssignments::load_for_primary(primary_path)
+    {
         Ok(assignments) => {
             *last_valid = Some(assignments.clone());
             (Some(assignments), None)

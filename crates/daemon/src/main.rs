@@ -513,9 +513,8 @@ fn main() -> Result<()> {
     // control socket, status and reload keep working, so the user can see
     // the problem and recover with `wayexpand profile reset-assignments`
     // or a manual fix followed by `wayexpand reload`.
-    let profile_assignments_path = wayexpand_core::profile_assignments_path(&path);
     let (profile_assignments, profile_assignments_unavailable) =
-        match wayexpand_core::ProfileAssignments::load(&profile_assignments_path) {
+        match wayexpand_core::ProfileAssignments::load_for_primary(&path) {
             Ok(assignments) => (assignments, false),
             Err(error) => {
                 warn!(

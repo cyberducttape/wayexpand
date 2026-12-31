@@ -242,7 +242,14 @@ fn a_reserved_active_marker_is_repaired_and_never_obeyed() {
         String::from_utf8_lossy(&created.stderr)
     );
     assert!(!map.exists(), "create recreated applications.toml");
-    assert_eq!(fs::read_to_string(&marker).unwrap(), "work");
+    assert_eq!(
+        wayexpand_core::read_profile_marker(&marker)
+            .unwrap()
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("work")
+    );
     assert_eq!(fs::read_to_string(&primary_path).unwrap(), primary);
 
     // Switch, a second create and an assignment work afterwards.
