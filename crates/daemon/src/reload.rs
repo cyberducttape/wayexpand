@@ -319,17 +319,12 @@ struct RetiredEngine {
 fn load_profile_member<T>(
     path: &Path,
     member: bool,
-    load: impl FnOnce() -> Result<T>,
+    mut load: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     if !member {
         return load();
     }
-    let before = wayexpand_core::profile_member_identity(path)?;
-    let loaded = load()?;
-    if wayexpand_core::profile_member_identity(path)? != before {
-        anyhow::bail!("profile library changed while being read");
-    }
-    Ok(loaded)
+    wayexpand_core::load_profile_member(path, load)
 }
 
 fn build_config(

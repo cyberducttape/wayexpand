@@ -417,17 +417,8 @@ fn build_libraries(
         let path = profile_library_path(primary_path, Some(profile));
         // WX-1230F-07: a profile replaced by a link (or swapped for one
         // while it is read) is refused, never read through.
-        let built = wayexpand_core::profile_member_identity(&path)
-            .and_then(|before| {
-                let store = ConfigStore::load(&path)?;
-                if wayexpand_core::profile_member_identity(&path)? != before {
-                    return Err(wayexpand_core::ConfigError::NotRegular {
-                        path: path.display().to_string(),
-                    });
-                }
-                Ok(store)
-            })
-            .map_err(|error| error.safe_summary())
+        let built = wayexpand_core::load_profile_member(&path, || ConfigStore::load(&path))
+            .map_err(|error: wayexpand_core::ConfigError| error.safe_summary())
             .and_then(|store| {
                 super::service::build_effective_config(
                     &store.snapshot(),
