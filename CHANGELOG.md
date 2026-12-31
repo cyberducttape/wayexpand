@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: an IBus engine started with neither `WAYEXPAND_SOCKET` nor
+  `XDG_RUNTIME_DIR` had no pause state to follow and expanded through
+  `wayexpand pause`; it now stays paused and logs why. While this route's
+  engine runs without a usable status, a recorded pause is reported as
+  pending (`wayexpand health` no longer says ready). With nothing running,
+  `wayexpand resume` now records the resume, so an earlier pause does not
+  hold the next start paused; `pause` still records nothing then
+  (WX-1231G-07).
 - Fix: `wayexpand pause` could report success without waiting for a running
   IBus engine that follows the same pause, when the two environments spelled
   the route differently (for example an engine started with only

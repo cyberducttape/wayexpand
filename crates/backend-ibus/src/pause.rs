@@ -382,7 +382,32 @@ pub fn route_engine_pause() -> RouteEnginePause {
                 reading.status.expansion_pause_operation.as_deref(),
             ))
         }
+        // The engine runs but its state is unknown (starting, or a stale
+        // or foreign status): a recorded pause is reported as pending,
+        // never as applied, and never dropped (WX-1231G-07).
+        _ if !scan.this_route.is_empty() => {
+            recorded_only_pause().map_or(RouteEnginePause::NoStatus, RouteEnginePause::Engine)
+        }
         _ => RouteEnginePause::NoStatus,
+    }
+}
+
+/// What a recorded state alone says while the engine's is unknown: a
+/// pause pending, an unreadable state (which counts as paused), or
+/// nothing to report.
+fn recorded_only_pause() -> Option<PauseAgreement> {
+    let recorded = wayexpand_core::expansion_pause_path()
+        .map_or(ExpansionPauseReading::Absent, |path| {
+            wayexpand_core::read_expansion_pause_at(&path)
+        });
+    recorded_only_agreement(&recorded)
+}
+
+fn recorded_only_agreement(recorded: &ExpansionPauseReading) -> Option<PauseAgreement> {
+    match recorded {
+        ExpansionPauseReading::Unknown => Some(PauseAgreement::Unknown),
+        reading if reading.paused() => Some(PauseAgreement::PausePending),
+        _ => None,
     }
 }
 
@@ -572,14 +597,29 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             // rather than record a pause a service started later would
             // silently obey. An engine following another socket does not
             // read this route's pause, so it does not count.
+            //
+            // A resume is the exception (WX-1231G-07): it is recorded, so a
+            // pause recorded earlier does not hold the next service start
+            // paused. It only clears this route's own state.
             if let Ok(engines) = engine_processes() {
                 if engines.this_route.is_empty() {
-                    return Err(match engines.ambiguity() {
-                        Some(reason) => {
-                            format!("{daemon_error}; the {what} was not recorded: {reason}")
-                        }
-                        None => daemon_error.to_string(),
-                    });
+                    if let Some(reason) = engines.ambiguity() {
+                        return Err(format!(
+                            "{daemon_error}; the {what} was not recorded: {reason}"
+                        ));
+                    }
+                    if paused {
+                        return Err(format!(
+                            "{daemon_error}; nothing is running to pause, so no pause was recorded (WayExpand expands once it starts; pause it then)"
+                        ));
+                    }
+                    wayexpand_core::record_expansion_pause(false).map_err(|error| {
+                        format!("the WayExpand service is not running ({daemon_error}), and the resume could not be recorded: {error}")
+                    })?;
+                    return Ok(
+                        "resumed (nothing is running now; WayExpand expands once it starts)\n"
+                            .to_owned(),
+                    );
                 }
             }
             // No daemon: a running IBus engine still obeys the state, and
@@ -627,6 +667,31 @@ fn describe(paused: bool, engine: EnginePause) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-1231G-07: while this route's engine runs without a usable
+    /// status, a recorded pause is pending (never applied), an unreadable
+    /// one unknown, and nothing else is claimed.
+    #[test]
+    fn a_recorded_pause_is_pending_while_the_engine_is_unknown() {
+        let paused = operation(1, true);
+        let resumed = operation(2, false);
+        assert_eq!(
+            recorded_only_agreement(&ExpansionPauseReading::State(paused)),
+            Some(PauseAgreement::PausePending)
+        );
+        assert_eq!(
+            recorded_only_agreement(&ExpansionPauseReading::Unknown),
+            Some(PauseAgreement::Unknown)
+        );
+        assert_eq!(
+            recorded_only_agreement(&ExpansionPauseReading::State(resumed)),
+            None
+        );
+        assert_eq!(
+            recorded_only_agreement(&ExpansionPauseReading::Absent),
+            None
+        );
+    }
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
 
