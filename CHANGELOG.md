@@ -50,9 +50,9 @@ All notable changes to WayExpand are documented here.
   assignments, and the service serves it alone, without profiles. An
   unbound directory (an older release's name-only marker) is bound only by
   a library alone in its directory; beside another snippet library it is
-  refused and the service pauses matching in assigned applications.
-  `wayexpand profile claim` hands the profiles to a library only when their
-  owner is gone, keeping the active profile only when the library holds
+  refused and the service pauses matching in assigned applications until
+  `wayexpand profile claim` says whose it is. `claim` never displaces a
+  live owner, and keeps the active profile only when the library holds
   exactly its saved content (WX-1231G-01).
 - Fix: the GUI read the human `profile list`, where a note holding a path
   with ` -> ` could add rows; it now reads `wayexpand profile list --json`
