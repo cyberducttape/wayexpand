@@ -95,7 +95,10 @@ All notable changes to WayExpand are documented here.
   IBus engine holds a possible trigger as preedit in ordinary, non-sensitive
   fields whose surrounding text is missing or unreliable, such as some
   browser fields, and deletes no client text. A trigger typed over a known
-  selection is committed unchanged, never replaced (WX-1230E-05). A snippet
+  selection is committed unchanged, never replaced (WX-1230E-05). A
+  replacement with line breaks or tabs needs
+  `terminal_paste_allow_multiline_typing` in this mode too, because a
+  terminal that is not recognised as one looks like an ordinary field. A snippet
   form whose helper returns before its field has focus again now waits for
   that field and its text instead of being dropped, and only that wait (not
   a busy or reloading context) uses up the form's two seconds (WX-1230E-06).

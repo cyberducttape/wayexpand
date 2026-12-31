@@ -1075,9 +1075,11 @@ impl IbusEngineAdapter {
         if !self.is_terminal_field() && (self.held_over_selection || self.known_selection()) {
             return false;
         }
-        // Only terminal preedit needs the explicit multiline-typing consent:
-        // a newline committed to a shell can execute text. In ordinary text
-        // fields this is a text commit, not a synthesized Enter key.
+        // A newline committed to a shell can execute text, so line breaks
+        // and tabs need the explicit multiline-typing consent. That holds in
+        // the opt-in contextless mode too: a terminal that reports a normal
+        // purpose and is not in `terminal_apps` cannot be told from an
+        // ordinary field there (WX-1230F-10 review).
         let mut line_breaks_or_tabs = false;
         for character in result.insert.chars().chain(result.reinsert_after) {
             match character {
@@ -1086,9 +1088,7 @@ impl IbusEngineAdapter {
                 _ => {}
             }
         }
-        !self.is_terminal_field()
-            || !line_breaks_or_tabs
-            || self.engine.terminal_paste_allow_multiline_typing()
+        !line_breaks_or_tabs || self.engine.terminal_paste_allow_multiline_typing()
     }
 
     /// The terminal-preedit form of a replacement: hide the preedit and
@@ -3812,6 +3812,29 @@ replacement = "Thanks for reaching out."
         let mut client = Terminal::default();
         client.type_text(&mut adapter, ";chat");
         assert_eq!(client.sent, "Thanks for reaching out.");
+    }
+
+    #[test]
+    fn contextless_preedit_needs_consent_for_line_breaks() {
+        // WX-1230F-10 review: a terminal that reports a normal purpose and
+        // is not in `terminal_apps` looks like an ordinary field here, so a
+        // replacement with a line break is committed only with the
+        // multiline-typing consent; without it the trigger is committed
+        // unchanged.
+        let snippet = "[[expansion]]\ntrigger = \";two\"\nreplacement = \"line1\\nrm -rf x\"\n";
+        let mut adapter = contextless_adapter(&format!(
+            "[settings]\nibus_preedit_without_surrounding = true\n{snippet}"
+        ));
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";two");
+        assert_eq!(client.sent, ";two");
+        assert!(client.preedit.is_empty());
+        let mut adapter = contextless_adapter(&format!(
+            "[settings]\nibus_preedit_without_surrounding = true\nterminal_paste_allow_multiline_typing = true\n{snippet}"
+        ));
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";two");
+        assert_eq!(client.sent, "line1\nrm -rf x");
     }
 
     #[test]

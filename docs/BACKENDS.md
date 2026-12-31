@@ -144,7 +144,13 @@ triggers in all normal IBus fields. It commits the replacement or original
 text without raw keyboard capture or deleting existing client text. Password
 and PIN fields and known selections remain excluded; regex triggers are not
 supported in this mode. Possible trigger prefixes may briefly appear as
-preedit, or be temporarily hidden if the client does not display preedit.
+preedit, or be temporarily hidden if the client does not display preedit. A
+terminal that reports a normal input purpose and is not listed in
+`terminal_apps` cannot be told apart from an ordinary field in this mode, so
+replacements containing line breaks or tabs are committed only with
+`terminal_paste_allow_multiline_typing = true`, and typed trigger prefixes can
+show as preedit at such a terminal's password prompt; add your terminals to
+`terminal_apps` before enabling it.
 
 ## libei and the RemoteDesktop portal
 
