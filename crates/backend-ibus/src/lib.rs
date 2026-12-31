@@ -1311,19 +1311,24 @@ impl IbusEngineAdapter {
             self.held_over_selection = self.known_selection();
         }
         let result = self.process_key_event_inner(keyval, keycode, state);
+        let committed = result
+            .actions
+            .iter()
+            .any(|action| matches!(action, IbusAction::CommitText(_)));
         if state & IBUS_RELEASE_MASK == 0
             && !is_modifier_only_key(keyval)
-            && (!result.handled
-                || result
-                    .actions
-                    .iter()
-                    .any(|action| matches!(action, IbusAction::CommitText(_))))
+            && (!result.handled || committed)
         {
             // The selection the client last reported is replaced or
             // collapsed by a key that reached it or by committed text; a
             // key held as preedit reaches nothing, so the selection the
             // client shows still counts. A new report makes it current.
             self.selection_current = false;
+            if committed {
+                // Text committed now replaced the selection, so what stays
+                // held is no longer typed over one.
+                self.held_over_selection = false;
+            }
         }
         if state & IBUS_RELEASE_MASK == 0 {
             if result.handled {
@@ -3916,6 +3921,15 @@ replacement = "Thanks for reaching out."
         client.key(&mut adapter, xkeysym::key::BackSpace, 0);
         client.type_text(&mut adapter, ";chat");
         assert_eq!(client.sent, ";chat");
+        // Text committed while the rest stays held replaced the selection:
+        // the trigger completed after it expands.
+        let mut adapter = contextless_adapter(
+            "[settings]\nibus_preedit_without_surrounding = true\n[[expansion]]\ntrigger = \"ab\"\nreplacement = \"X\"\n",
+        );
+        adapter.set_surrounding_text("selected", 0, 8);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, "aab");
+        assert_eq!(client.sent, "aX");
         // A selection reported in the previous field never counts in the
         // next one, nor after a reset.
         for leave in [IbusEngineAdapter::focus_out, IbusEngineAdapter::reset] {
