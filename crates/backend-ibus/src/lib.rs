@@ -1065,6 +1065,25 @@ impl IbusEngineAdapter {
     /// the trigger already typed must be exactly the end of what is held
     /// (nothing reached the terminal), and the text must be plain.
     fn held_confirms(&self, delivered: &str, result: &ExpansionResult) -> bool {
+        self.held_confirms_as(
+            delivered,
+            result,
+            self.engine.terminal_paste_allow_multiline_typing(),
+        )
+    }
+
+    /// Whether the held trigger would confirm if multiline typing were
+    /// allowed: tells a refusal for want of that consent from others.
+    fn held_confirms_with_consent(&self, delivered: &str, result: &ExpansionResult) -> bool {
+        self.held_confirms_as(delivered, result, true)
+    }
+
+    fn held_confirms_as(
+        &self,
+        delivered: &str,
+        result: &ExpansionResult,
+        multiline_allowed: bool,
+    ) -> bool {
         if !self.held.ends_with(delivered) {
             return false;
         }
@@ -1088,7 +1107,7 @@ impl IbusEngineAdapter {
                 _ => {}
             }
         }
-        !line_breaks_or_tabs || self.engine.terminal_paste_allow_multiline_typing()
+        !line_breaks_or_tabs || multiline_allowed
     }
 
     /// The terminal-preedit form of a replacement: hide the preedit and
@@ -1541,6 +1560,24 @@ impl IbusEngineAdapter {
                     } else {
                         self.surrounding_confirms(delivered.as_str())
                     };
+                    // A multiline replacement refused only for want of the
+                    // consent is reported as that, not as surrounding text.
+                    if !confirmed
+                        && hold
+                        && self.held_confirms_with_consent(delivered.as_str(), &result)
+                    {
+                        self.last_replacement_state = Some(IbusReplacementState::Refused);
+                        self.note_terminal_state();
+                        self.note(|telemetry, field| {
+                            telemetry.refusal(field, IbusRefusal::MultilineConsent)
+                        });
+                        warn!(
+                            "IBus replacement has line breaks or tabs and terminal_paste_allow_multiline_typing is off; replacement refused"
+                        );
+                        self.engine.restore_deferred_match(&result.matched_text);
+                        policy_blocked = true;
+                        continue;
+                    }
                     if !confirmed {
                         self.last_replacement_state = Some(IbusReplacementState::Refused);
                         self.note_surrounding_refusal();
@@ -3822,13 +3859,31 @@ replacement = "Thanks for reaching out."
         // multiline-typing consent; without it the trigger is committed
         // unchanged.
         let snippet = "[[expansion]]\ntrigger = \";two\"\nreplacement = \"line1\\nrm -rf x\"\n";
-        let mut adapter = contextless_adapter(&format!(
+        let config = Config::parse(&format!(
             "[settings]\nibus_preedit_without_surrounding = true\n{snippet}"
-        ));
+        ))
+        .unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+        adapter.set_content_type(0, 0);
+        adapter.set_surrounding_text("", 0, 0);
         let mut client = Terminal::default();
         client.type_text(&mut adapter, ";two");
         assert_eq!(client.sent, ";two");
         assert!(client.preedit.is_empty());
+        // Reported as waiting for the consent, not as surrounding text.
+        let field = telemetry.snapshot().recent_fields.last().cloned().unwrap();
+        assert_eq!(field.last_refusal, Some(IbusRefusal::MultilineConsent));
+        assert_eq!(
+            telemetry::IbusFieldVerdict::of(&field),
+            telemetry::IbusFieldVerdict::MultilineConsent
+        );
         let mut adapter = contextless_adapter(&format!(
             "[settings]\nibus_preedit_without_surrounding = true\nterminal_paste_allow_multiline_typing = true\n{snippet}"
         ));

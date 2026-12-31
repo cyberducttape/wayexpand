@@ -487,6 +487,15 @@ impl Strings {
             (Problem::FieldPolicyRefusal, Id) => {
                 "Kebijakan atau batas penggantian menolak keluaran untuk kolom ini; WayExpand tidak mengirimkannya."
             }
+            (Problem::MultilineConsentRequired, En) => {
+                "This snippet has line breaks or tabs, which WayExpand types through IBus preedit only after you allow multiline typing; the trigger was left as typed."
+            }
+            (Problem::MultilineConsentRequired, De) => {
+                "Dieser Textbaustein enthält Zeilenumbrüche oder Tabulatoren, die WayExpand über die IBus-Vorbearbeitung erst eingibt, wenn Sie mehrzeiliges Tippen erlauben; der Auslöser blieb wie getippt."
+            }
+            (Problem::MultilineConsentRequired, Id) => {
+                "Cuplikan ini berisi baris baru atau tab, yang hanya diketik WayExpand melalui praedit IBus setelah Anda mengizinkan pengetikan multibaris; pemicu dibiarkan seperti yang diketik."
+            }
             (Problem::IbusFieldTypeUnknown, En) => {
                 "IBus did not identify this as a normal text field, so WayExpand left capture off."
             }
@@ -1201,6 +1210,15 @@ impl Strings {
             }
             (Problem::FieldPolicyRefusal, Id) => {
                 "Buka Diagnostik → Kebijakan untuk melihat aturan atau batas keluaran yang menolak. Tanyakan kepada administrator sebelum mengubah aturan wajib; gunakan Quick Picker hanya jika penyalinan diizinkan."
+            }
+            (Problem::MultilineConsentRequired, En) => {
+                "Set `terminal_paste_allow_multiline_typing = true` only if a newline may be typed into every field this mode serves, terminals included (a newline in a terminal can run a command); add your terminals to `terminal_apps`. Otherwise keep the snippet on one line."
+            }
+            (Problem::MultilineConsentRequired, De) => {
+                "Setzen Sie `terminal_paste_allow_multiline_typing = true` nur, wenn in jedes Feld dieses Modus ein Zeilenumbruch getippt werden darf, auch in Terminals (dort kann ein Zeilenumbruch einen Befehl ausführen); tragen Sie Ihre Terminals in `terminal_apps` ein. Sonst halten Sie den Baustein einzeilig."
+            }
+            (Problem::MultilineConsentRequired, Id) => {
+                "Setel `terminal_paste_allow_multiline_typing = true` hanya jika baris baru boleh diketik ke setiap kolom yang dilayani mode ini, termasuk terminal (baris baru di terminal dapat menjalankan perintah); tambahkan terminal Anda ke `terminal_apps`. Jika tidak, pertahankan cuplikan dalam satu baris."
             }
             (Problem::IbusFieldTypeUnknown, En) => {
                 "Run the real-application test in a normal text field. If capture remains unavailable, switch away from WayExpand and back, then retry; field-type checks stay enabled to protect sensitive inputs."

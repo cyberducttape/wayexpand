@@ -46,6 +46,8 @@ pub(crate) enum Problem {
     TerminalPreeditOff,
     FieldTextMismatch,
     FieldPolicyRefusal,
+    /// A multiline replacement waits for the multiline-typing consent.
+    MultilineConsentRequired,
     SensitiveField,
     IbusFieldTypeUnknown,
     TriggerNotMatched,
@@ -400,6 +402,9 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 V::NoSurroundingText => Some((Problem::FieldCannotReplace, Action::QuickPicker)),
                 V::Mismatch => Some((Problem::FieldTextMismatch, Action::OpenMatcherPreview)),
                 V::Policy => Some((Problem::FieldPolicyRefusal, Action::InspectText)),
+                V::MultilineConsent => {
+                    Some((Problem::MultilineConsentRequired, Action::InspectText))
+                }
                 V::NoContentType => {
                     Some((Problem::IbusFieldTypeUnknown, Action::TestInApplication))
                 }

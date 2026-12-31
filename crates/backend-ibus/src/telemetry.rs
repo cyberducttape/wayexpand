@@ -49,6 +49,9 @@ pub enum IbusRefusal {
     SurroundingTextMismatch,
     /// Organization policy or the compatibility setting refused the edit.
     Policy,
+    /// The replacement has line breaks or tabs and
+    /// `terminal_paste_allow_multiline_typing` is off (WX-1230F-10).
+    MultilineConsent,
 }
 
 /// Counters for one refusal reason each, so the JSON stays flat.
@@ -59,6 +62,8 @@ pub struct IbusRefusalCounts {
     pub surrounding_text_empty: u64,
     pub surrounding_text_mismatch: u64,
     pub policy: u64,
+    #[serde(default)]
+    pub multiline_consent: u64,
 }
 
 impl IbusRefusalCounts {
@@ -69,6 +74,7 @@ impl IbusRefusalCounts {
             IbusRefusal::SurroundingTextEmpty => &mut self.surrounding_text_empty,
             IbusRefusal::SurroundingTextMismatch => &mut self.surrounding_text_mismatch,
             IbusRefusal::Policy => &mut self.policy,
+            IbusRefusal::MultilineConsent => &mut self.multiline_consent,
         };
         *counter = counter.saturating_add(1);
     }
@@ -79,6 +85,7 @@ impl IbusRefusalCounts {
             .saturating_add(self.surrounding_text_empty)
             .saturating_add(self.surrounding_text_mismatch)
             .saturating_add(self.policy)
+            .saturating_add(self.multiline_consent)
     }
 }
 
@@ -940,6 +947,8 @@ pub enum IbusFieldVerdict {
     Mismatch,
     /// A trigger matched but policy or the compatibility setting refused.
     Policy,
+    /// A multiline replacement waits for the explicit multiline consent.
+    MultilineConsent,
     /// The engine saw no keys in this field.
     Idle,
     /// Every key went to the app-scoped evdev route, which owns this app.
@@ -1060,6 +1069,7 @@ impl IbusFieldVerdict {
         };
         match latest_refusal {
             Some(IbusRefusal::Policy) => return Self::Policy,
+            Some(IbusRefusal::MultilineConsent) => return Self::MultilineConsent,
             Some(IbusRefusal::SurroundingTextMismatch) if field.surrounding_nonempty => {
                 return Self::Mismatch
             }
@@ -1087,6 +1097,7 @@ impl IbusFieldVerdict {
             Self::NoSurroundingText => "no-surrounding-text",
             Self::Mismatch => "text-mismatch",
             Self::Policy => "refused-by-policy",
+            Self::MultilineConsent => "multiline-consent-required",
             Self::Idle => "idle",
             Self::EvdevRoute => "handled-by-evdev-route",
         }
@@ -1108,6 +1119,9 @@ impl IbusFieldVerdict {
             }
             Self::Policy => {
                 "organization policy, compatibility consent, or `ibus_commit_max_chars` refused the replacement; see `wayexpand doctor --security`"
+            }
+            Self::MultilineConsent => {
+                "the replacement contains line breaks or tabs, which IBus preedit commits only with `terminal_paste_allow_multiline_typing = true` (a newline in a terminal can run a command; in this mode a terminal that is not in `terminal_apps` cannot be told from an ordinary field)"
             }
             Self::Idle => "no keys were seen in this field",
             Self::EvdevRoute => "this app is assigned to the app-scoped evdev route (settings.terminal_apps or raw_capture_apps), which expands here instead of IBus",

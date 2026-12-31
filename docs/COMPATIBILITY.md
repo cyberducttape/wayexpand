@@ -406,11 +406,13 @@ verified rather than merely free of hard failures.
   the app-scoped evdev route; absent from older engines), `expansions`,
   `refusals` (counts for
   `no_surrounding_capability`, `surrounding_text_empty`,
-  `surrounding_text_unknown`, `surrounding_text_mismatch`, `policy`),
+  `surrounding_text_unknown`, `surrounding_text_mismatch`, `policy`, and the
+  additive `multiline_consent`),
   `last_refusal`, and a derived `verdict` (`output-emitted-unverified`,
   `replacement-context-observed`,
   `no-content-type`, `sensitive`, `no-surrounding-text`, `text-mismatch`,
-  `refused-by-policy`, `idle`, `handled-by-evdev-route`) with an
+  `refused-by-policy`, `multiline-consent-required` (additive), `idle`,
+  `handled-by-evdev-route`) with an
   `explanation`. A focused field whose keys all went to the evdev route is not
   used to judge `surrounding-text`.
 - `other_route` (object): `scope` (`none`, `app-scoped`, `control-only`,

@@ -901,6 +901,7 @@ impl GuiApp {
                 | P::IbusInputNotObserved
                 | P::FieldTextMismatch
                 | P::FieldPolicyRefusal
+                | P::MultilineConsentRequired
                 | P::IbusFieldTypeUnknown
                 | P::TriggerNotMatched
                 | P::TriggerMatchUnknown
