@@ -39,8 +39,29 @@ impl IpcError {
     }
 }
 
+/// Counts what a serializer writes, without keeping it.
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>, IpcError> {
-    let json = Zeroizing::new(serde_json::to_vec(message)?);
+    // Sized first, then written into a buffer that never reallocates: a
+    // growing Vec would free partial copies of form values unwiped, which
+    // Zeroizing (wiping only the final buffer) does not reach.
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, message)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(count.0));
+    serde_json::to_writer(&mut *json, message)?;
+    debug_assert_eq!(json.len(), count.0);
     let size = json.len().saturating_add(1);
     if size > MAX_MESSAGE_BYTES {
         return Err(IpcError::MessageTooLarge(size, MAX_MESSAGE_BYTES));
