@@ -622,7 +622,13 @@ pub enum ProfileOwnership {
 /// be told, and only an explicit `profile claim` binds it. The CLI and the
 /// running service use this one rule. Err: the marker cannot be read.
 pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
-    let marker = read_profile_marker(&profile_root(primary).join(PROFILE_MARKER_FILE))?;
+    let root = profile_root(primary);
+    if matches!(fs::symlink_metadata(&root), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        // No profiles yet: nothing to attribute.
+        return Ok(ProfileOwnership::Ours);
+    }
+    let marker = read_profile_marker(&root.join(PROFILE_MARKER_FILE))?;
     let ours = profile_owner_name(primary);
     match marker.and_then(|marker| marker.owner) {
         Some(owner) if Some(&owner) == ours.as_ref() => Ok(ProfileOwnership::Ours),
@@ -634,40 +640,59 @@ pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
     }
 }
 
-/// The name of another file beside `primary` that looks like a snippet
-/// library (a `.toml` file with an `[[expansion]]` table), if any. The
-/// GUI's and broker's own settings files do not.
+/// The name of another file beside `primary` that may be a snippet
+/// library, if any (WX-1231G-01). Any other `.toml` file there counts,
+/// failing closed, unless it is `primary` itself under another name (a
+/// link to it, or its link target), the target of a profile link, or
+/// parses as TOML with none of a library's top-level keys (the GUI's and
+/// broker's own settings files).
 pub fn other_snippet_library_beside(primary: &Path) -> Option<String> {
     let directory = primary.parent()?;
     let ours = primary.file_name()?;
+    let mut same: Vec<std::path::PathBuf> = fs::canonicalize(primary).into_iter().collect();
+    if let Ok(entries) = fs::read_dir(profile_root(primary)) {
+        same.extend(
+            entries
+                .flatten()
+                .filter_map(|entry| fs::canonicalize(entry.path()).ok()),
+        );
+    }
     fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
-        (entry.file_name() != ours
+        let candidate = entry.file_name() != ours
             && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
-            && looks_like_snippet_library(&path))
-        .then(|| entry.file_name().to_string_lossy().into_owned())
+            && !fs::canonicalize(&path).is_ok_and(|resolved| same.contains(&resolved))
+            && may_be_snippet_library(&path);
+        candidate.then(|| entry.file_name().to_string_lossy().into_owned())
     })
 }
 
-/// Whether `path` is a regular file whose first MiB holds an
-/// `[[expansion]]` table header. Opened without blocking.
-fn looks_like_snippet_library(path: &Path) -> bool {
+/// Whether `path` may be a snippet library: anything but a regular file
+/// of at most 1 MiB that parses as TOML without an `expansion`, `hotkey`,
+/// `settings` or `organization` key. Opened without blocking.
+fn may_be_snippet_library(path: &Path) -> bool {
+    const LIMIT: u64 = 1024 * 1024;
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
     else {
+        // A dangling link or an unreadable file: not a library anyone uses.
         return false;
     };
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return false;
     }
     let mut text = String::new();
-    if file.take(1024 * 1024).read_to_string(&mut text).is_err() {
-        return false;
+    if file.take(LIMIT + 1).read_to_string(&mut text).is_err() || text.len() as u64 > LIMIT {
+        return true;
     }
-    text.lines()
-        .any(|line| line.trim_start().starts_with("[[expansion]]"))
+    match toml::from_str::<toml::Table>(&text) {
+        Ok(table) => ["expansion", "hotkey", "settings", "organization"]
+            .iter()
+            .any(|key| table.contains_key(*key)),
+        Err(_) => true,
+    }
 }
 
 /// Read a profiles directory's marker through one descriptor: opened
@@ -978,6 +1003,52 @@ mod tests {
     /// `profile switch` keeps the primary's installation settings: they
     /// replace the profile's in its text, a key the primary leaves unset is
     /// removed, and everything else is kept as written.
+    /// WX-1231G-01: which files beside a library may be another library,
+    /// and that a library without a profiles directory is never
+    /// unattributed.
+    #[test]
+    fn other_libraries_beside_are_told_by_their_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-beside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let primary = dir.join("expansions.toml");
+        std::fs::write(&primary, "").unwrap();
+        std::fs::write(dir.join("broker.toml"), "[broker]\nstrict_env = true\n").unwrap();
+        std::fs::write(dir.join("gui-setup.toml"), "route = \"x\"\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "[[expansion]]\n").unwrap();
+        assert_eq!(super::other_snippet_library_beside(&primary), None);
+        for (name, text) in [
+            ("spaced.toml", "[[ expansion ]]\ntrigger = \"a\"\n"),
+            ("inline.toml", "expansion = [{ trigger = \"a\" }]\n"),
+            ("settings.toml", "[settings]\n"),
+            ("broken.toml", "not = [valid"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                super::other_snippet_library_beside(&primary).as_deref(),
+                Some(name),
+                "{name}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        // No profiles directory: ours, whatever is beside.
+        std::fs::write(dir.join("work.toml"), "[[expansion]]\n").unwrap();
+        assert_eq!(
+            super::profile_ownership(&primary).unwrap(),
+            super::ProfileOwnership::Ours
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_switched_profile_keeps_the_installation_settings() {
         let loaded = |text: &str| crate::LoadedConfig::from_text(text.to_owned()).unwrap();
