@@ -528,12 +528,31 @@ fn update_app_profile_assignment(
         // settings and the snippet layers (WX-1230F-06).
         let current = Config::load_read_only(config_path)
             .map_err(|error| config_load_error(config_path, error))?;
-        match switch_candidate(
-            config_path,
-            &current,
-            &profile_path,
-            &mut LayerContext::new(config_path),
-        ) {
+        let mut layers = LayerContext::new(config_path);
+        match switch_candidate(config_path, &current, &profile_path, &mut layers) {
+            // WX-1231G-03: a switch accepts a profile that fails no worse
+            // than the current library (so a broken shared layer can still
+            // be left), but an assigned application is served the profile
+            // itself and pauses when it does not load: it must load.
+            Ok(selected) if layers.layered => {
+                let policy = layers.policy().map_err(|refusal| match refusal {
+                    SwitchRefusal::Invalid(error)
+                    | SwitchRefusal::LayerConflict(error)
+                    | SwitchRefusal::Unassessable(error) => error,
+                    SwitchRefusal::Missing => config_error("organization policy is missing"),
+                })?;
+                if let Err(error) = wayexpand_core::EffectiveLibrary::with_primary(
+                    config_path,
+                    &policy,
+                    selected.config.clone(),
+                    selected.source(),
+                ) {
+                    bail!(
+                        "profile {name} does not load with the other snippet layers ({}), so the application would pause; fix the layers or the profile first. Nothing was changed",
+                        error.safe_summary()
+                    );
+                }
+            }
             Ok(_) => {}
             Err(SwitchRefusal::Missing) => {
                 return Err(config_error(format!("profile {name} does not exist")))

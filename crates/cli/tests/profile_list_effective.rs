@@ -176,6 +176,26 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         listed.contains("of the profiles listed as valid, a switch to calm"),
         "{listed}"
     );
+    // WX-1231G-03: `clash` fails as the primary does, so a switch may
+    // leave for it; but an application assigned to it would pause, so the
+    // assignment is refused. `calm` loads and is assigned.
+    let assigned = run(&["profile", "assign-app", "org.example.App", "clash"]);
+    assert!(!assigned.status.success());
+    assert!(
+        String::from_utf8_lossy(&assigned.stderr).contains("the application would pause"),
+        "{}",
+        String::from_utf8_lossy(&assigned.stderr)
+    );
+    assert!(!profiles.join("applications.toml").exists());
+    let assigned = run(&["profile", "assign-app", "org.example.App", "calm"]);
+    assert!(
+        assigned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&assigned.stderr)
+    );
+    assert!(run(&["profile", "unassign-app", "org.example.App"])
+        .status
+        .success());
     // With no profile active a switch would not save the library first.
     let marker = profiles.join("active");
     let active_name = fs::read(&marker).unwrap();

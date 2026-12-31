@@ -54,6 +54,10 @@ All notable changes to WayExpand are documented here.
   `wayexpand profile claim` says whose it is. `claim` never displaces a
   live owner, and keeps the active profile only when the library holds
   exactly its saved content (WX-1231G-01).
+- Fix: `profile assign-app` accepted a profile that a switch would accept
+  because it fails no worse than the current library; an application
+  assigned to it was paused. Assignment now requires that the profile
+  loads with the other snippet layers (WX-1231G-03).
 - Fix: the GUI read the human `profile list`, where a note holding a path
   with ` -> ` could add rows; it now reads `wayexpand profile list --json`
   (schema 1). A profile change waits until a save is settled, and a reload
