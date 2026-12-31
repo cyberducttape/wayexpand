@@ -739,9 +739,10 @@ fn switch_candidate(
         Ok(false) => return Err(SwitchRefusal::Missing),
         Err(error) => return Err(SwitchRefusal::Invalid(error)),
     }
-    // The member rule holds for the file actually read: its identity is
-    // taken before and after the load, as the daemon's loader does, so a
-    // link swapped in meanwhile is refused, never read through.
+    // The member rule for the file read: its identity is taken before and
+    // after the load, as the daemon's loader does, so a link or another
+    // file in place at either check is refused. (A link swapped in and back
+    // between the two by the same user is not caught.)
     let identity = || {
         wayexpand_core::profile_member_identity(target).map_err(|error| {
             SwitchRefusal::Invalid(config_error(format!(
@@ -846,9 +847,23 @@ fn active_state(
             current.source(),
         )
     });
-    match current_library {
-        Ok(_) => "valid".into(),
-        Err(_) => "invalid: conflicts with the other snippet layers".into(),
+    let Err(error) = current_library else {
+        return "valid".into();
+    };
+    // Judged like the other profiles: a failure the layers have without
+    // the primary's snippets (two packs defining one trigger, a broken
+    // layer) is not this profile's, and a switch would not fix it.
+    let mut without_snippets = current.config.clone();
+    without_snippets.expansion.clear();
+    let baseline = wayexpand_core::EffectiveLibrary::with_primary(
+        config_path,
+        &policy,
+        without_snippets,
+        current.source(),
+    );
+    match baseline {
+        Err(baseline) if baseline.to_string() == error.to_string() => "valid".into(),
+        _ => "invalid: conflicts with the other snippet layers".into(),
     }
 }
 

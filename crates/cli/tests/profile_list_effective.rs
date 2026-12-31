@@ -151,5 +151,25 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         listed.contains("* fine [invalid: conflicts with the other snippet layers]"),
         "{listed}"
     );
+    // Two packs defining one trigger fail without any profile: that is not
+    // the active profile's conflict, as it is no other profile's.
+    private_file(
+        &primary,
+        "[[expansion]]\ntrigger = \";fine\"\nreplacement = \"Fine\"\n",
+    );
+    let second = data_home.join("wayexpand/packs/other");
+    private_dir(&second);
+    private_dir(&second.join("snippets"));
+    private_file(
+        &second.join("wayexpand-pack.toml"),
+        "format_version = 1\nid = \"o\"\nversion = \"1\"\nname = \"O\"\npublisher = \"P\"\n",
+    );
+    private_file(
+        &second.join("snippets/main.toml"),
+        "[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the other pack\"\n",
+    );
+    let listed = run(&["profile", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listed.contains("* fine [valid]"), "{listed}");
     fs::remove_dir_all(&home).unwrap();
 }
