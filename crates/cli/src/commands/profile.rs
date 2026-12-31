@@ -13,7 +13,7 @@ pub(crate) fn profile_command(args: Args) -> Result<()> {
 }
 
 fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
+    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record|--adopt-moved-record] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
         let mut assume_yes = false;
@@ -51,13 +51,19 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         usage_bail!("{USAGE}");
     }
     let mut discard_unreadable_record = false;
+    let mut adopt_moved_record = false;
     let mut rest: Vec<String> = args.collect();
     if action == "recover" {
         rest.retain(|argument| {
-            let flag = argument == "--discard-unreadable-record";
-            discard_unreadable_record |= flag;
-            !flag
+            let discard = argument == "--discard-unreadable-record";
+            let adopt = argument == "--adopt-moved-record";
+            discard_unreadable_record |= discard;
+            adopt_moved_record |= adopt;
+            !discard && !adopt
         });
+        if discard_unreadable_record && adopt_moved_record {
+            usage_bail!("{USAGE}");
+        }
     }
     if rest.len() > 1 {
         usage_bail!("{USAGE}");
@@ -104,7 +110,10 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             &active_path,
             &config_path,
             name.as_deref().unwrap(),
-            discard_unreadable_record,
+            RecordChoice {
+                discard_unreadable_record,
+                adopt_moved_record,
+            },
         );
     }
     if action != "list" {
@@ -882,16 +891,35 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
     journal_primary(config_path).is_ok_and(|primary| primary == journal.primary)
 }
 
-/// Whether a command for the library at `config_path` settles `journal`:
-/// the record's own library, or any library once the record's is gone
-/// (deleted, or moved with its directory). No command could settle it
-/// otherwise. Settling is decided by the library's content (exactly one
-/// side of the switch, or the user names the owner with the usual
-/// checks), never by its path.
-fn journal_applies(journal: &SwitchJournal, config_path: &Path) -> bool {
-    journal_is_for(journal, config_path)
-        || std::fs::symlink_metadata(&journal.primary)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+/// Whether the path a record names is missing now. It may be gone for
+/// good (deleted, or moved) or only for a moment (an unmounted drive, an
+/// editor between unlink and create), so this never settles anything by
+/// itself: it only lets the refusal name the user's explicit choices.
+fn journal_library_missing(journal: &SwitchJournal) -> bool {
+    std::fs::symlink_metadata(&journal.primary)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The refusal for a record whose library's path is missing: only the
+/// user can say whether this library is that one, moved, or that one was
+/// deleted.
+fn missing_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
+    config_error(format!(
+        "an interrupted profile switch of the library {} is pending in this profiles directory, and that path is missing. If it is only unavailable for now (an unmounted drive), run the command again once it is back. If this library is that one, moved, run `wayexpand profile recover <name> --adopt-moved-record` with this library; if that library was deleted, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
+        journal.primary
+    ))
+}
+
+/// The user's explicit choices for a record `recover` cannot settle by
+/// itself.
+#[derive(Clone, Copy, Default)]
+struct RecordChoice {
+    /// An unreadable record, or one of a library that was deleted, is
+    /// discarded.
+    discard_unreadable_record: bool,
+    /// The record of a library whose path is missing belongs to this
+    /// library (it was moved): it is recovered with the usual checks.
+    adopt_moved_record: bool,
 }
 
 /// A profile a marker may name after recovery: a regular file of this
@@ -1083,7 +1111,10 @@ fn settle_interrupted_switch(
     let Some(journal) = read_switch_journal(root)? else {
         return Ok(None);
     };
-    if !journal_applies(&journal, config_path) {
+    if !journal_is_for(&journal, config_path) {
+        if journal_library_missing(&journal) {
+            return Err(missing_library_refusal(&journal));
+        }
         bail!(
             "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
             journal.primary
@@ -1154,8 +1185,9 @@ fn recover_switch_command(
     active_path: &Path,
     config_path: &Path,
     name: &str,
-    discard_unreadable_record: bool,
+    choice: RecordChoice,
 ) -> Result<()> {
+    let discard_unreadable_record = choice.discard_unreadable_record;
     // `--no-active` (never a profile name) means no profile; a profile
     // called `none` stays an ordinary profile (WX-1230F-04).
     let chosen = (name != "--no-active").then_some(name);
@@ -1164,8 +1196,29 @@ fn recover_switch_command(
     // the library as that profile, which overwrites nothing.
     let mut restore = None;
     match read_switch_journal(root) {
+        // The record's library is missing and the user says it was
+        // deleted: discarded as an unreadable record is, by choice.
+        Ok(Some(journal))
+            if !journal_is_for(&journal, config_path)
+                && journal_library_missing(&journal)
+                && discard_unreadable_record =>
+        {
+            if let Some(chosen) = chosen {
+                recoverable_profile(root, chosen)?;
+            }
+            eprintln!(
+                "warning: discarding the profile switch record of {}, which you said was deleted",
+                journal.primary
+            );
+        }
         Ok(Some(journal)) => {
-            if !journal_applies(&journal, config_path) {
+            // The user says this library is the record's, moved: the
+            // usual owner checks below apply to it.
+            let adopted = choice.adopt_moved_record && journal_library_missing(&journal);
+            if !adopted && !journal_is_for(&journal, config_path) {
+                if journal_library_missing(&journal) {
+                    return Err(missing_library_refusal(&journal));
+                }
                 bail!(
                     "the pending profile switch belongs to another library ({}); run `wayexpand profile recover` with that library. Nothing was changed",
                     journal.primary
@@ -1908,38 +1961,59 @@ mod profile_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A record whose library was moved or deleted is settled by the
-    /// library a command runs with, by content and with the usual owner
-    /// checks: a moved library finishes its own switch; an unrelated one
-    /// is refused until the user names the owner.
+    /// A record whose library's path is missing is never settled by
+    /// another library on its own (the path may be back in a moment, and
+    /// equal content proves nothing): the user adopts it as this library,
+    /// moved, with the usual checks, or discards it as deleted.
     #[test]
-    fn a_record_of_a_library_that_no_longer_exists_is_settled_by_content() {
-        // Moved: its content is the switch's new side, so it finishes.
+    fn a_record_of_a_missing_library_needs_an_explicit_choice() {
+        // Moved: refused until adopted; adopting applies the owner checks.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         interrupt_switch(&config, "work", "after-primary");
         let moved = dir.join("moved.toml");
         std::fs::rename(&config, &moved).unwrap();
-        run_profile(&moved, &["switch", "home"]).unwrap();
+        let error = run_profile(&moved, &["switch", "home"]).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("--adopt-moved-record"), "{text}");
+        assert!(text.contains("--discard-unreadable-record"), "{text}");
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        // The library still holds work's content unchanged: home is refused.
+        assert!(run_profile(&moved, &["recover", "home", "--adopt-moved-record"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        run_profile(&moved, &["recover", "work", "--adopt-moved-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        run_profile(&moved, &["switch", "home"]).unwrap();
         assert!(std::fs::read_to_string(&moved)
             .unwrap()
             .contains(";home-edited"));
+        assert!(std::fs::read_to_string(root.join("work.toml"))
+            .unwrap()
+            .contains(";work"));
         std::fs::remove_dir_all(dir).unwrap();
 
-        // Deleted: the other library matches neither side, so the owner
-        // checks of recovery apply; no free discard is offered.
+        // Deleted: an unrelated library, even one equal to a side of the
+        // switch, settles nothing by itself; discarding is a choice.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         let other = dir.join("other.toml");
-        private_write(&other, &snippet(";other"));
+        std::fs::copy(&config, &other).unwrap();
         interrupt_switch(&other, "work", "after-primary");
         std::fs::remove_file(&other).unwrap();
-        let error = run_profile(&config, &["switch", "work"]).unwrap_err();
-        assert!(format!("{error:#}").contains("cannot be told"), "{error:#}");
-        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
+        assert!(run_profile(&config, &["switch", "work"]).is_err());
+        assert!(run_profile(&config, &["recover", "home"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
-        run_profile(&config, &["recover", "home"]).unwrap();
+        assert!(run_profile(
+            &config,
+            &[
+                "recover",
+                "home",
+                "--discard-unreadable-record",
+                "--adopt-moved-record"
+            ]
+        )
+        .is_err());
+        run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         run_profile(&config, &["switch", "work"]).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
