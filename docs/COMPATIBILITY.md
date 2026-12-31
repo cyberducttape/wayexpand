@@ -407,11 +407,12 @@ verified rather than merely free of hard failures.
   `refusals` (counts for
   `no_surrounding_capability`, `surrounding_text_empty`,
   `surrounding_text_unknown`, `surrounding_text_mismatch`, `policy`, and the
-  additive `multiline_consent`),
+  additive `multiline_consent` and `preedit_unsupported`),
   `last_refusal`, and a derived `verdict` (`output-emitted-unverified`,
   `replacement-context-observed`,
   `no-content-type`, `sensitive`, `no-surrounding-text`, `text-mismatch`,
-  `refused-by-policy`, `multiline-consent-required` (additive), `idle`,
+  `refused-by-policy`, `multiline-consent-required` (additive),
+  `snippet-unsupported-in-preedit` (additive), `idle`,
   `handled-by-evdev-route`) with an
   `explanation`. A focused field whose keys all went to the evdev route is not
   used to judge `surrounding-text`.
@@ -1433,7 +1434,10 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   fields because a surrounding-text snapshot can be stale. It commits either
   the replacement or original text without raw capture or surrounding-text
   deletion. Password/PIN fields and known selections remain excluded; regex
-  triggers are not supported.
+  triggers, command-backed snippets, forms and `{{cursor}}` snippets are not
+  supported in this mode, in every normal field it serves, even where the
+  surrounding text would work (they are refused, and reported as
+  `snippet-unsupported-in-preedit` or, for `{{cursor}}`, `refused-by-policy`).
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed

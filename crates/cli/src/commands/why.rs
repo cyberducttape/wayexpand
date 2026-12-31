@@ -697,6 +697,10 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
             "replacement_blocked_by_policy",
             "Policy blocked replacement in the most recently observed IBus field.",
         )),
+        IbusFieldVerdict::PreeditUnsupported => Some((
+            "snippet_unsupported_in_preedit",
+            "The matched snippet is a command, a form or a regex trigger, which IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`) cannot apply in the most recently observed field.",
+        )),
         IbusFieldVerdict::MultilineConsent => Some((
             "multiline_consent_required",
             "The matched snippet has line breaks or tabs, and multiline typing through IBus preedit is not allowed (`terminal_paste_allow_multiline_typing`).",
@@ -1600,6 +1604,9 @@ fn ibus_field_action(
         V::Policy => {
             "Run `wayexpand policy check --json` and `wayexpand doctor --security`; ask the policy administrator before changing a restriction."
         }
+        V::PreeditUnsupported => {
+            "Use a literal trigger with a plain-text replacement in this field, or Quick Picker (`wayexpand-gui --picker --copy-only`); command, form and regex snippets work only where the client reports its surrounding text."
+        }
         V::MultilineConsent => {
             "Set `terminal_paste_allow_multiline_typing = true` only if a newline may be typed into every field this mode serves, terminals included (add them to `terminal_apps`); otherwise keep the snippet on one line."
         }
@@ -1708,6 +1715,7 @@ fn input_method_stage_status(
             | "surrounding_text_mismatch"
             | "replacement_blocked_by_policy"
             | "multiline_consent_required"
+            | "snippet_unsupported_in_preedit"
             | "replacement_not_allowed"
             | "replacement_consent_unknown"
             | "field_input_not_observed"
