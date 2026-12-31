@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: the IBus engine could join another ibus-daemon of the session than
+  the one that launched it (an inherited `IBUS_ADDRESS` or the address file
+  naming a second daemon), where it looked ready but received no keys. It
+  now connects to its launcher's own bus, escaping the address as D-Bus
+  requires, and refuses to serve a bus that is known to belong to another
+  process than its launcher, with a message saying to run `wayexpand ibus
+  restart` (WX-1230-06, WX-1230E-04, WX-1230F-09). An engine started by
+  hand, or whose bus process cannot be identified, connects as before.
+
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
