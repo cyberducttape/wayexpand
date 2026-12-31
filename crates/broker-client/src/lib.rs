@@ -124,6 +124,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Zeroizing<Vec<u8>>, I
 /// compatibility with the broker's server-side validation.
 pub fn decode_request_frame<R: BufRead>(reader: &mut R) -> Result<ActionRequest, IpcError> {
     let line = read_bounded_line(reader)?;
+    // Like the broker: a request without its terminator was cut short.
+    if line.last() != Some(&b'\n') {
+        return Err(IpcError::ConnectionClosed);
+    }
     let request: ActionRequest = serde_json::from_slice(&line)?;
     if request.action_id.is_empty() || request.action_id.len() > MAX_ACTION_ID_BYTES {
         return Err(IpcError::ConnectionClosed);
@@ -156,8 +160,8 @@ impl BrokerClient {
     /// Send one request, finishing by `deadline` or failing with
     /// [`IpcError::DeadlineExceeded`]: the total time is bounded, not each
     /// write, so a broker that stops reading cannot hold the caller longer
-    /// (WX-1230F-08). A request cut short is an incomplete frame the broker
-    /// refuses. The socket's write timeout is left at the last value used.
+    /// (WX-1230F-08). A request cut short, even right after its JSON body,
+    /// lacks the terminator, and the broker refuses it. The socket's write timeout is left at the last value used.
     pub fn send_request_until(
         &mut self,
         request: &ActionRequest,
