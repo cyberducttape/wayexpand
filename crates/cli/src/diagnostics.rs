@@ -51,6 +51,68 @@ fn finding(
     }
 }
 
+/// Faults of the IBus engine that only matter while IBus is the selected
+/// route: replacement consent refused, or profile assignments unavailable
+/// in the live engine. The consent check also runs when IBus
+/// is not the route, so these are gated on `selected`.
+pub(crate) fn ibus_route_findings(
+    ibus: &wayexpand_backend_ibus::chain::IbusChainReport,
+    selected: bool,
+) -> Vec<DiagnosticFinding> {
+    let mut findings = Vec::new();
+    if !selected {
+        return findings;
+    }
+    if let Some(consent) = ibus
+        .check("consent")
+        .filter(|check| check.state == wayexpand_backend_ibus::chain::IbusCheckState::Fail)
+    {
+        findings.push(finding(
+            "WX-POLICY-001",
+            Severity::Error,
+            Component::Configuration,
+            "IBus refuses every replacement: replacing typed text is not allowed",
+            [consent.detail.clone()],
+            [consent
+                .fix
+                .clone()
+                .unwrap_or_else(|| "run `wayexpand setup --backend ibus` and accept".into())],
+        ));
+    }
+    match ibus.activity.as_ref() {
+        Some(reading) if reading.live => {
+            if let Some(profiles) = &reading.status.application_profiles {
+                if profiles.assignments_unavailable {
+                    findings.push(finding(
+                        "WX-IBUS-PROFILES-001",
+                        Severity::Error,
+                        Component::Configuration,
+                        "The IBus engine pauses every application: the profile assignment file cannot be read",
+                        [profiles
+                            .assignments_error
+                            .clone()
+                            .unwrap_or_else(|| "assignments unavailable".into())],
+                        ["Run `wayexpand profile reset-assignments`."],
+                    ));
+                }
+            }
+        }
+        // A missing or exited engine is reported by the readiness checks
+        // above ("has not reported text from a focused field").
+        _ => {}
+    }
+    findings
+}
+
+/// Whether the daemon's own route is a fault worth reporting: it reports
+/// that it cannot match, and it is not the IBus control companion, which
+/// captures no typing by design.
+pub(crate) fn daemon_cannot_match(daemon: &serde_json::Value, ibus_companion: bool) -> bool {
+    let unavailable =
+        |key: &str| daemon.get(key).and_then(serde_json::Value::as_bool) == Some(false);
+    !ibus_companion && (unavailable("route_available") || unavailable("matching_available"))
+}
+
 fn ibus_field_cannot_replace_finding() -> DiagnosticFinding {
     finding(
         "WX-IBUS-008",
@@ -330,7 +392,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
             let action = if component == Component::Service {
                 "wayexpand repair --check; reinstall if the service unit is absent"
             } else {
-                "wayexpand install-check --json"
+                "wayexpand install-check"
             };
             findings.push(finding(
                 id,
@@ -469,6 +531,10 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     {
         findings.push(ibus_field_cannot_replace_finding());
     }
+    // WX-1229D-11: with IBus as the route, the IBus engine expands, so its
+    // own refusals are the route's faults even though the control service
+    // (which captures nothing) is healthy.
+    findings.extend(ibus_route_findings(&ibus, ibus_readiness.selected));
     if let Some(daemon) = &daemon {
         if let Some(scope_finding) = focused_scope_finding(daemon) {
             findings.push(scope_finding);
@@ -488,15 +554,12 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
                 ["Review the expected desktop portal prompt; run `wayexpand backend test --injection` to request a harmless test session."],
             ));
         }
-        if daemon
-            .get("route_available")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false)
-            || daemon
-                .get("matching_available")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-        {
+        // On the IBus route the running daemon is the control companion:
+        // it captures no typing by design (the IBus engine expands), so its
+        // "matching unavailable" is not a fault. The IBus checks above
+        // report the expansion route instead.
+        let ibus_companion = crate::doctor::status::is_ibus_control_companion(daemon);
+        if daemon_cannot_match(daemon, ibus_companion) {
             findings.push(finding(
                 "WX-INPUT-001",
                 Severity::Error,

@@ -34,12 +34,24 @@ impl GuiApp {
         }) {
             Ok(()) => {
                 self.pending_control += 1;
+                self.pause_pending = true;
+                self.pause_changed_at = Some(Instant::now());
                 self.status = Status::info(self.strings.daemon_control_running());
             }
             Err(_) => {
                 self.status = Status::warning(self.strings.background_queue_full());
             }
         }
+    }
+
+    /// Whether a pause sampled at `sampled_at` may be shown: no pause or
+    /// resume is being confirmed, and none was asked for or settled after
+    /// sampling began (WX-1230B-06).
+    pub(crate) fn pause_sample_is_current(&self, sampled_at: Instant) -> bool {
+        !self.pause_pending
+            && self
+                .pause_changed_at
+                .is_none_or(|changed| sampled_at > changed)
     }
 
     pub(crate) fn render_toolbar(&mut self, root: &mut egui::Ui, palette: &Palette) {
@@ -884,6 +896,7 @@ impl GuiApp {
                 | P::TerminalRouteNoInput
                 | P::ApplicationOutsideScope
                 | P::ApplicationIdentityUnavailable => (S::Limited, palette.warning),
+                P::ProfileAssignmentsUnavailable => (S::Paused, palette.warning),
                 P::ApplicationDeliveryUnverified
                 | P::IbusInputNotObserved
                 | P::FieldTextMismatch

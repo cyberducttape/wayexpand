@@ -100,6 +100,7 @@ Start with the diagnosis and one suggested next action:
 
 ```sh
 wayexpand why
+wayexpand why ';sig'    # also checks the trigger you typed
 ```
 
 Use `wayexpand install-check` for missing or mismatched installed files, and

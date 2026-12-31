@@ -1037,6 +1037,10 @@ fn replacement_consent_state(
 #[derive(Clone, Copy)]
 struct SetupActionContext<'a> {
     activation_active: bool,
+    /// The selected route was set up before (running or configured). Until
+    /// then `setup --apply` performs every route step itself, so a first-time
+    /// user is sent there instead of to one of its repair subcommands.
+    route_configured: bool,
     setup_backend: &'a str,
     recommendation_backend: &'a str,
     first_run_test_command: Option<&'a str>,
@@ -1064,8 +1068,8 @@ fn setup_next_action(
                 .map(crate::commands::shell_single_quote);
             let command = installed_cli
                 .as_deref()
-                .map(|path| format!("{path} setup --check --json"))
-                .unwrap_or_else(|| "wayexpand install-check --json".into());
+                .map(|path| format!("{path} setup --check"))
+                .unwrap_or_else(|| "wayexpand install-check".into());
             return (
                 command,
                 "This command is running from a developer build, which differs from the installed CLI and running daemon. Use the exact installed executable shown here to check the active installation before applying setup.".into(),
@@ -1109,7 +1113,8 @@ fn setup_next_action(
     // An existing route is preserved by `setup` unless the user explicitly
     // chooses the recommendation. Do not tell them to repair IBus when the
     // activation command below will still configure a different backend.
-    if context.setup_backend == context.recommendation_backend
+    if context.route_configured
+        && context.setup_backend == context.recommendation_backend
         && context.recommendation_backend == "ibus"
     {
         if let Some(check) = integration.iter().find(|check| {
@@ -1128,7 +1133,7 @@ fn setup_next_action(
     }
     if !installation_ready {
         return (
-            "wayexpand install-check --json".into(),
+            "wayexpand install-check".into(),
             "Required installation artifacts are missing; inspect the failed components and install or repair the package before activation.".into(),
         );
     }
@@ -1298,6 +1303,21 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
             crate::commands::shell_single_quote(trigger)
         ))
     });
+    let route_configured = activation_active || configured_backend == Some(setup_backend);
+    // WX-1229D-10: what persists on disk, independent of whether the
+    // service runs or the input source is selected right now.
+    let persistent = PersistentSetup {
+        services_enabled: {
+            let inventory = crate::services::ServiceInventory::probe();
+            crate::services::UserService::ALL
+                .iter()
+                .any(|service| inventory.state(*service).enabled)
+        },
+        awaiting_logout: wayexpand_core::gnome_ibus_setup_resume_pending(
+            &wayexpand_core::default_config_path(),
+        ),
+        ibus_registered: ibus_user_setup_evidence(&ibus_report),
+    };
     let (next_action, next_action_reason) = setup_next_action(
         &integration,
         &operational,
@@ -1306,6 +1326,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
         route_available,
         SetupActionContext {
             activation_active,
+            route_configured,
             setup_backend,
             recommendation_backend: recommendation.backend.as_str(),
             first_run_test_command: manual_test_command.as_deref(),
@@ -1380,7 +1401,13 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     } else if !details {
         println!(
             "{}",
-            concise_setup_check(&next_action, &next_action_reason, ready)
+            concise_setup_check(
+                &next_action,
+                &next_action_reason,
+                ready,
+                activation_active,
+                persistent.state(route_configured)
+            )
         );
     } else {
         println!("WayExpand Setup Check\n\nNext action: {next_action}");
@@ -1541,6 +1568,8 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     if !ready {
         if details || json {
             bail!("setup prerequisites are incomplete; see the failed checks")
+        } else if persistent.state(route_configured) == SetupState::NotSetUp {
+            bail!("WayExpand is not set up yet; run the command shown above")
         } else {
             bail!("setup prerequisites are incomplete; run `wayexpand setup --check --details` for the failed check")
         }
@@ -1548,11 +1577,91 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     Ok(())
 }
 
-fn concise_setup_check(next_action: &str, reason: &str, ready: bool) -> String {
-    let state = if ready {
-        "Ready to configure"
+/// Setup evidence that persists across logins, read without relying on a
+/// running service or the input source selected right now (WX-1229D-10).
+#[derive(Clone, Copy, Debug, Default)]
+struct PersistentSetup {
+    /// A WayExpand user service is enabled.
+    services_enabled: bool,
+    /// A GNOME IBus setup was applied and waits for the user to log out.
+    awaiting_logout: bool,
+    /// The WayExpand IBus engine is installed and registered with IBus
+    /// (selected or not).
+    ibus_registered: bool,
+}
+
+/// How far setup got, for the one-line summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupState {
+    /// Nothing WayExpand set up is present.
+    NotSetUp,
+    /// Applied; finishes after the user logs out and back in.
+    AwaitingLogout,
+    /// Set up before (an enabled service or the registered IBus engine),
+    /// but not active now: stopped, or another input source is selected.
+    ConfiguredInactive,
+    /// The live route is the configured one.
+    Configured,
+}
+
+impl PersistentSetup {
+    fn state(self, route_configured: bool) -> SetupState {
+        if self.awaiting_logout {
+            SetupState::AwaitingLogout
+        } else if route_configured {
+            SetupState::Configured
+        } else if self.services_enabled || self.ibus_registered {
+            SetupState::ConfiguredInactive
+        } else {
+            SetupState::NotSetUp
+        }
+    }
+}
+
+/// Whether this user set the IBus route up, as opposed to a package having
+/// installed the component system-wide. On GNOME that is WayExpand in the
+/// user's input sources; elsewhere the registered component is all there is.
+fn ibus_user_setup_evidence(report: &wayexpand_backend_ibus::chain::IbusChainReport) -> bool {
+    use wayexpand_backend_ibus::chain::IbusCheckState;
+    match report
+        .check("gnome-source-registered")
+        .map(|check| check.state)
+    {
+        Some(IbusCheckState::Pass) => true,
+        Some(IbusCheckState::Skip) | None => {
+            let readiness = report.readiness();
+            readiness.registered && readiness.component_installed
+        }
+        Some(_) => false,
+    }
+}
+
+fn concise_setup_check(
+    next_action: &str,
+    reason: &str,
+    ready: bool,
+    running: bool,
+    setup: SetupState,
+) -> String {
+    // A pending continuation does not show whether the logout already
+    // happened (it records the configuration, not a login), so the message
+    // covers both stages and `wayexpand setup` resumes it either way.
+    let next_action = if matches!(setup, SetupState::AwaitingLogout) && !(ready && running) {
+        "wayexpand setup"
     } else {
-        "Needs attention"
+        next_action
+    };
+    let state = match setup {
+        _ if ready && running => "Set up and running — try a snippet to confirm",
+        SetupState::AwaitingLogout => {
+            "Almost set up — log out and back in if you have not yet, then run the command below to finish"
+        }
+        SetupState::NotSetUp if !running => "Not set up yet — the command below does it",
+        SetupState::ConfiguredInactive if !running => {
+            "Set up before, but not active now — the command below turns it back on"
+        }
+        _ if ready => "Ready to configure",
+        _ => "Needs attention",
     };
     format!(
         "WayExpand setup check\n\n{state}\nNext: {next_action}\n{}\n\nThis check did not insert text into an application.\nFor the full report, run `wayexpand setup --check --details` (or `--json`).\n",
@@ -1950,16 +2059,88 @@ mod tests {
 
     #[test]
     fn concise_setup_check_reports_one_action_and_keeps_runtime_test_separate() {
-        let summary = super::concise_setup_check(
+        use super::SetupState::*;
+        let check = super::concise_setup_check;
+        let summary = check(
             "wayexpand upgrade --check",
             "The running daemon has a different build.",
             false,
+            false,
+            Configured,
         );
+        assert!(check(
+            "wayexpand debug --test ';;hello'",
+            "running",
+            true,
+            true,
+            Configured
+        )
+        .contains("Set up and running"));
+        assert!(check(
+            "wayexpand setup --apply",
+            "not yet",
+            true,
+            false,
+            Configured
+        )
+        .contains("Ready to configure"));
+        assert!(check(
+            "wayexpand setup --apply",
+            "first run",
+            false,
+            false,
+            NotSetUp
+        )
+        .contains("Not set up yet"));
+        // WX-1229D-10: a route set up before is never "not set up".
+        let inactive = check(
+            "wayexpand setup --apply",
+            "stopped",
+            false,
+            false,
+            ConfiguredInactive,
+        );
+        assert!(inactive.contains("not active now"), "{inactive}");
+        assert!(!inactive.contains("Not set up"));
+        let waiting = check(
+            "wayexpand ibus select",
+            "logout",
+            false,
+            false,
+            AwaitingLogout,
+        );
+        assert!(waiting.contains("if you have not yet"), "{waiting}");
+        assert!(waiting.contains("Next: wayexpand setup\n"), "{waiting}");
         assert!(summary.contains("Needs attention"));
         assert!(summary.contains("Next: wayexpand upgrade --check"));
         assert!(summary.contains("did not insert text"));
         assert!(summary.contains("setup --check --details"));
         assert!(!summary.contains("Evidence: installed artifacts"));
+    }
+
+    /// WX-1229D-10: persistent evidence decides whether setup happened; an
+    /// unselected IBus input source or a stopped service is not "missing".
+    #[test]
+    fn persistent_evidence_distinguishes_inactive_from_missing() {
+        use super::{PersistentSetup, SetupState};
+        let none = PersistentSetup::default();
+        assert_eq!(none.state(false), SetupState::NotSetUp);
+        assert_eq!(none.state(true), SetupState::Configured);
+        let registered = PersistentSetup {
+            ibus_registered: true,
+            ..none
+        };
+        assert_eq!(registered.state(false), SetupState::ConfiguredInactive);
+        let enabled = PersistentSetup {
+            services_enabled: true,
+            ..none
+        };
+        assert_eq!(enabled.state(false), SetupState::ConfiguredInactive);
+        let waiting = PersistentSetup {
+            awaiting_logout: true,
+            ..none
+        };
+        assert_eq!(waiting.state(true), SetupState::AwaitingLogout);
     }
 
     use super::*;
@@ -1984,6 +2165,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: true,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: Some("wayexpand debug --test ';hello'"),
@@ -2001,6 +2183,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: true,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: None,
@@ -2018,6 +2201,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: false,
+                route_configured: true,
                 setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: Some("wayexpand debug --test ';hello'"),
@@ -2025,6 +2209,40 @@ mod tests {
         );
         assert_eq!(command, "wayexpand setup --backend evdev --apply");
         assert!(reason.contains("Activate the evdev route"));
+    }
+
+    /// A first-time user, before the IBus route was ever set up, is sent to
+    /// `setup --apply` (which registers the input source itself), not to
+    /// one of its repair subcommands.
+    #[test]
+    fn a_first_setup_is_sent_to_setup_not_to_a_repair() {
+        let integration = [readiness_check(
+            "ibus_route:gnome-source-registered",
+            "fail",
+            "GNOME's source list does not contain ('ibus', 'wayexpand')",
+            serde_json::json!({"remediation":"wayexpand repair --gnome-input-source"}),
+        )];
+        let context = |route_configured| SetupActionContext {
+            activation_active: false,
+            route_configured,
+            setup_backend: "ibus",
+            recommendation_backend: "ibus",
+            first_run_test_command: None,
+        };
+        let next = |route_configured| {
+            setup_next_action(
+                &integration,
+                &[],
+                &serde_json::json!({"status":"pass"}),
+                true,
+                true,
+                context(route_configured),
+            )
+            .0
+        };
+        assert_eq!(next(false), "wayexpand setup --backend ibus --apply");
+        // Once set up, a broken step gets its exact repair.
+        assert_eq!(next(true), "wayexpand repair --gnome-input-source");
     }
 
     #[test]
@@ -2040,6 +2258,7 @@ mod tests {
         )];
         let context = SetupActionContext {
             activation_active: true,
+            route_configured: true,
             setup_backend: "ibus",
             recommendation_backend: "ibus",
             first_run_test_command: Some("wayexpand debug --test ';;hello'"),

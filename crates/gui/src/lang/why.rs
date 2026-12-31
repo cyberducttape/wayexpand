@@ -161,6 +161,15 @@ impl Strings {
                 "Das Matching ist aus einem Grund aus, den diese Version nicht kennt."
             }
             (B::Other, Id) => "Pencocokan mati karena alasan yang tidak dikenal versi ini.",
+            (B::ProfileAssignmentsUnavailable, En) => {
+                "The application profile assignment file cannot be read, so matching is paused in every application."
+            }
+            (B::ProfileAssignmentsUnavailable, De) => {
+                "Die Datei mit den Anwendungsprofil-Zuordnungen ist nicht lesbar, daher ist das Matching in jeder Anwendung pausiert."
+            }
+            (B::ProfileAssignmentsUnavailable, Id) => {
+                "Berkas penetapan profil aplikasi tidak dapat dibaca, jadi pencocokan dijeda di setiap aplikasi."
+            }
         }
     }
 
@@ -176,6 +185,15 @@ impl Strings {
             }
             (B::ConfigurationUnhealthy, Id) => {
                 "Perbaiki galat yang ditampilkan di pustaka, lalu simpan."
+            }
+            (B::ProfileAssignmentsUnavailable, En) => {
+                "Run `wayexpand profile reset-assignments` in a terminal (with the library's path for a custom one); it explains the problem and keeps the file. Then run `wayexpand reload` if it did not."
+            }
+            (B::ProfileAssignmentsUnavailable, De) => {
+                "Führen Sie `wayexpand profile reset-assignments` in einem Terminal aus (bei eigener Bibliothek mit deren Pfad); es erklärt das Problem und behält die Datei. Führen Sie danach `wayexpand reload` aus, falls es das nicht getan hat."
+            }
+            (B::ProfileAssignmentsUnavailable, Id) => {
+                "Jalankan `wayexpand profile reset-assignments` di terminal (dengan jalur pustaka jika memakai pustaka khusus); perintah itu menjelaskan masalahnya dan menyimpan berkasnya. Lalu jalankan `wayexpand reload` jika perintah itu belum melakukannya."
             }
             (_, En) => "Follow the next step shown at the top of this window.",
             (_, De) => "Folgen Sie dem nächsten Schritt oben in diesem Fenster.",

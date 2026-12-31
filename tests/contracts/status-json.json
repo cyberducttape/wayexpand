@@ -1,6 +1,6 @@
 {
   "schema_version": 29,
-  "daemon_control_schema": 48,
+  "daemon_control_schema": 49,
   "fields": {
     "response": "string",
     "source": "string",
@@ -153,6 +153,7 @@
     "hotkey_worker_threads": "integer",
     "suppressed_expansions_total": "integer",
     "terminal_apps_only": "boolean",
+    "profile_assignments_unavailable": "boolean",
     "input_connection_failures_total": "integer",
     "input_events_total": "integer",
     "evdev_raw_key_events_total": "integer",

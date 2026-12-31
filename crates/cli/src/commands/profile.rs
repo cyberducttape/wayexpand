@@ -8,7 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 /// Manage named offline workspaces as independently validated full libraries.
 /// Switching atomically replaces the active primary config; shared fleet
 /// layers remain attached to the config directory and are validated normally.
-pub(crate) fn profile_command(mut args: Args) -> Result<()> {
+pub(crate) fn profile_command(args: Args) -> Result<()> {
+    profile_command_with(args)
+}
+
+fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
@@ -58,13 +62,41 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("profiles");
-    if action != "list" || root.exists() {
+    // Listing only inspects (WX-1230-09): it never creates the directory
+    // or repairs its permissions, as the commands that change profiles do.
+    // Only a missing directory counts as no profiles; any other failure to
+    // inspect it is reported, never taken for absence (WX-1230B-09).
+    let root_present = match std::fs::symlink_metadata(&root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(config_error(format!(
+                "the profile directory {} could not be inspected: {error}",
+                root.display()
+            )))
+        }
+    };
+    if action != "list" {
         prepare_profile_root(&root)?;
+    } else if root_present {
+        validate_profile_root(&root)?;
     }
+    // WX-1229C-03: create, switch and remove check and write under one
+    // hold on the profiles directory; the state below is read under it.
+    let _profiles_lock = if action == "list" {
+        None
+    } else {
+        Some(lock_profiles(&root)?)
+    };
     let active_path = root.join("active");
+    if action != "list" {
+        if let Some(name) = repair_reserved_active_marker(&active_path)? {
+            reserved_marker_note(&name);
+        }
+    }
     let active = read_profile_active(&active_path)?;
     let assignments_path = root.join("applications.toml");
-    let assignments = if action == "list" && !root.exists() {
+    let assignments = if action == "list" && !root_present {
         wayexpand_core::ProfileAssignments::default()
     } else {
         wayexpand_core::ProfileAssignments::load(&assignments_path)
@@ -72,7 +104,7 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
     };
     match action.as_str() {
         "list" => {
-            if !root.exists() {
+            if !root_present {
                 println!("No profiles yet. Create one with `wayexpand profile create personal`.");
                 return Ok(());
             }
@@ -83,10 +115,9 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     config_error(format!("could not read profile entry: {error}"))
                 })?;
                 let path = entry.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "toml")
-                {
+                // Profiles only: never applications.toml (the assignment
+                // map) or a file whose name no profile can have.
+                if wayexpand_core::is_profile_library_file(&path) {
                     let Some(profile) = path.file_stem().and_then(|value| value.to_str()) else {
                         continue;
                     };
@@ -137,6 +168,14 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     error.safe_summary()
                 ))
             })?;
+            // WX-1229D-07: `create` saves the current library as the new
+            // profile and makes it active. The previously active profile
+            // first gets the current library too, as `switch` does, so edits
+            // made since it was activated stay with it. A failure before
+            // the marker is written leaves the previous profile active.
+            if let Some(previous) = active.as_deref() {
+                checkpoint_profile(&root, previous, current.source())?;
+            }
             Config::save_atomic_text(&target, current.source()).map_err(|error| {
                 config_error(format!("could not save profile: {}", error.safe_summary()))
             })?;
@@ -146,9 +185,27 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
         "switch" => {
             let name = name.as_deref().unwrap();
             validate_profile_name(name)?;
+            if active.as_deref() == Some(name) {
+                // The current library is this profile's live copy; loading
+                // its last checkpoint would discard edits made since
+                // (WX-1229D-07).
+                println!("profile {name} is already active");
+                return Ok(());
+            }
             let target = root.join(format!("{name}.toml"));
             let selected = Config::load_read_only(&target)
                 .map_err(|error| config_load_error(&target, error))?;
+            let current = Config::load_versioned(&config_path)
+                .map_err(|error| config_load_error(&config_path, error))?;
+            // WX-1229C-05: the installation settings `wayexpand setup` chose
+            // stay; the profile brings its snippets and library settings.
+            let selected = wayexpand_core::InstallationSettings::carry_into(&selected, &current)
+                .map_err(|error| {
+                    config_error(format!(
+                        "profile library is invalid: {}",
+                        error.safe_summary()
+                    ))
+                })?;
             wayexpand_core::FleetConfig::validate_library(
                 selected.config.clone(),
                 config_path.parent().unwrap_or_else(|| Path::new(".")),
@@ -159,19 +216,9 @@ pub(crate) fn profile_command(mut args: Args) -> Result<()> {
                     error.safe_summary()
                 ))
             })?;
-            let current = Config::load_versioned(&config_path)
-                .map_err(|error| config_load_error(&config_path, error))?;
             ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
             if let Some(active_profile) = active.as_deref() {
-                let previous = root.join(format!("{active_profile}.toml"));
-                if previous != target {
-                    Config::save_atomic_text(&previous, current.source()).map_err(|error| {
-                        config_error(format!(
-                            "could not checkpoint active profile: {}",
-                            error.safe_summary()
-                        ))
-                    })?;
-                }
+                checkpoint_profile(&root, active_profile, current.source())?;
             }
             let activated =
                 activate_profile_text(&config_path, selected.source(), &current.revision)?;
@@ -244,6 +291,9 @@ fn update_app_profile_assignment(
         .unwrap_or_else(|| Path::new("."))
         .join("profiles");
     prepare_profile_root(&root)?;
+    // WX-1229C-03: the profile must still exist when the assignment is
+    // committed; `profile remove` takes the same hold.
+    let _profiles_lock = lock_profiles(&root)?;
     let assignments_path = root.join("applications.toml");
     let normalized_app = wayexpand_core::ProfileAssignments::normalize_application_id(app_id)
         .map_err(|error| config_error(error.to_string()))?;
@@ -346,12 +396,28 @@ fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError
 fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
     use wayexpand_core::AssignmentRecovery;
     let path = wayexpand_core::profile_assignments_path(config_path);
+    // An earlier, interrupted recovery may have moved the file aside but
+    // left the marker naming the reserved profile (WX-1229D-03).
+    let repair_marker = || -> Result<bool> {
+        let Some(root) = path.parent().filter(|root| root.exists()) else {
+            return Ok(false);
+        };
+        let _profiles_lock = lock_profiles(root)?;
+        let repaired = repair_reserved_active_marker(&path.with_file_name("active"))?;
+        if let Some(name) = &repaired {
+            reserved_marker_note(name);
+        }
+        Ok(repaired.is_some())
+    };
     match wayexpand_core::ProfileAssignments::recovery(&path) {
         AssignmentRecovery::Missing => {
-            println!("There is no profile assignment file; nothing to reset.");
+            if !repair_marker()? {
+                println!("There is no profile assignment file; nothing to reset.");
+            }
             Ok(())
         }
         AssignmentRecovery::Valid => {
+            repair_marker()?;
             println!("The profile assignment file is valid; change it with `wayexpand profile assign-app` or `unassign-app`.");
             Ok(())
         }
@@ -360,6 +426,14 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
             bail!("the profile assignment file was not moved: {repair}")
         }
         AssignmentRecovery::SetAside(reason) => {
+            // The owner's own terminal: the parse detail says what is wrong
+            // (the shareable summary only points back to this command).
+            let reason = match wayexpand_core::ProfileAssignments::load(&path) {
+                Err(wayexpand_core::ProfileAssignmentsError::Invalid(detail)) => {
+                    format!("it is invalid: {detail}")
+                }
+                _ => reason,
+            };
             println!("The profile assignment file cannot be used: {reason}.");
             println!("Resetting moves it aside (it is kept beside the original) and leaves no application assigned to a profile.");
             if !assume_yes {
@@ -370,9 +444,24 @@ fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
                     bail!("reset cancelled; nothing was changed");
                 }
             }
+            let _profiles_lock = lock_profiles(path.parent().unwrap_or_else(|| Path::new(".")))?;
             let backup = wayexpand_core::ProfileAssignments::set_aside(&path)
                 .map_err(|error| config_error(error.safe_summary()))?;
             println!("Moved the assignment file to {}.", backup.display());
+            // The assignment file is already moved: a marker that cannot be
+            // read must not stop the reload below, or matching stays paused.
+            match repair_reserved_active_marker(&path.with_file_name("active")) {
+                Ok(Some(name)) => reserved_marker_note(&name),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("warning: the active-profile marker was not checked: {error}")
+                }
+            }
+            // An older version let `profile create applications` write a
+            // snippet library here; its snippets are kept in the backup.
+            if wayexpand_core::ProfileAssignments::holds_snippet_library(&backup) {
+                println!("It holds snippets or hotkeys: it was a profile named `applications`, a name now reserved. To keep using it, copy it to {} and assign applications to that profile.", path.with_file_name("<new-name>.toml").display());
+            }
             let using_default_config = std::fs::canonicalize(config_path)
                 .ok()
                 .zip(std::fs::canonicalize(default_config_path()).ok())
@@ -501,17 +590,47 @@ fn ensure_profile_loads_with_layers(
     }
 }
 
+/// The core's one profile-name rule (reserved names included), so the CLI,
+/// the GUI (which runs these commands), the daemon and the IBus engine
+/// agree on what a profile is.
 fn validate_profile_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 32
-        || !name.as_bytes()[0].is_ascii_lowercase()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        bail!("profile names must start with a lowercase letter and contain only lowercase letters, digits, or hyphens (max 32 characters)");
+    if let Some(problem) = wayexpand_core::profile_name_problem(name) {
+        bail!("{problem}");
     }
     Ok(())
+}
+
+/// The checks of [`prepare_profile_root`] without creating or repairing
+/// anything, for read-only inspection: a real directory of this user that
+/// only this user can use.
+fn validate_profile_root(root: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| config_error(format!("could not inspect profiles directory: {error}")))?;
+    if !metadata.file_type().is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        bail!("profiles path must be a real directory owned by the current user");
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(config_error(format!(
+            "the profiles directory {} can be used by other users; run `chmod 700 {}` (any `wayexpand profile` change also secures it), then list again",
+            root.display(),
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Hold the profiles directory for one whole operation (see
+/// `ProfileDirectoryLock`); taken before any assignment or library lock.
+fn lock_profiles(root: &Path) -> Result<wayexpand_core::ProfileDirectoryLock> {
+    wayexpand_core::ProfileDirectoryLock::acquire(root).map_err(|error| {
+        config_error(format!(
+            "another profile operation is in progress or the profiles directory is unusable: {}",
+            error.safe_summary()
+        ))
+    })
 }
 
 fn prepare_profile_root(root: &Path) -> Result<()> {
@@ -560,33 +679,111 @@ fn write_profile_active(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_profile_active(path: &Path) -> Result<Option<String>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+/// Save the current library as `profile`'s checkpoint. Only a valid,
+/// unreserved name is written, so the assignment file can never be
+/// recreated as a library (WX-1229D-03).
+fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
+    validate_profile_name(profile)?;
+    Config::save_atomic_text(root.join(format!("{profile}.toml")), source).map_err(|error| {
+        config_error(format!(
+            "could not checkpoint active profile: {}",
+            error.safe_summary()
+        ))
+    })
+}
+
+/// What the `profiles/active` marker names.
+#[derive(Debug, PartialEq, Eq)]
+enum ActiveMarker {
+    None,
+    Profile(String),
+    /// A name now reserved (an older release allowed `profile create
+    /// applications`). Its library is still the primary one; the marker is
+    /// repaired rather than obeyed, so no checkpoint recreates the reserved
+    /// file (WX-1229D-03).
+    Reserved(String),
+}
+
+/// The marker holds one profile name; anything longer is not a marker.
+const MAX_ACTIVE_MARKER_BYTES: u64 = 64;
+
+/// Read the marker through one descriptor: opened without following links
+/// or blocking, checked as a private regular file of this user by that
+/// descriptor, and read only up to a few bytes (WX-1229D-02).
+fn read_active_marker(path: &Path) -> Result<ActiveMarker> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ActiveMarker::None)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("active profile state must be a private user-owned regular file")
+        }
         Err(error) => {
             return Err(config_error(format!(
-                "could not inspect active profile state: {error}"
+                "could not open active profile state: {error}"
             )))
         }
     };
+    let metadata = file.metadata().map_err(|error| {
+        config_error(format!("could not inspect active profile state: {error}"))
+    })?;
     if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
     {
         bail!("active profile state must be a private user-owned regular file");
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| config_error(format!("could not open active profile state: {error}")))?;
-    let mut name = String::new();
-    file.read_to_string(&mut name)
+    if metadata.len() > MAX_ACTIVE_MARKER_BYTES {
+        bail!("active profile state is too large to name a profile");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ACTIVE_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| config_error(format!("could not read active profile state: {error}")))?;
+    if bytes.len() as u64 > MAX_ACTIVE_MARKER_BYTES {
+        bail!("active profile state is too large to name a profile");
+    }
+    let name = String::from_utf8(bytes)
+        .map_err(|_| config_error("active profile state is not valid UTF-8".to_owned()))?;
+    if wayexpand_core::RESERVED_PROFILE_NAMES.contains(&name.as_str()) {
+        return Ok(ActiveMarker::Reserved(name));
+    }
     validate_profile_name(&name)?;
-    Ok(Some(name))
+    Ok(ActiveMarker::Profile(name))
+}
+
+/// The active profile; a reserved name counts as none.
+fn read_profile_active(path: &Path) -> Result<Option<String>> {
+    Ok(match read_active_marker(path)? {
+        ActiveMarker::Profile(name) => Some(name),
+        ActiveMarker::None | ActiveMarker::Reserved(_) => None,
+    })
+}
+
+/// Remove a marker that names a reserved profile. The caller holds the
+/// profiles directory lock. The primary library, which that profile
+/// served, is left as it is, so nothing is lost; the marker is removed only
+/// if it still names the reserved profile.
+fn repair_reserved_active_marker(path: &Path) -> Result<Option<String>> {
+    let ActiveMarker::Reserved(name) = read_active_marker(path)? else {
+        return Ok(None);
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(Some(name)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_error(format!(
+            "could not repair active profile state: {error}"
+        ))),
+    }
+}
+
+fn reserved_marker_note(name: &str) {
+    println!("The active profile was `{name}`, a name now reserved; its snippets are the current library, which is unchanged. No profile is active now; `wayexpand profile create <new-name>` saves them as a profile.");
 }
 
 #[cfg(test)]
@@ -627,12 +824,109 @@ mod profile_tests {
         path
     }
 
+    /// WX-1230-09: listing profiles changes nothing: no directory is
+    /// created, no permission repaired, no file or timestamp touched.
+    #[test]
+    fn listing_profiles_never_changes_the_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let list = |config: &Path| {
+            profile_command_with(["list".to_owned(), config.display().to_string()].into_iter())
+        };
+        let snapshot = |dir: &Path| {
+            let mut entries: Vec<_> = walk(dir)
+                .into_iter()
+                .map(|path| {
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    (
+                        path,
+                        metadata.mode(),
+                        metadata.uid(),
+                        metadata.size(),
+                        metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+                        metadata.ctime_nsec() + metadata.ctime() * 1_000_000_000,
+                    )
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        fn walk(dir: &Path) -> Vec<PathBuf> {
+            let mut paths = vec![dir.to_path_buf()];
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    paths.extend(walk(&path));
+                } else {
+                    paths.push(path);
+                }
+            }
+            paths
+        }
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        std::fs::write(&config, "").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // No profiles directory: listing does not create one.
+        let before = snapshot(&dir);
+        list(&config).unwrap();
+        assert_eq!(snapshot(&dir), before);
+        assert!(!dir.join("profiles").exists());
+
+        // A private profiles directory with a profile, an active profile and
+        // assignments: listed, and left exactly as it was.
+        let root = dir.join("profiles");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, text) in [
+            (
+                "work.toml",
+                "[[expansion]]\ntrigger = ';w'\nreplacement = 'work'\n",
+            ),
+            ("active", "work"),
+            ("applications.toml", ""),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let before = snapshot(&dir);
+        list(&config).unwrap();
+        assert_eq!(snapshot(&dir), before);
+
+        // A directory others can use is refused with guidance, not repaired.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = snapshot(&dir);
+        let error = list(&config).unwrap_err().to_string();
+        assert!(error.contains("chmod 700"), "{error}");
+        assert_eq!(snapshot(&dir), before);
+        // A symlink in its place is refused too.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&root, dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), &root).unwrap();
+        assert!(list(&config).is_err());
+
+        // A directory that cannot be inspected (here, its parent is a file)
+        // is reported, not listed as having no profiles (WX-1230B-09).
+        let not_a_dir = dir.join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let error = list(&not_a_dir.join("expansions.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not be inspected"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn profile_names_are_safe_path_components() {
         for name in ["personal", "customer-42", "work2"] {
             assert!(validate_profile_name(name).is_ok());
         }
         for name in ["", "../work", "Work", "-work", "work.name", "work/name"] {
+            assert!(validate_profile_name(name).is_err(), "{name:?}");
+        }
+        // WX-1229C-02: the assignment map's file name is reserved.
+        for name in wayexpand_core::RESERVED_PROFILE_NAMES {
             assert!(validate_profile_name(name).is_err(), "{name:?}");
         }
     }
@@ -736,6 +1030,56 @@ mod profile_tests {
         std::fs::write(&target, "personal").unwrap();
         symlink(&target, &active).unwrap();
         assert!(read_profile_active(&active).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WX-1229D-02/03: the marker is read through one non-blocking
+    /// descriptor with a small bound; a reserved name is reported, not
+    /// obeyed.
+    #[test]
+    fn active_marker_reads_are_bounded_and_never_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir();
+        let active = root.join("active");
+        let private = |bytes: &[u8]| {
+            let _ = std::fs::remove_file(&active);
+            std::fs::write(&active, bytes).unwrap();
+            std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private(b"applications");
+        assert_eq!(
+            read_active_marker(&active).unwrap(),
+            ActiveMarker::Reserved("applications".into())
+        );
+        assert_eq!(read_profile_active(&active).unwrap(), None);
+        assert_eq!(
+            repair_reserved_active_marker(&active).unwrap().as_deref(),
+            Some("applications")
+        );
+        assert!(!active.exists());
+
+        private(&[b'a'; 65]);
+        assert!(read_active_marker(&active).is_err());
+        private(b"\xffwork");
+        assert!(read_active_marker(&active).is_err());
+        private(b"work");
+        assert_eq!(repair_reserved_active_marker(&active).unwrap(), None);
+        assert_eq!(
+            read_profile_active(&active).unwrap().as_deref(),
+            Some("work")
+        );
+
+        std::fs::remove_file(&active).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &active,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        assert!(
+            read_active_marker(&active).is_err(),
+            "a FIFO is refused without blocking"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

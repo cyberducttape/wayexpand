@@ -30,6 +30,9 @@ pub enum MatchingBlock {
     /// A keystroke route has no consent to replace typed text
     /// (`compatibility_mode`).
     ReplacementNotAllowed,
+    /// The application profile assignment file cannot be read, so every
+    /// application is paused until it is repaired.
+    ProfileAssignmentsUnavailable,
     /// A reason this build does not know.
     Other,
 }
@@ -47,6 +50,7 @@ impl MatchingBlock {
             "paused" => Self::Paused,
             "configuration_unhealthy" => Self::ConfigurationUnhealthy,
             "replacement_not_admitted" => Self::ReplacementNotAllowed,
+            "profile_assignments_unavailable" => Self::ProfileAssignmentsUnavailable,
             _ => Self::Other,
         })
     }
@@ -61,6 +65,7 @@ impl MatchingBlock {
             Self::Paused => "paused",
             Self::ConfigurationUnhealthy => "configuration_unhealthy",
             Self::ReplacementNotAllowed => "replacement_not_allowed",
+            Self::ProfileAssignmentsUnavailable => "profile_assignments_unavailable",
             Self::Other => "other",
         }
     }
