@@ -273,6 +273,12 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 },
             )?;
             fault_point("after-journal")?;
+            #[cfg(test)]
+            BEFORE_ACTIVATION.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             let activated = match fault_point("activation-refused")
                 .and_then(|()| {
                     activate_profile_text(&config_path, selected.source(), &current.revision)
@@ -286,9 +292,12 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     // WX-1230F-02: an error does not prove that nothing
                     // was replaced (a commit whose durability is
                     // uncertain, a failed rollback). The record goes
-                    // only when the library is verifiably the old one.
-                    if primary_digest(&config_path).as_deref()
-                        == Some(library_digest(current.source().as_bytes()).as_str())
+                    // only when nothing was activated (a plain revision
+                    // conflict: another save won) or the library is
+                    // verifiably the old one.
+                    if error.downcast_ref::<NothingActivated>().is_some()
+                        || primary_digest(&config_path).as_deref()
+                            == Some(library_digest(current.source().as_bytes()).as_str())
                     {
                         let _ = remove_switch_journal(&root);
                         return Err(error);
@@ -637,6 +646,21 @@ fn profile_rollback_error(
     }
 }
 
+/// An activation refused before anything of it became live (WX-1230F-02):
+/// the one error after which the switch record may go without checking.
+#[derive(Debug)]
+struct NothingActivated;
+
+impl std::fmt::Display for NothingActivated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "the library changed while the profile was being switched; nothing was activated, run the switch again",
+        )
+    }
+}
+
+impl std::error::Error for NothingActivated {}
+
 fn activate_profile_text(
     config_path: &Path,
     text: &str,
@@ -644,9 +668,9 @@ fn activate_profile_text(
 ) -> Result<wayexpand_core::ConfigRevision> {
     Config::save_atomic_text_if_revision_matches(config_path, text, expected).map_err(|error| {
         match error {
-            wayexpand_core::ConfigError::RevisionConflict => config_error(
-                "the library changed while the profile was being switched; nothing was activated, run the switch again",
-            ),
+            // Core returns a plain conflict only when ours is not live: a
+            // newer save won and nothing of this switch was written.
+            wayexpand_core::ConfigError::RevisionConflict => anyhow::Error::new(NothingActivated),
             error => config_error(format!(
                 "could not activate profile: {}",
                 error.safe_summary()
@@ -1240,6 +1264,13 @@ fn recover_switch_command(
 
 // Test-only interruption points in a switch: returning here skips every
 // later step and every rollback, as a crash would.
+#[cfg(test)]
+thread_local! {
+    // Runs once just before the primary is replaced (a concurrent save).
+    static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     static PROFILE_FAULT: std::cell::RefCell<Option<&'static str>> =
@@ -2011,6 +2042,36 @@ mod profile_tests {
         assert!(std::fs::read_to_string(&target)
             .unwrap()
             .contains(";checkpoint"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review of WX-1230F-02: a save that wins the race against a switch
+    /// (a plain revision conflict) activated nothing, so the record goes
+    /// and the next change runs normally; the newer save stays live.
+    #[test]
+    fn a_switch_beaten_by_another_save_leaves_no_record() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        let edited = config.clone();
+        BEFORE_ACTIVATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let temporary = edited.with_extension("concurrent");
+                private_write(&temporary, &snippet(";concurrent"));
+                std::fs::rename(&temporary, &edited).unwrap();
+            }));
+        });
+        let error = run_profile(&config, &["switch", "work"]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("nothing was activated"), "{message}");
+        assert!(!message.contains("may already hold"), "{message}");
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains(";concurrent"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "home"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
