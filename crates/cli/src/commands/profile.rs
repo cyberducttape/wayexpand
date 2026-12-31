@@ -843,6 +843,14 @@ fn switch_candidate(
         )
     };
     let current_library = layers.current.get_or_insert_with(|| library(current));
+    if matches!(
+        current_library,
+        Err(wayexpand_core::EffectiveLibraryError::Unstable)
+    ) {
+        return Err(SwitchRefusal::Unassessable(config_error(
+            "the snippet layers changed while they were read; try again",
+        )));
+    }
     match wayexpand_core::candidate_regresses(current_library, library(&selected)) {
         None => Ok(selected),
         // The layers changed while they were read: nothing to judge yet.
