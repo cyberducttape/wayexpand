@@ -245,9 +245,19 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             if let Some(previous) = active.as_deref() {
                 checkpoint_profile(&root, previous, current.source())?;
             }
-            Config::save_atomic_text(&target, current.source()).map_err(|error| {
-                config_error(format!("could not save profile: {}", error.safe_summary()))
-            })?;
+            #[cfg(test)]
+            BEFORE_CREATE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            // WX-1231G-05: created, never replacing: a file or link that
+            // appeared at the name since the check above is left alone.
+            create_private_file(
+                &target,
+                current.source().as_bytes(),
+                &format!("profile {name}"),
+            )?;
             write_profile_active(&active_path, &config_path, Some(name))?;
             println!("created and activated profile {name}");
         }
@@ -1446,6 +1456,13 @@ fn recover_switch_command(
 // later step and every rollback, as a crash would.
 #[cfg(test)]
 thread_local! {
+    // Runs once between `create`'s existence check and its commit.
+    static BEFORE_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     // Runs once just before the primary is replaced (a concurrent save).
     static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -2370,6 +2387,46 @@ mod profile_tests {
             ..journal
         };
         assert_eq!(SwitchJournal::decode(&carriage.encode()), None);
+    }
+
+    /// WX-1231G-05: `create` never replaces a file or link that appears
+    /// at the profile's name after its existence check.
+    #[test]
+    fn create_never_replaces_what_appears_at_the_name() {
+        for link in [false, true] {
+            let (dir, config) = two_profiles();
+            let root = dir.join("profiles");
+            let victim = dir.join("victim.toml");
+            private_write(&victim, &snippet(";victim"));
+            let target = root.join("fresh.toml");
+            let planted_victim = victim.clone();
+            BEFORE_CREATE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if link {
+                        std::os::unix::fs::symlink(&planted_victim, &target).unwrap();
+                    } else {
+                        private_write(&target, &snippet(";competing"));
+                    }
+                }));
+            });
+            assert!(run_profile(&config, &["create", "fresh"]).is_err());
+            assert!(std::fs::read_to_string(&victim)
+                .unwrap()
+                .contains(";victim"));
+            let fresh = root.join("fresh.toml");
+            if link {
+                assert!(std::fs::symlink_metadata(&fresh)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+            } else {
+                assert!(std::fs::read_to_string(&fresh)
+                    .unwrap()
+                    .contains(";competing"));
+            }
+            assert_eq!(active_of(&root), "home");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// WX-1231G-02: a switch with no active profile keeps the library
