@@ -1125,11 +1125,20 @@ fn recover_switch_command(
             let digest = primary_digest(config_path);
             let is_before = digest.as_deref() == Some(journal.before.as_str());
             let is_after = digest.as_deref() == Some(journal.after.as_str());
-            Some(match (is_before, is_after) {
+            let mut candidates = match (is_before, is_after) {
                 (true, false) => vec![journal.from],
                 (false, true) => vec![Some(journal.to)],
                 _ => vec![journal.from, Some(journal.to)],
-            })
+            };
+            // That profile may be gone or no longer a regular file: then
+            // no profile at all is the way out, which marks nothing and
+            // so can overwrite no profile.
+            if let [Some(only)] = candidates.as_slice() {
+                if recoverable_profile(root, only).is_err() {
+                    candidates.push(None);
+                }
+            }
+            Some(candidates)
         }
         Ok(None) => {
             println!("no interrupted profile switch to recover");
@@ -1936,6 +1945,12 @@ mod profile_tests {
         interrupt_switch(&config, "home", "after-journal");
         assert!(run_profile(&config, &["recover", "home"]).is_err());
         run_profile(&config, &["recover", "work"]).unwrap();
+        // That side's profile gone: --no-active is the way out.
+        interrupt_switch(&config, "home", "after-primary");
+        std::fs::remove_file(root.join("home.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "work"]).is_err());
+        run_profile(&config, &["recover", "--no-active"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
 
         // A profile called `none` is an ordinary profile.
