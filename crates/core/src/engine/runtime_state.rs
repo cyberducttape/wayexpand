@@ -212,6 +212,17 @@ impl ExpansionEngine {
         self.form_active
     }
 
+    /// Whether the open form's result has arrived and waits to be drained:
+    /// the user submitted (or cancelled) it, as opposed to still filling it
+    /// in.
+    pub fn form_result_ready(&self) -> bool {
+        self.async_commands.as_ref().is_some_and(|runtime| {
+            runtime
+                .form_result_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// Invalidate pending asynchronous expansions by incrementing the generation
     /// counter. Called when any key event arrives, before processing the hotkey
     /// action. This ensures running commands are discarded when the user presses

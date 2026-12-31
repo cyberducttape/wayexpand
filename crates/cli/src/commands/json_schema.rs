@@ -337,6 +337,10 @@ fn settings() -> Value {
                 "ibus_terminal_preedit",
                 boolean("Experimental: let the IBus engine expand in terminals by holding a possible trigger as preedit. Held characters show even at password prompts.", false),
             ),
+            (
+                "ibus_preedit_without_surrounding",
+                boolean("Let the IBus engine hold a possible trigger as preedit in ordinary, non-sensitive fields whose surrounding text is missing or unreliable, such as some browser fields. No client text is deleted.", false),
+            ),
         ],
         &[],
     )

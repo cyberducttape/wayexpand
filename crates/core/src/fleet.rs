@@ -351,6 +351,7 @@ fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<Stri
         terminal_paste,
         refusal_notifications,
         ibus_terminal_preedit,
+        ibus_preedit_without_surrounding,
         disabled_groups,
     );
     fields
@@ -466,6 +467,7 @@ fn resolve_setting_candidates(
     resolve_field!(terminal_paste_selection, non_pack_sources);
     resolve_field!(refusal_notifications, all_sources);
     resolve_field!(ibus_terminal_preedit, non_pack_sources);
+    resolve_field!(ibus_preedit_without_surrounding, non_pack_sources);
     // Which groups are on is the user's choice; a pack cannot switch off
     // another layer's snippets.
     resolve_field!(disabled_groups, non_pack_sources);
@@ -492,6 +494,7 @@ fn resolve_setting_candidates(
         "terminal_paste_selection",
         "refusal_notifications",
         "ibus_terminal_preedit",
+        "ibus_preedit_without_surrounding",
         "disabled_groups",
     ] {
         sources
@@ -1847,6 +1850,21 @@ mod tests {
             FleetConfig::apply_base_and_policy(fleet, base, &OrganizationPolicy::default())
                 .unwrap();
         assert_eq!(merged.stats.total_files_loaded, 1);
+    }
+
+    #[test]
+    fn base_ibus_preedit_setting_survives_standard_fleet_resolution() {
+        let base = Config::parse("[settings]\nibus_preedit_without_surrounding = true\n").unwrap();
+        let fleet = ConfigMerger::new().merge().unwrap();
+        let merged =
+            FleetConfig::apply_base_and_policy(fleet, base, &OrganizationPolicy::default())
+                .unwrap();
+
+        assert!(merged.config.settings.ibus_preedit_without_surrounding);
+        assert_eq!(
+            merged.effective_settings_sources["ibus_preedit_without_surrounding"].layer,
+            "base"
+        );
     }
 
     #[test]

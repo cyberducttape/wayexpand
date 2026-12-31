@@ -100,6 +100,23 @@ All notable changes to WayExpand are documented here.
   snippets and library settings. Previously, assigning Konsole to a profile
   written before IBus terminal support was set up turned that support off
   for Konsole. See docs/PROFILES.md.
+- New opt-in setting `ibus_preedit_without_surrounding` (off by default): the
+  IBus engine holds a possible trigger as preedit in ordinary, non-sensitive
+  fields whose surrounding text is missing or unreliable, such as some
+  browser fields, and deletes no client text. A trigger typed over a known
+  selection is committed unchanged, never replaced (WX-1230E-05). A
+  replacement with line breaks or tabs needs
+  `terminal_paste_allow_multiline_typing` in this mode too, because a
+  terminal that is not recognised as one looks like an ordinary field. A snippet
+  form whose helper returns before its field has focus again now waits for
+  that field and its text instead of being dropped, and only that wait (not
+  a busy or reloading context) uses up the form's two seconds (WX-1230E-06).
+- IBus readiness counts a terminal using IBus terminal preedit as a
+  replacement context, though terminals share no surrounding text, so
+  `wayexpand ibus status` no longer fails such a terminal; a terminal whose
+  latest preedit replacement was refused still does not pass, matching
+  `wayexpand why`, and browsers stay fail-closed. Actual insertion remains
+  unverified.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,

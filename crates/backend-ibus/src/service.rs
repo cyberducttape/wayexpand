@@ -994,6 +994,7 @@ fn run_completion_pump(
 ) {
     let mut next_cache_maintenance = Instant::now() + Duration::from_millis(250);
     let mut deferred: Vec<OwnedObjectPath> = Vec::new();
+    let mut deferred_since: HashMap<OwnedObjectPath, Instant> = HashMap::new();
     loop {
         let mut wait = next_cache_maintenance.saturating_duration_since(Instant::now());
         if !deferred.is_empty() {
@@ -1011,8 +1012,33 @@ fn run_completion_pump(
             }
         }
         for path in retry {
-            if dispatch_completion(&path, &instances, &connection) == CompletionDispatch::Deferred {
-                deferred.push(path);
+            let form_wait_expired = deferred_since
+                .get(&path)
+                .is_some_and(|started| started.elapsed() >= FORM_SURROUNDING_WAIT);
+            match dispatch_completion_after_form_wait(
+                &path,
+                &instances,
+                &connection,
+                !form_wait_expired,
+            ) {
+                CompletionDispatch::AwaitingFormContext => {
+                    deferred_since
+                        .entry(path.clone())
+                        .or_insert_with(Instant::now);
+                    deferred.push(path);
+                }
+                // A busy slot, a profile publication or a key's output in
+                // flight never starts a form's wait (WX-1230E-06). Once it
+                // has started, the wait is a bounded wall-clock total
+                // (FORM_SURROUNDING_WAIT) that later busy periods also
+                // count against (WX-1230F-10).
+                CompletionDispatch::Deferred => deferred.push(path),
+                // Parked: retried on the next wakeup for this path, never
+                // polled while the user fills the form in.
+                CompletionDispatch::AwaitingFormResult => {}
+                CompletionDispatch::Done => {
+                    deferred_since.remove(&path);
+                }
             }
         }
         // Maintenance runs on its own cadence after any queued completion
@@ -1031,12 +1057,29 @@ fn run_completion_pump(
 enum CompletionDispatch {
     Done,
     Deferred,
+    /// Deferred because a form result waits for its context to return
+    /// with fresh surrounding text; only this starts the form wait.
+    AwaitingFormContext,
+    /// A form is still being filled in: park the path without polling.
+    /// The form worker's completion notifier wakes it when the result
+    /// arrives (as does any later completion on the path).
+    AwaitingFormResult,
 }
 
+#[cfg(test)]
 fn dispatch_completion(
     path: &OwnedObjectPath,
     instances: &Instances,
     connection: &Arc<Mutex<Option<Connection>>>,
+) -> CompletionDispatch {
+    dispatch_completion_after_form_wait(path, instances, connection, false)
+}
+
+fn dispatch_completion_after_form_wait(
+    path: &OwnedObjectPath,
+    instances: &Instances,
+    connection: &Arc<Mutex<Option<Connection>>>,
+    defer_form_without_surrounding: bool,
 ) -> CompletionDispatch {
     let instance = match instances.lock() {
         Ok(instances) => instances.get(path).map(|instance| {
@@ -1077,6 +1120,22 @@ fn dispatch_completion(
     if !profiles.adapter_is_current(&adapter) {
         return CompletionDispatch::Deferred;
     }
+    // A form result may be ready at the same moment its window closes. Focus
+    // has returned, but the application has not yet answered IBus'
+    // RequireSurroundingText request. Keep the completion in the engine's
+    // queue for a bounded retry window; once text arrives the ordinary
+    // trigger check below remains authoritative. If text never arrives, the
+    // timeout path drains and safely refuses the result.
+    if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
+        // Only the form's own result starts its bounded wait; another
+        // completion while the user is still filling the form in is parked
+        // without using that time up (it is drained with the form's).
+        return if adapter.form_result_ready() {
+            CompletionDispatch::AwaitingFormContext
+        } else {
+            CompletionDispatch::AwaitingFormResult
+        };
+    }
     // The authorization point (WX-1230-04): a pause that changed after
     // `apply` makes the engine refuse these results here; one changed
     // later waits for this admission before it is acknowledged.
@@ -1114,6 +1173,7 @@ const MAX_BUSY_ADMISSIONS: u32 = 1000;
 
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
+const FORM_SURROUNDING_WAIT: Duration = Duration::from_secs(2);
 
 fn run_context_reaper(
     instances: Instances,
@@ -2250,6 +2310,39 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
 
         drop(unrelated_guard);
+    }
+
+    /// While a form is still being filled in, another completion on its
+    /// context is parked (no polling, no form wait started); the wait
+    /// starts only once the form's own result is ready.
+    #[test]
+    fn a_completion_during_an_open_form_is_parked_not_polled() {
+        let config = Config::parse("[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\n").unwrap();
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let path = engine_path(1);
+        let instances: Instances = Arc::new(Mutex::new(HashMap::from([(
+            path.clone(),
+            EngineInstance {
+                adapter: Arc::clone(&adapter),
+                config_generation: AtomicU64::new(1),
+                profiles: ProfileRouting::default(),
+                gnome_focus: Arc::new(Mutex::new(None)),
+                owner: None,
+            },
+        )])));
+        let connection = Arc::new(Mutex::new(None));
+        adapter
+            .lock()
+            .unwrap()
+            .engine
+            .set_form_open_for_diagnostics(true);
+        assert!(adapter.lock().unwrap().form_waiting_for_surrounding_text());
+        assert_eq!(
+            dispatch_completion_after_form_wait(&path, &instances, &connection, true),
+            CompletionDispatch::AwaitingFormResult
+        );
     }
 
     #[test]
@@ -3613,6 +3706,20 @@ replacement = "signature"
     #[cfg(unix)]
     #[test]
     fn form_completion_pump_delivers_after_the_origin_context_refocuses() {
+        form_completion_pump_delivers_after_refocus(false);
+    }
+
+    /// WX-1230E-06: the helper can return while the original context is
+    /// still unfocused; the result must wait for FocusIn and fresh text,
+    /// not be drained (and refused) against the unfocused context.
+    #[cfg(unix)]
+    #[test]
+    fn form_completion_pump_waits_when_the_form_returns_before_focus_in() {
+        form_completion_pump_delivers_after_refocus(true);
+    }
+
+    #[cfg(unix)]
+    fn form_completion_pump_delivers_after_refocus(return_before_focus_in: bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let _env_lock = crate::FORM_HELPER_ENV_LOCK.lock().unwrap();
@@ -3673,13 +3780,33 @@ replacement = "signature"
         // Hold the helper open while its IBus context loses and regains focus.
         // This exercises the real completion pump, not just adapter polling.
         harness.call("FocusOut", &());
-        harness.focus_text_field();
+        if return_before_focus_in {
+            std::fs::write(&release, "ready").unwrap();
+            let unfocused = harness.commits(Duration::from_millis(150));
+            assert!(
+                !unfocused.iter().any(|text| text == "Incident node-a"),
+                "nothing may be emitted while the origin is unfocused: {unfocused:?}"
+            );
+            harness.focus_text_field();
+        } else {
+            harness.focus_text_field();
+            std::fs::write(&release, "ready").unwrap();
+        }
+
+        // Some clients answer RequireSurroundingText after the form helper
+        // exits, not as part of FocusIn. The completion must stay queued until
+        // that answer arrives instead of being dropped on the empty model.
+        let early = harness.commits(Duration::from_millis(100));
+        assert!(
+            !early.iter().any(|text| text == "Incident node-a"),
+            "the completion must wait for restored surrounding text: {early:?}"
+        );
+
         let cursor = before.chars().count() as u32;
         harness.call(
             "SetSurroundingText",
             &(Value::from(ibus_text_value(&before)), cursor, cursor),
         );
-        std::fs::write(&release, "ready").unwrap();
 
         let commits = harness.commits(Duration::from_secs(2));
         assert!(
