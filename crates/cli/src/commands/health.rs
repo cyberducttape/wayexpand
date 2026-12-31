@@ -465,7 +465,7 @@ fn ibus_route_health() -> Option<IbusRouteHealth> {
         RouteEnginePause::Engine(agreement) => (agreement, false),
         RouteEnginePause::Ambiguous(_) => (PauseAgreement::Unknown, true),
         RouteEnginePause::NoStatus => (
-            wayexpand_backend_ibus::pause::current_pause_agreement(None, None),
+            wayexpand_backend_ibus::pause::recorded_pause_agreement(),
             false,
         ),
     };

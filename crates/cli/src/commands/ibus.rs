@@ -186,9 +186,7 @@ fn route_pause_agreement() -> wayexpand_backend_ibus::pause::PauseAgreement {
     match wayexpand_backend_ibus::pause::route_engine_pause() {
         RouteEnginePause::Engine(agreement) => agreement,
         RouteEnginePause::Ambiguous(_) => PauseAgreement::Unknown,
-        RouteEnginePause::NoStatus => {
-            wayexpand_backend_ibus::pause::current_pause_agreement(None, None)
-        }
+        RouteEnginePause::NoStatus => wayexpand_backend_ibus::pause::recorded_pause_agreement(),
     }
 }
 

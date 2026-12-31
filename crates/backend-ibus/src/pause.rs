@@ -447,6 +447,26 @@ pub fn pause_agreement(
     }
 }
 
+/// The verdict when no engine serving this route has published its
+/// status: the recorded pause alone. A recorded pause that no engine has
+/// confirmed is only requested.
+pub fn recorded_pause_agreement() -> PauseAgreement {
+    let recorded = wayexpand_core::expansion_pause_path()
+        .map_or(ExpansionPauseReading::Absent, |path| {
+            wayexpand_core::read_expansion_pause_at(&path)
+        });
+    recorded_only(&recorded)
+}
+
+fn recorded_only(recorded: &ExpansionPauseReading) -> PauseAgreement {
+    match recorded {
+        ExpansionPauseReading::Unknown => PauseAgreement::Unknown,
+        ExpansionPauseReading::Absent => PauseAgreement::Running,
+        ExpansionPauseReading::State(state) if state.paused => PauseAgreement::PausePending,
+        ExpansionPauseReading::State(_) => PauseAgreement::Running,
+    }
+}
+
 /// [`pause_agreement`] for this route's recorded state.
 pub fn current_pause_agreement(
     applied: Option<bool>,
@@ -572,8 +592,10 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             // rather than record a pause a service started later would
             // silently obey. An engine following another socket does not
             // read this route's pause, so it does not count.
+            // A resume is still recorded past another socket's engine:
+            // it can only clear a pause, and is the only way to.
             if let Ok(engines) = engine_processes() {
-                if engines.this_route.is_empty() {
+                if engines.this_route.is_empty() && (paused || engines.other_routes.is_empty()) {
                     return Err(match engines.ambiguity() {
                         Some(reason) => {
                             format!("{daemon_error}; the {what} was not recorded: {reason}")
@@ -640,6 +662,22 @@ mod tests {
 
     fn state(revision: u64, paused: bool) -> ExpansionPauseReading {
         ExpansionPauseReading::State(operation(revision, paused))
+    }
+
+    /// With no status from this route's engine, the record alone decides:
+    /// never `Unsupported` (which says the engine predates the pause).
+    #[test]
+    fn without_engine_status_the_record_alone_decides() {
+        assert_eq!(recorded_only(&state(1, true)), PauseAgreement::PausePending);
+        assert_eq!(recorded_only(&state(1, false)), PauseAgreement::Running);
+        assert_eq!(
+            recorded_only(&ExpansionPauseReading::Absent),
+            PauseAgreement::Running
+        );
+        assert_eq!(
+            recorded_only(&ExpansionPauseReading::Unknown),
+            PauseAgreement::Unknown
+        );
     }
 
     /// An engine status: `applied` is the published operation as
