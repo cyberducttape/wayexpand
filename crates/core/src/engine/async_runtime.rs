@@ -138,12 +138,16 @@ pub(super) struct AsyncCommandRuntime {
     pub(super) hotkey_metrics: Arc<CommandMetricsState>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) command_start_gate: Arc<Mutex<()>>,
+    form_authorization: Arc<AtomicU64>,
     lifecycle_gate: Mutex<()>,
     active_jobs: Arc<ActiveJobs>,
     command_queue_slots: Arc<AtomicUsize>,
     hotkey_queue_slots: Arc<AtomicUsize>,
     shared_input_generation: Arc<AtomicU64>,
     completion_notifier: Arc<RwLock<Option<CompletionNotifier>>>,
+    /// A form's result has been sent and not yet drained: set just before
+    /// the form worker publishes it, cleared when the engine drains it.
+    pub(super) form_result_ready: Arc<AtomicBool>,
 }
 
 type PoolTask = Box<dyn FnOnce(QueueSlotGuard) + Send + 'static>;
@@ -522,6 +526,7 @@ impl AsyncCommandRuntime {
             pool,
             Arc::clone(&engine.shared_input_generation),
             Arc::clone(&engine.command_start_gate),
+            Arc::clone(&engine.form_authorization),
             Arc::clone(&engine.completion_notifier),
             Arc::clone(&engine.expansion_metrics),
             Arc::clone(&engine.hotkey_metrics),
@@ -535,6 +540,7 @@ impl AsyncCommandRuntime {
     pub(super) fn start(
         shared_input_generation: Arc<AtomicU64>,
         command_start_gate: Arc<Mutex<()>>,
+        form_authorization: Arc<AtomicU64>,
         completion_notifier: Arc<RwLock<Option<CompletionNotifier>>>,
         expansion_metrics: Arc<CommandMetricsState>,
         hotkey_metrics: Arc<CommandMetricsState>,
@@ -544,6 +550,7 @@ impl AsyncCommandRuntime {
             pool,
             shared_input_generation,
             command_start_gate,
+            form_authorization,
             completion_notifier,
             expansion_metrics,
             hotkey_metrics,
@@ -554,6 +561,7 @@ impl AsyncCommandRuntime {
         pool: Arc<SharedWorkerPool>,
         shared_input_generation: Arc<AtomicU64>,
         command_start_gate: Arc<Mutex<()>>,
+        form_authorization: Arc<AtomicU64>,
         completion_notifier: Arc<RwLock<Option<CompletionNotifier>>>,
         expansion_metrics: Arc<CommandMetricsState>,
         hotkey_metrics: Arc<CommandMetricsState>,
@@ -573,10 +581,12 @@ impl AsyncCommandRuntime {
             hotkey_metrics,
             shutdown: Arc::new(AtomicBool::new(false)),
             command_start_gate,
+            form_authorization,
             lifecycle_gate: Mutex::new(()),
             active_jobs: Arc::new(ActiveJobs::new()),
             command_queue_slots: Arc::new(AtomicUsize::new(0)),
             hotkey_queue_slots: Arc::new(AtomicUsize::new(0)),
+            form_result_ready: Arc::new(AtomicBool::new(false)),
             shared_input_generation,
             completion_notifier,
         }
@@ -627,10 +637,12 @@ impl AsyncCommandRuntime {
             shutdown: Arc::clone(&self.shutdown),
             input_generation: Arc::clone(&self.shared_input_generation),
             command_start_gate: Arc::clone(&self.command_start_gate),
+            form_authorization: Arc::clone(&self.form_authorization),
             completion_sender: self.completion_sender.clone(),
             notifier: Arc::clone(&self.completion_notifier),
             metrics: Arc::clone(&self.expansion_metrics),
             active_jobs: Arc::clone(&self.active_jobs),
+            form_result_ready: Arc::clone(&self.form_result_ready),
         };
         self.enqueue_task(
             &self.pool.command_queue,
@@ -723,10 +735,12 @@ struct CommandWorkerContext {
     shutdown: Arc<AtomicBool>,
     input_generation: Arc<AtomicU64>,
     command_start_gate: Arc<Mutex<()>>,
+    form_authorization: Arc<AtomicU64>,
     completion_sender: mpsc::SyncSender<AsyncCommandCompletion>,
     notifier: Arc<RwLock<Option<CompletionNotifier>>>,
     metrics: Arc<CommandMetricsState>,
     active_jobs: Arc<ActiveJobs>,
+    form_result_ready: Arc<AtomicBool>,
 }
 
 struct HotkeyWorkerContext {
@@ -798,10 +812,19 @@ fn process_command_job(
                 Ok(values) => {
                     if let Some(command) = &command {
                         match super::command_runtime::normalize_form_action_parameters(&values) {
-                            Ok(parameters) => super::command_runtime::run_command_with_parameters(
+                            // A pause since the form opened revokes its
+                            // action: checked under the start gate right
+                            // before the process starts or the broker
+                            // request is sent (WX-1230E-01).
+                            Ok(parameters) => super::command_runtime::run_form_command(
                                 command,
                                 &parameters,
-                                Some(&context.shutdown),
+                                &context.shutdown,
+                                super::command_runtime::FormAuthorization {
+                                    current: &context.form_authorization,
+                                    expected: origin.authorization,
+                                    gate: &context.command_start_gate,
+                                },
                             ),
                             Err(error) => Err(error),
                         }
@@ -818,6 +841,9 @@ fn process_command_job(
                 }
                 Err(error) => Err(error),
             };
+            // Before publishing, so a host woken by it sees the form's own
+            // result as ready (and only then starts waiting for its window).
+            context.form_result_ready.store(true, Ordering::Release);
             let _ = send_completion_and_notify(
                 &context.completion_sender,
                 AsyncCommandCompletion {
@@ -957,6 +983,8 @@ pub(super) enum AsyncCommandJob {
 pub(super) struct FormOrigin {
     pub(super) app_id: Option<String>,
     pub(super) instance_id: String,
+    /// The engine's form authorization epoch when the form opened.
+    pub(super) authorization: u64,
 }
 
 pub(super) struct AsyncCommandCompletion {

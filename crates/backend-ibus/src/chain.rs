@@ -2571,6 +2571,29 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             .filter(|field| field.keys > 0)
             .collect();
     }
+    // The opt-in preedit for fields without reliable surrounding text is
+    // its own replacement contract too (WX-1230E-10): working as designed,
+    // not broken, but experimental and unverified at the target, so it is
+    // a warning rather than a pass, and never a failure. Judged first
+    // (WX-1230F-10): while it is enabled it serves every eligible ordinary
+    // field, and a field that also reported surrounding text, or a working
+    // terminal, must not turn an active experimental mode into a pass.
+    let experimental = normal_fields
+        .iter()
+        .filter(|field| field.keys > 0 && field.preedit_without_surrounding_active == Some(true))
+        .count();
+    if experimental > 0 {
+        return check(
+            "surrounding-text",
+            "Replacement context observed",
+            IbusCheckState::Warn,
+            format!(
+                "{experimental} of {} recent normal field(s) used the opt-in IBus preedit (`ibus_preedit_without_surrounding`), which serves every eligible ordinary field while it is enabled; replacement there does not rely on surrounding text, and actual insertion remains unverified",
+                normal_fields.iter().filter(|field| field.keys > 0).count()
+            ),
+            None,
+        );
+    }
     if normal_fields
         .iter()
         .any(|field| field.keys > 0 && field.surrounding_reports > 0 && field.surrounding_nonempty)
@@ -2580,6 +2603,27 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             "Replacement context observed",
             IbusCheckState::Pass,
             "a recent normal IBus field supplied nonempty surrounding text; this does not certify replacement in another application",
+            None,
+        );
+    }
+    // IBus terminal-preedit is a separate replacement contract: a terminal
+    // does not expose surrounding text, so the engine holds a literal trigger
+    // as preedit and commits the replacement without deleting client text.
+    // Treat that explicitly enabled path as configured for terminals only,
+    // and only when its latest replacement was not refused: the same verdict
+    // `wayexpand why` and the GUI give (`TerminalFieldState`), so status
+    // never passes a terminal they report as refused. Target insertion
+    // remains a separate, unverified check below.
+    if normal_fields.iter().any(|field| {
+        field.keys > 0
+            && crate::telemetry::TerminalFieldState::of(field)
+                == Some(crate::telemetry::TerminalFieldState::PreeditReady)
+    }) {
+        return check(
+            "surrounding-text",
+            "Replacement context observed",
+            IbusCheckState::Pass,
+            "a recent terminal field used enabled IBus preedit; terminal replacement does not rely on surrounding text, and actual insertion remains unverified",
             None,
         );
     }
@@ -3411,6 +3455,115 @@ mod tests {
         let unknown = surrounding_text_check(Some(&no_field_activity));
         assert_eq!(unknown.state, IbusCheckState::Unknown);
         assert_eq!(unknown.problem_id, None);
+    }
+
+    /// WX-1230E-10: a normal field served by the opt-in preedit mode is
+    /// not reported as failing for its missing surrounding text.
+    #[test]
+    fn opt_in_preedit_without_surrounding_is_a_warning_not_a_failure() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.capabilities(Some(field), false);
+        telemetry.preedit_without_surrounding(Some(field), true);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let check = surrounding_text_check(Some(&reading));
+        assert_eq!(check.state, IbusCheckState::Warn, "{}", check.detail);
+        assert!(check.detail.contains("ibus_preedit_without_surrounding"));
+        telemetry.preedit_without_surrounding(Some(field), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Fail
+        );
+        telemetry.preedit_without_surrounding(Some(field), true);
+        // WX-1230F-10: nonempty surrounding text reported by the same
+        // field does not turn the experimental mode into a pass.
+        telemetry.surrounding_text(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Warn
+        );
+        // With the mode off, the same field's surrounding text passes.
+        telemetry.preedit_without_surrounding(Some(field), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
+        );
+    }
+
+    #[test]
+    fn enabled_terminal_preedit_is_a_terminal_only_replacement_context() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.capabilities(Some(field), false);
+        telemetry.terminal_purpose(Some(field), true, true);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+
+        let terminal = surrounding_text_check(Some(&reading));
+        assert_eq!(terminal.state, IbusCheckState::Pass);
+        assert!(terminal.detail.contains("terminal field"));
+        assert!(terminal.detail.contains("unverified"));
+
+        let browser = crate::telemetry::IbusTelemetry::new();
+        let field = browser.focus_in(None);
+        browser.content_type(Some(field), false);
+        browser.capabilities(Some(field), false);
+        browser.terminal_purpose(Some(field), false, true);
+        browser.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: browser.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Fail
+        );
+
+        // A terminal whose latest preedit replacement was refused is not a
+        // ready replacement context, as `wayexpand why` reports it.
+        let refused = crate::telemetry::IbusTelemetry::new();
+        let field = refused.focus_in(None);
+        refused.content_type(Some(field), false);
+        refused.capabilities(Some(field), false);
+        refused.terminal_purpose(Some(field), true, true);
+        refused.key(Some(field), true);
+        refused.refusal(
+            Some(field),
+            crate::telemetry::IbusRefusal::SurroundingTextMismatch,
+        );
+        let reading = IbusStatusReading {
+            status: refused.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            crate::telemetry::TerminalFieldState::of(&reading.status.recent_fields[0]),
+            Some(crate::telemetry::TerminalFieldState::ReplacementRefused)
+        );
+        assert_ne!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
+        );
     }
 
     #[test]

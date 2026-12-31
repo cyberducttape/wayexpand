@@ -316,6 +316,10 @@ content-free activity (counts and states only, never text) to
 `$XDG_RUNTIME_DIR/wayexpand-ibus-status.json`; field verdicts distinguish
 `output-emitted-unverified`, `replacement-context-observed`, `sensitive` (password/PIN), `no-surrounding-text`
 (typical of terminals), `text-mismatch`, `refused-by-policy`,
+`multiline-consent-required` (a replacement with line breaks or tabs while
+`terminal_paste_allow_multiline_typing` is off),
+`snippet-unsupported-in-preedit` (a command or form snippet, which
+IBus preedit cannot apply),
 `no-content-type`, and `handled-by-evdev-route` (an app in `terminal_apps` or
 `raw_capture_apps` that the evdev companion expands instead of IBus). Configuration reload diagnostics publish the requested
 and effective generations, an outcome (`unchanged`, `applied`, `rejected`, or
