@@ -517,6 +517,60 @@ impl ProfileAssignments {
     }
 }
 
+/// The identity (device, inode) of a profile library, which must be a
+/// regular file of this user opened without following a link
+/// (WX-1230E-09, WX-1230F-07). Profiles live in a private directory, and a
+/// symbolic link there (to a library elsewhere, perhaps another user's) is
+/// refused rather than read or written through. Hard links are not
+/// refused: they cannot point outside the file system's own permissions.
+/// `O_NONBLOCK` keeps a FIFO from blocking. Loaders compare the identity
+/// before and after reading, so a file replaced by another file or a link
+/// in between is refused. The read itself reopens the path by name, so a
+/// link swapped in and the original moved back between the two checks is
+/// not caught; that needs a writer in the private profiles directory.
+pub fn profile_member_identity(path: &Path) -> Result<(u64, u64), crate::ConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| {
+        if error == rustix::io::Errno::LOOP {
+            crate::ConfigError::NotRegular {
+                path: path.display().to_string(),
+            }
+        } else {
+            crate::ConfigError::Read {
+                path: path.display().to_string(),
+                source: error.into(),
+            }
+        }
+    })?;
+    let metadata = std::fs::File::from(descriptor)
+        .metadata()
+        .map_err(|source| crate::ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if !metadata.file_type().is_file() {
+        return Err(crate::ConfigError::NotRegular {
+            path: path.display().to_string(),
+        });
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if metadata.uid() != uid {
+        return Err(crate::ConfigError::InsecureOwner {
+            path: path.display().to_string(),
+            uid: metadata.uid(),
+        });
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// The file in a profiles directory naming its owner library and active
 /// profile.
 pub const PROFILE_MARKER_FILE: &str = "active";
@@ -757,6 +811,33 @@ pub fn read_profile_marker(path: &Path) -> Result<Option<ProfileMarker>, String>
     ProfileMarker::decode(&text)
         .map(Some)
         .ok_or_else(|| "active profile state is malformed".to_owned())
+}
+
+/// Run `load` on a profile library only while it is a regular file of
+/// this user that nothing replaced during the read (WX-1230F-07). A
+/// legacy profile's first load migrates its snippet IDs by an atomic
+/// replacement, which changes its identity once; so a changed identity is
+/// read again, and a read whose identity holds is accepted (WX-1231G-05).
+/// A second change is refused as "changed while being read".
+pub fn load_profile_member<T, E>(
+    path: &Path,
+    mut load: impl FnMut() -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<crate::ConfigError>,
+{
+    for _ in 0..2 {
+        let before = profile_member_identity(path)?;
+        let loaded = load()?;
+        if profile_member_identity(path)? == before {
+            return Ok(loaded);
+        }
+    }
+    Err(crate::ConfigError::Read {
+        path: path.display().to_string(),
+        source: std::io::Error::other("profile library changed while being read"),
+    }
+    .into())
 }
 
 /// The private directory holding profiles beside a primary library.
@@ -1018,7 +1099,7 @@ fn validate_profile_directory(path: &Path) -> Result<(), ProfileAssignmentsError
 
 #[cfg(test)]
 mod tests {
-    use super::InstallationSettings;
+    use super::{profile_member_identity, InstallationSettings};
 
     /// `profile switch` keeps the primary's installation settings: they
     /// replace the profile's in its text, a key the primary leaves unset is
@@ -1597,5 +1678,101 @@ mod tests {
         assert!(path.exists());
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// WX-1231G-05: a legacy profile (snippets without IDs) is migrated by
+    /// an atomic replacement at its first load, which changes its identity
+    /// once; the member load accepts the re-read, and still refuses a file
+    /// that keeps changing.
+    #[test]
+    fn a_legacy_profile_member_loads_despite_its_id_migration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("work.toml");
+        std::fs::write(
+            &file,
+            "[[expansion]]\ntrigger = \";w\"\nreplacement = \"W\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = profile_member_identity(&file).unwrap();
+        let store = super::load_profile_member(&file, || crate::ConfigStore::load(&file))
+            .expect("a migrated legacy profile loads");
+        assert_ne!(profile_member_identity(&file).unwrap(), before, "migrated");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("id"));
+        assert!(!store.snapshot().config.expansion.is_empty());
+        // A file replaced at every read is refused.
+        let mut round = 0;
+        let error = super::load_profile_member(&file, || {
+            round += 1;
+            let next = dir.join(format!("next-{round}.toml"));
+            std::fs::write(&next, "").unwrap();
+            std::fs::rename(&next, &file).unwrap();
+            Ok::<(), crate::ConfigError>(())
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("changed while being read"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_members_are_regular_files_never_followed_links() {
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-member-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("work.toml");
+        std::fs::write(&file, "").unwrap();
+        let identity = profile_member_identity(&file).unwrap();
+        assert_eq!(profile_member_identity(&file).unwrap(), identity);
+        let link = dir.join("linked.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            profile_member_identity(&link),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        let dangling = dir.join("dangling.toml");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        assert!(profile_member_identity(&dangling).is_err());
+        assert!(matches!(
+            profile_member_identity(&dir),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        let fifo = dir.join("fifo.toml");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile_member_identity(&fifo),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        // A hard link is the same file: allowed, with the same identity.
+        let hard = dir.join("hard.toml");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert_eq!(profile_member_identity(&hard).unwrap(), identity);
+        assert!(profile_member_identity(&dir.join("absent.toml")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

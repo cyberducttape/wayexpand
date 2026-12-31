@@ -63,6 +63,14 @@ hands it over with them. An unreadable record is discarded only with
 `wayexpand profile recover <name> --discard-unreadable-record`. `profile
 list` reports an interrupted switch and changes nothing.
 
+Each profile must be a regular file owned by you in the `profiles` directory.
+A profile that is a symbolic link (to a library elsewhere) or another kind of
+file is refused everywhere: `profile switch`, `assign-app`, `recover` and the
+checkpoint never read or write through it, `profile list` shows it as
+invalid, and the daemon and IBus engine do not serve it, so the applications
+assigned to it pause until it is replaced by a copy of the library. Hard links
+are not refused. The primary library itself may still be a symbolic link.
+
 ### Which settings a profile controls
 
 A profile is a snippet library. Its snippets and its library settings are its

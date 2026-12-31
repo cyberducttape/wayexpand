@@ -185,15 +185,19 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     let Some(profile) = path.file_stem().and_then(|value| value.to_str()) else {
                         continue;
                     };
-                    let state = match Config::load_read_only(&path) {
-                        Ok(loaded) => match wayexpand_core::FleetConfig::validate_library(
+                    let state = match profile_member_exists(&path)
+                        .ok()
+                        .filter(|exists| *exists)
+                        .and_then(|_| Config::load_read_only(&path).ok())
+                    {
+                        None => "invalid",
+                        Some(loaded) => match wayexpand_core::FleetConfig::validate_library(
                             loaded.config,
                             config_path.parent().unwrap_or_else(|| Path::new(".")),
                         ) {
                             Ok(()) => "valid",
                             Err(_) => "invalid",
                         },
-                        Err(_) => "invalid",
                     };
                     println!(
                         "{}{} [{state}]",
@@ -267,6 +271,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Ok(());
             }
             let target = root.join(format!("{name}.toml"));
+            if !profile_member_exists(&target)? {
+                return Err(config_error(format!("profile {name} does not exist")));
+            }
             let selected = Config::load_read_only(&target)
                 .map_err(|error| config_load_error(&target, error))?;
             let current = Config::load_versioned(&config_path)
@@ -444,6 +451,9 @@ fn update_app_profile_assignment(
     if let Some(name) = profile {
         validate_profile_name(name)?;
         let profile_path = root.join(format!("{name}.toml"));
+        if !profile_member_exists(&profile_path)? {
+            return Err(config_error(format!("profile {name} does not exist")));
+        }
         let config = Config::load_read_only(&profile_path)
             .map_err(|error| config_load_error(&profile_path, error))?;
         wayexpand_core::FleetConfig::validate_library(
@@ -1012,16 +1022,11 @@ fn primary_digest(config_path: &Path) -> Option<String> {
 /// user, not a link (WX-1230F-04).
 fn recoverable_profile(root: &Path, name: &str) -> Result<()> {
     validate_profile_name(name)?;
-    let path = root.join(format!("{name}.toml"));
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata)
-            if metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() } =>
-        {
-            Ok(())
-        }
-        Ok(_) => bail!("profile {name} is not a regular file of this user; nothing was changed"),
-        Err(_) => bail!("profile {name} does not exist; nothing was changed"),
+    // The same member rule as switch (WX-1230F-04, -07).
+    if !profile_member_exists(&root.join(format!("{name}.toml")))? {
+        bail!("profile {name} does not exist; nothing was changed");
     }
+    Ok(())
 }
 
 fn library_digest(bytes: &[u8]) -> String {
@@ -1438,17 +1443,53 @@ fn fault_point(_name: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Profile libraries are real files of this user directly in the secured
+/// profiles directory (WX-1230E-09). A symbolic link (to another library,
+/// perhaps outside it) or any other kind of file is refused, never read through or
+/// written through: a checkpoint through a link would overwrite whatever it
+/// points at. `Ok(false)` when there is no such file yet.
+fn profile_member_exists(path: &Path) -> Result<bool> {
+    // One rule with the daemon and IBus loaders (WX-1230F-07).
+    match wayexpand_core::profile_member_identity(path) {
+        Ok(_) => Ok(true),
+        Err(wayexpand_core::ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(
+            wayexpand_core::ConfigError::NotRegular { .. }
+            | wayexpand_core::ConfigError::InsecureOwner { .. },
+        ) => Err(config_error(format!(
+            "profile {} must be a regular file of this user, not a symbolic link or another kind of file; replace it with a copy of the library it should hold",
+            path.display()
+        ))),
+        Err(error) => Err(config_error(format!(
+            "could not inspect profile {}: {}",
+            path.display(),
+            error.safe_summary()
+        ))),
+    }
+}
+
 /// Save the current library as `profile`'s checkpoint. Only a valid,
 /// unreserved name is written, so the assignment file can never be
 /// recreated as a library (WX-1229D-03).
 fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
     validate_profile_name(profile)?;
-    Config::save_atomic_text(root.join(format!("{profile}.toml")), source).map_err(|error| {
+    let target = root.join(format!("{profile}.toml"));
+    profile_member_exists(&target)?;
+    Config::parse(source).map_err(|error| {
         config_error(format!(
             "could not checkpoint active profile: {}",
             error.safe_summary()
         ))
-    })
+    })?;
+    // Not `Config::save_atomic_text`, which resolves links (the primary may
+    // be one): a private file renamed onto the profile's own name replaces
+    // a link swapped in after the check above instead of writing through it
+    // (WX-1230F-07). Called under the profiles lock.
+    write_private_file(&target, source.as_bytes(), "profile checkpoint")
 }
 
 /// What the `profiles/active` marker names.
@@ -2054,6 +2095,58 @@ mod profile_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// WX-1230E-09: a profile replaced by a link is never read or written
+    /// through: switching away cannot overwrite the library it points at,
+    /// switching to it or assigning it is refused, and nothing changes.
+    #[test]
+    fn linked_profiles_are_refused_without_touching_their_target() {
+        let run = |config: &Path, words: &[&str]| {
+            profile_command_with(
+                words
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .chain([config.display().to_string()]),
+            )
+        };
+        let write = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        write(
+            &config,
+            "[[expansion]]\ntrigger = ';home'\nreplacement = 'x'\n",
+        );
+        run(&config, &["create", "home"]).unwrap();
+        let root = dir.join("profiles");
+        write(
+            &root.join("work.toml"),
+            "[[expansion]]\ntrigger = ';work'\nreplacement = 'x'\n",
+        );
+        let victim = dir.join("other-library.toml");
+        let victim_text = "[[expansion]]\ntrigger = ';victim'\nreplacement = 'x'\n";
+        write(&victim, victim_text);
+
+        // The active profile's file now links to another library.
+        std::fs::remove_file(root.join("home.toml")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("home.toml")).unwrap();
+        let primary = std::fs::read(&config).unwrap();
+        let error = run(&config, &["switch", "work"]).unwrap_err().to_string();
+        assert!(error.contains("regular file"), "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_text);
+        assert_eq!(std::fs::read(&config).unwrap(), primary);
+        assert_eq!(active_of(&root), "home");
+
+        // Switching to, or assigning, a linked profile is refused too.
+        std::os::unix::fs::symlink(&victim, root.join("linked.toml")).unwrap();
+        assert!(run(&config, &["switch", "linked"]).is_err());
+        assert!(run(&config, &["assign-app", "org.example.App", "linked"]).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), primary);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn run_profile(config: &Path, words: &[&str]) -> Result<()> {
         profile_command_with(
             words
@@ -2081,6 +2174,23 @@ mod profile_tests {
 
     /// Profile `home` active with edits made since it was activated, and a
     /// `work` profile with its own library.
+    /// A profile that does not exist is a configuration error (exit code
+    /// 3), for switch and assign-app alike, as before the member checks.
+    #[test]
+    fn a_missing_profile_keeps_the_configuration_exit_code() {
+        let (dir, config) = two_profiles();
+        for words in [
+            &["switch", "absent"][..],
+            &["assign-app", "org.example.App", "absent"][..],
+        ] {
+            let error = run_profile(&config, words).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("does not exist"), "{message}");
+            assert_eq!(crate::errors::exit_code_for(&error), 3, "{words:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn two_profiles() -> (PathBuf, PathBuf) {
         let dir = temp_dir();
         let config = dir.join("expansions.toml");
@@ -2819,6 +2929,27 @@ mod profile_tests {
         assert!(run_profile(&config, &["list"]).is_ok());
         run_profile(&config, &["recover", "none", "--discard-unreadable-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WX-1230F-07: the checkpoint write itself never writes through a link
+    /// swapped in after the member check: it replaces the link.
+    #[test]
+    fn a_checkpoint_replaces_a_link_rather_than_writing_through_it() {
+        let dir = temp_dir();
+        let victim = dir.join("victim.toml");
+        private_write(&victim, &snippet(";victim"));
+        let target = dir.join("work.toml");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_private_file(&target, snippet(";checkpoint").as_bytes(), "test").unwrap();
+        assert!(std::fs::read_to_string(&victim)
+            .unwrap()
+            .contains(";victim"));
+        let metadata = std::fs::symlink_metadata(&target).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains(";checkpoint"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

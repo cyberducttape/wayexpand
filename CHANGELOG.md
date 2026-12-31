@@ -4,6 +4,23 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a profile file replaced by a link to another library was written
+  through when switching away from it, overwriting the library it pointed
+  at. Profile libraries must now be regular files of the user in the
+  profiles directory; `profile switch`, `assign-app` and the checkpoint
+  refuse a link without touching its target, and `profile list` shows such
+  a profile as invalid. The GUI now shows the warnings a successful profile
+  command reports (for example a reload the daemon did not confirm) instead
+  of a plain success (WX-1230E-09). The daemon and the IBus engine apply the
+  same rule when they load a profile: a profile replaced by a symbolic link
+  (or swapped for one while it is read) is refused and its applications
+  pause, where it was previously served through the link. Hard links are
+  not refused (WX-1230F-07).
+- Fix: the GUI's profile warnings (a reload the daemon did not confirm) and
+  the advice about an interrupted switch were replaced by the next status
+  message within moments. They are now shown beside the profile controls
+  until a later result resolves them, and the first profile row is no
+  longer lost when it is not the active one (WX-1230F-05).
 - Fix: a profile switch interrupted between replacing the primary library and
   updating `profiles/active` (a crash or power loss) left the marker naming
   the old profile while the library was the new one; the next switch then
