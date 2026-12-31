@@ -29,9 +29,13 @@ accepts only that profile and saves the library as it, never replacing
 anything at its path (move a link or other file there aside first). An
 activation that reports an error is treated the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
-command for that library settles it. Once that library is deleted or moved,
-a command for any library settles it by the same content checks. An
-unreadable record is discarded only with
+command for that library settles it. If that library's path is missing, no
+command settles the record by itself (the path may come back, and equal
+content does not prove which library it was): run
+`wayexpand profile recover <name> --adopt-moved-record` with the library if it
+is that one, moved (the usual checks apply), or
+`--discard-unreadable-record` if it was deleted. An unreadable record is
+discarded only with
 `wayexpand profile recover <name> --discard-unreadable-record`. `profile
 list` reports an interrupted switch and changes nothing.
 
