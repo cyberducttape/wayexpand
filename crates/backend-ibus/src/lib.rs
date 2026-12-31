@@ -1315,9 +1315,10 @@ impl IbusEngineAdapter {
             .actions
             .iter()
             .any(|action| matches!(action, IbusAction::CommitText(_)));
-        if state & IBUS_RELEASE_MASK == 0
-            && !is_modifier_only_key(keyval)
-            && (!result.handled || committed)
+        // Any committed text counts, even on a modifier press that released
+        // held text (`release_held_before_next_key`).
+        if committed
+            || (state & IBUS_RELEASE_MASK == 0 && !is_modifier_only_key(keyval) && !result.handled)
         {
             // The selection the client last reported is replaced or
             // collapsed by a key that reached it or by committed text; a
@@ -3930,6 +3931,17 @@ replacement = "Thanks for reaching out."
         let mut client = Terminal::default();
         client.type_text(&mut adapter, "aab");
         assert_eq!(client.sent, "aX");
+        // Held text released by a modifier press (after a pause) is
+        // committed over the selection, which is then gone too.
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        adapter.set_surrounding_text("selected", 0, 8);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";");
+        adapter.set_user_pause(1, false);
+        client.key(&mut adapter, xkeysym::key::Shift_L, 0);
+        assert_eq!(client.sent, ";");
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, ";Thanks for reaching out.");
         // A selection reported in the previous field never counts in the
         // next one, nor after a reset.
         for leave in [IbusEngineAdapter::focus_out, IbusEngineAdapter::reset] {
