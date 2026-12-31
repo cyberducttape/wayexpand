@@ -1889,16 +1889,17 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let launcher = launched_by_ibus.then(launcher_ibus_address).flatten();
     let inherited = env::var("IBUS_ADDRESS").ok();
     if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
-        if launcher != inherited {
+        if launcher.address().to_string() != *inherited {
             // Bus addresses are private; the reason is enough.
             warn!(
                 "IBUS_ADDRESS names another ibus-daemon than the one that launched this engine; connecting to the launcher"
             );
         }
     }
-    let builder = match launcher.or(inherited) {
-        Some(address) => Builder::address(address.as_str())?,
-        None => Builder::ibus()?,
+    let builder = match (launcher, inherited) {
+        (Some(launcher), _) => Builder::address(launcher.address())?,
+        (None, Some(address)) => Builder::address(address.as_str())?,
+        (None, None) => Builder::ibus()?,
     };
     // Publish the factory connection before acquiring the well-known name.
     // IBus treats name ownership as the readiness signal and can call
@@ -1952,7 +1953,7 @@ fn parent_is_ibus_daemon() -> bool {
 /// IBUS_ADDRESS nor the address file (both of which can name another
 /// daemon of the session) decides it. `None` when the parent is not
 /// ibus-daemon or does not hold exactly one listening socket.
-fn launcher_ibus_address() -> Option<String> {
+fn launcher_ibus_address() -> Option<LauncherSocket> {
     let parent = std::os::unix::process::parent_id();
     let mut inodes = HashSet::new();
     for entry in std::fs::read_dir(format!("/proc/{parent}/fd")).ok()? {
@@ -1970,26 +1971,35 @@ fn launcher_ibus_address() -> Option<String> {
     listening_address(&std::fs::read("/proc/net/unix").ok()?, &inodes)
 }
 
-/// A D-Bus address value: bytes other than `-0-9A-Za-z_/.*` are
-/// percent-encoded, as the D-Bus specification requires.
-fn dbus_address_escape(value: &[u8]) -> String {
-    value
-        .iter()
-        .map(|&byte| {
-            if byte.is_ascii_alphanumeric() || b"-_/.*".contains(&byte) {
-                char::from(byte).to_string()
-            } else {
-                format!("%{byte:02x}")
+/// The launcher's listening socket, as the raw bytes `/proc/net/unix`
+/// shows. Handed to zbus as a typed address: zbus reads a `path=` value in
+/// an address string literally (it does not decode `%xx`), so a path with
+/// a space, `@` or `+` must never go through an escaped string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LauncherSocket {
+    Path(Vec<u8>),
+    Abstract(Vec<u8>),
+}
+
+impl LauncherSocket {
+    fn address(&self) -> zbus::Address {
+        use std::os::unix::ffi::OsStringExt;
+        use zbus::address::transport::{Transport, Unix, UnixSocket};
+        let socket = match self {
+            Self::Path(path) => UnixSocket::File(std::ffi::OsString::from_vec(path.clone()).into()),
+            Self::Abstract(name) => {
+                UnixSocket::Abstract(std::ffi::OsString::from_vec(name.clone()))
             }
-        })
-        .collect()
+        };
+        zbus::Address::new(Transport::Unix(Unix::new(socket)))
+    }
 }
 
 /// The D-Bus address of the one listening Unix socket among `inodes` in a
 /// `/proc/net/unix` table, read as bytes: the path is everything after the
 /// inode field's single separator, so repeated spaces and bytes that are
 /// not UTF-8 are kept (and escaped) exactly (WX-1230F-09).
-fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<String> {
+fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<LauncherSocket> {
     /// `__SO_ACCEPTCON`: the socket listens.
     const LISTENING: u32 = 0x0001_0000;
     let mut found = table
@@ -2016,8 +2026,8 @@ fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<String> {
             }
             let path = rest.strip_prefix(b" ").filter(|path| !path.is_empty())?;
             Some(match path.strip_prefix(b"@") {
-                Some(name) => format!("unix:abstract={}", dbus_address_escape(name)),
-                None => format!("unix:path={}", dbus_address_escape(path)),
+                Some(name) => LauncherSocket::Abstract(name.to_vec()),
+                None => LauncherSocket::Path(path.to_vec()),
             })
         });
     let address = found.next()?;
@@ -3159,34 +3169,49 @@ replacement = "signature"
         let table = bytes.as_slice();
         let set = |inodes: &[&str]| inodes.iter().map(|inode| inode.to_string()).collect();
         assert_eq!(
-            listening_address(table, &set(&["101", "102"])).as_deref(),
-            Some("unix:path=/home/u/.cache/ibus/dbus-AbC")
+            listening_address(table, &set(&["101", "102"])),
+            Some(LauncherSocket::Path(
+                b"/home/u/.cache/ibus/dbus-AbC".to_vec()
+            ))
         );
         assert_eq!(
-            listening_address(table, &set(&["103"])).as_deref(),
-            Some("unix:abstract=/tmp/dbus-other")
+            listening_address(table, &set(&["103"])),
+            Some(LauncherSocket::Abstract(b"/tmp/dbus-other".to_vec()))
         );
         assert_eq!(
-            listening_address(table, &set(&["104"])).as_deref(),
-            Some("unix:path=/run/user/1/with%20space")
+            listening_address(table, &set(&["104"])),
+            Some(LauncherSocket::Path(b"/run/user/1/with space".to_vec()))
         );
         assert_eq!(listening_address(table, &set(&["102"])), None);
         assert_eq!(listening_address(table, &set(&["999"])), None);
         assert_eq!(listening_address(table, &set(&["101", "103"])), None);
-        // Repeated spaces are kept; bytes that are not UTF-8 are escaped.
+        // Repeated spaces and bytes that are not UTF-8 are kept exactly.
         assert_eq!(
-            listening_address(table, &set(&["105"])).as_deref(),
-            Some("unix:path=/run/user/1/two%20%20spaces")
+            listening_address(table, &set(&["105"])),
+            Some(LauncherSocket::Path(b"/run/user/1/two  spaces".to_vec()))
         );
         assert_eq!(
-            listening_address(table, &set(&["106"])).as_deref(),
-            Some("unix:path=/run/%ff")
+            listening_address(table, &set(&["106"])),
+            Some(LauncherSocket::Path(b"/run/\xff".to_vec()))
         );
-        // Address syntax characters in a path never end the value early.
-        assert_eq!(dbus_address_escape(b"/a,b=c;d%e"), "/a%2cb%3dc%3bd%25e");
+    }
+
+    /// zbus is given the socket path itself, never an escaped string it
+    /// would read literally: `@`, spaces and `%` reach the connect call
+    /// unchanged.
+    #[test]
+    fn the_launchers_socket_reaches_zbus_unescaped() {
+        use zbus::address::transport::{Transport, UnixSocket};
+        let path = b"/home/jane@corp.example/a b+%41".to_vec();
+        let address = LauncherSocket::Path(path.clone()).address();
+        let Transport::Unix(unix) = address.transport() else {
+            panic!("{address:?}");
+        };
         assert_eq!(
-            dbus_address_escape(b"/tmp/dbus-AZaz09_.*"),
-            "/tmp/dbus-AZaz09_.*"
+            unix.path(),
+            &UnixSocket::File(std::path::PathBuf::from(
+                std::str::from_utf8(&path).unwrap()
+            ))
         );
     }
 
