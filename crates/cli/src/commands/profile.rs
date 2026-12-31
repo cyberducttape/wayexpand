@@ -300,6 +300,11 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                             == Some(library_digest(current.source().as_bytes()).as_str())
                     {
                         let _ = remove_switch_journal(&root);
+                        // Keep the configuration exit code: NothingActivated
+                        // is only a marker, not a CliError.
+                        if error.downcast_ref::<NothingActivated>().is_some() {
+                            return Err(config_error(error.to_string()));
+                        }
                         return Err(error);
                     }
                     return Err(error.context(format!(
@@ -2063,6 +2068,8 @@ mod profile_tests {
         let error = run_profile(&config, &["switch", "work"]).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("nothing was activated"), "{message}");
+        // The configuration exit code, as before the marker type.
+        assert_eq!(crate::errors::exit_code_for(&error), 3, "{message}");
         assert!(!message.contains("may already hold"), "{message}");
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         assert!(std::fs::read_to_string(&config)
