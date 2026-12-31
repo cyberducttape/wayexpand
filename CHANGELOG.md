@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a broker request cut short right after its JSON body (the client's
+  deadline passed before the terminator) could still be run by a broker
+  from an earlier release, which runs a complete body at end of input,
+  while the client reported that the action did not start. The body's
+  closing brace now goes out with the terminator in one write, so a
+  request cut short is never valid JSON for any broker. The size limit is
+  checked before the request is buffered (WX-1231G-08).
 - Fix: a snippet form opened before a pause could still insert after a
   resume once focus returned to its window, and, while paused, could still
   send its named action to the broker once the form was submitted. Form
