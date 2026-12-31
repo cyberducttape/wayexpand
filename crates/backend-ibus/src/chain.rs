@@ -2604,6 +2604,22 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             None,
         );
     }
+    // The opt-in preedit for fields without reliable surrounding text is
+    // its own replacement contract too (WX-1230E-10): working as designed,
+    // not broken, but experimental and unverified at the target, so it is
+    // a warning rather than a pass, and never a failure.
+    if normal_fields
+        .iter()
+        .any(|field| field.keys > 0 && field.preedit_without_surrounding_active == Some(true))
+    {
+        return check(
+            "surrounding-text",
+            "Replacement context observed",
+            IbusCheckState::Warn,
+            "a recent normal field used the opt-in IBus preedit for fields without reliable surrounding text (`ibus_preedit_without_surrounding`); replacement there does not rely on surrounding text, and actual insertion remains unverified",
+            None,
+        );
+    }
     if normal_fields.iter().any(|field| field.keys > 0) {
         let detail = if normal_fields
             .iter()
@@ -3432,6 +3448,34 @@ mod tests {
         let unknown = surrounding_text_check(Some(&no_field_activity));
         assert_eq!(unknown.state, IbusCheckState::Unknown);
         assert_eq!(unknown.problem_id, None);
+    }
+
+    /// WX-1230E-10: a normal field served by the opt-in preedit mode is
+    /// not reported as failing for its missing surrounding text.
+    #[test]
+    fn opt_in_preedit_without_surrounding_is_a_warning_not_a_failure() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.capabilities(Some(field), false);
+        telemetry.preedit_without_surrounding(Some(field), true);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let check = surrounding_text_check(Some(&reading));
+        assert_eq!(check.state, IbusCheckState::Warn, "{}", check.detail);
+        assert!(check.detail.contains("ibus_preedit_without_surrounding"));
+        telemetry.preedit_without_surrounding(Some(field), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Fail
+        );
     }
 
     #[test]
