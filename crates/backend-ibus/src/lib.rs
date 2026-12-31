@@ -628,7 +628,7 @@ impl IbusEngineAdapter {
         }
         if sensitive {
             // Never keep a sensitive field's text.
-            self.surrounding = None;
+            self.forget_surrounding();
         }
         if focus_changed || sensitive != self.engine.is_sensitive_focus() {
             self.engine.process(InputEvent::FocusChanged { sensitive });
@@ -639,7 +639,7 @@ impl IbusEngineAdapter {
     pub fn set_capabilities(&mut self, capabilities: u32) {
         self.client_capabilities = capabilities;
         if capabilities & IBUS_CAP_SURROUNDING_TEXT == 0 {
-            self.surrounding = None;
+            self.forget_surrounding();
         }
         self.note(|telemetry, field| {
             telemetry.capabilities(field, capabilities & IBUS_CAP_SURROUNDING_TEXT != 0)
@@ -677,7 +677,7 @@ impl IbusEngineAdapter {
     /// Forget the surrounding-text model; replacements are refused until the
     /// client reports its text again.
     pub fn clear_surrounding_text(&mut self) {
-        self.surrounding = None;
+        self.forget_surrounding();
     }
 
     /// Whether the client's reported text agrees that `delivered` sits
@@ -695,6 +695,9 @@ impl IbusEngineAdapter {
     fn record_emitted(&mut self, actions: &[IbusAction]) {
         if let Some(surrounding) = self.surrounding.as_mut() {
             if !actions.iter().all(|action| surrounding.apply(action)) {
+                // A preedit update the model cannot follow: the model goes,
+                // but the selection the client reported stays known (a key
+                // held as preedit does not reach the client).
                 self.surrounding = None;
             }
         }
@@ -921,7 +924,7 @@ impl IbusEngineAdapter {
         self.forget_held();
         self.output_retired = false;
         self.enabled = true;
-        self.surrounding = None;
+        self.forget_surrounding();
         self.field_text_seen = false;
         if let Some(telemetry) = &self.telemetry {
             self.field = Some(telemetry.focus_in(self.field));
@@ -952,7 +955,7 @@ impl IbusEngineAdapter {
         self.forget_held();
         self.note(|telemetry, field| telemetry.focus_out(field));
         self.enabled = false;
-        self.surrounding = None;
+        self.forget_surrounding();
         self.gnome_focus_binding = None;
         self.ibus_context_identity = None;
         self.engine.process(InputEvent::WindowChanged(None));
@@ -1015,7 +1018,7 @@ impl IbusEngineAdapter {
     pub fn reset(&mut self) {
         // As at focus-out, the client commits held commit-mode preedit.
         self.forget_held();
-        self.surrounding = None;
+        self.forget_surrounding();
         self.engine.process(InputEvent::Reset);
     }
 
@@ -1069,6 +1072,15 @@ impl IbusEngineAdapter {
             IbusAction::UpdatePreedit(String::new().into()),
             IbusAction::CommitText(held.into()),
         ]
+    }
+
+    /// Forget the surrounding model and the selection last reported with
+    /// it (a focus change, reset, lost capability or sensitive field): a
+    /// selection from another field or an older state never counts.
+    fn forget_surrounding(&mut self) {
+        self.surrounding = None;
+        self.selection_current = false;
+        self.reported_selection = false;
     }
 
     fn known_selection(&self) -> bool {
@@ -1323,7 +1335,7 @@ impl IbusEngineAdapter {
                     // A client that has only ever reported empty text (a
                     // terminal-like client) has not shown that it applies
                     // deletions, so nothing is assumed until it reports.
-                    self.surrounding = None;
+                    self.forget_surrounding();
                 }
             }
         }
@@ -3904,6 +3916,17 @@ replacement = "Thanks for reaching out."
         client.key(&mut adapter, xkeysym::key::BackSpace, 0);
         client.type_text(&mut adapter, ";chat");
         assert_eq!(client.sent, ";chat");
+        // A selection reported in the previous field never counts in the
+        // next one, nor after a reset.
+        for leave in [IbusEngineAdapter::focus_out, IbusEngineAdapter::reset] {
+            let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+            adapter.set_surrounding_text("selected", 0, 8);
+            leave(&mut adapter);
+            adapter.focus_in();
+            let mut client = Terminal::default();
+            client.type_text(&mut adapter, ";chat");
+            assert_eq!(client.sent, "Thanks for reaching out.");
+        }
         // A collapsed cursor still expands.
         let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
         adapter.set_surrounding_text("text", 4, 4);
