@@ -132,6 +132,43 @@ impl BrokerClient {
         Ok(())
     }
 
+    /// Send one request, finishing by `deadline` or failing with
+    /// [`IpcError::DeadlineExceeded`]: the total time is bounded, not each
+    /// write, so a broker that stops reading cannot hold the caller longer
+    /// (WX-1230F-08). A request cut short is an incomplete frame the broker
+    /// refuses. The socket's write timeout is left at the last value used.
+    pub fn send_request_until(
+        &mut self,
+        request: &ActionRequest,
+        deadline: Instant,
+    ) -> Result<(), IpcError> {
+        let mut frame = encode(request)?;
+        frame.push(b'\n');
+        let mut written = 0;
+        while written < frame.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(IpcError::DeadlineExceeded);
+            }
+            self.stream.set_write_timeout(Some(remaining))?;
+            match self.stream.write(&frame[written..]) {
+                Ok(0) => return Err(IpcError::ConnectionClosed),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(IpcError::DeadlineExceeded)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_io_timeout(&self, timeout: Duration) -> Result<(), IpcError> {
         self.stream.set_read_timeout(Some(timeout))?;
         self.stream.set_write_timeout(Some(timeout))?;
@@ -193,5 +230,35 @@ mod tests {
             error,
             IpcError::MessageTooLarge(_, MAX_MESSAGE_BYTES)
         ));
+    }
+
+    /// WX-1230F-08: a broker that accepts but never reads cannot hold a
+    /// sender past its deadline, even with a frame larger than the socket
+    /// buffer.
+    #[test]
+    fn a_send_to_a_broker_that_never_reads_ends_at_its_deadline() {
+        let (client_end, _broker_end) = UnixStream::pair().unwrap();
+        let reader = BufReader::new(client_end.try_clone().unwrap());
+        let mut client = BrokerClient {
+            stream: client_end,
+            reader,
+        };
+        let request = ActionRequest {
+            action_id: "a".into(),
+            timeout_ms: 60_000,
+            inherit_env: false,
+            env_vars: Vec::new(),
+            stdout_capture: false,
+            parameters: [("p".to_owned(), "x".repeat(MAX_MESSAGE_BYTES - 1024))]
+                .into_iter()
+                .collect(),
+        };
+        let started = Instant::now();
+        let result = client.send_request_until(&request, started + Duration::from_millis(200));
+        assert!(
+            matches!(result, Err(IpcError::DeadlineExceeded)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

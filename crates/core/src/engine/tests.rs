@@ -10179,3 +10179,82 @@ raw_capture_fallback_enabled = true
     focus(&mut engine, Some("org.kde.konsole"));
     assert!(engine.terminal_app_owns_focus());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_broker_that_stops_reading_cannot_hold_the_form_gate() {
+    // WX-1230F-08: the form's request is written under the start gate,
+    // which pause and input also take. A broker that accepts but never
+    // reads, sent a request larger than the socket buffer, holds that gate
+    // for at most the admission budget, not the command's timeout; the
+    // action fails, and a pause taken meanwhile is applied promptly.
+    use super::command_runtime::{run_broker_action, FormAuthorization, FORM_ADMISSION_BUDGET};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = crate::short_temp_dir().join(format!(
+        "wayexpand-form-wedged-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.join("broker.sock");
+    // Accepted by the kernel backlog, never read.
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let environment = FakeFormActionEnvironment::new(directory.clone(), &socket);
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":pods"
+        replacement = "x"
+        [expansion.command]
+        action = "list-pods"
+        timeout_ms = 5000
+        "#,
+    )
+    .unwrap();
+    let command = config.expansion[0].command.clone().unwrap();
+    let parameters = [("field:notes".to_owned(), "x".repeat(900 * 1024))]
+        .into_iter()
+        .collect();
+    let current = AtomicU64::new(7);
+    let gate = std::sync::Mutex::new(());
+    let started = Instant::now();
+    let (result, pause_wait) = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            run_broker_action(
+                "list-pods",
+                &command,
+                &parameters,
+                None,
+                false,
+                Some(&FormAuthorization {
+                    current: &current,
+                    expected: 7,
+                    gate: &gate,
+                }),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // A pause: take the gate and bump the epoch.
+        let waiting = Instant::now();
+        let guard = gate.lock().unwrap();
+        let pause_wait = waiting.elapsed();
+        current.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(guard);
+        (sender.join().unwrap(), pause_wait)
+    });
+    assert!(
+        pause_wait < FORM_ADMISSION_BUDGET + Duration::from_millis(500),
+        "the pause waited {pause_wait:?} for the form gate"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(result.is_err(), "a request the broker never read succeeded");
+    drop(environment);
+}

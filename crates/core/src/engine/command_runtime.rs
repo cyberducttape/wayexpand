@@ -101,6 +101,11 @@ pub(super) fn run_command_with_parameters(
 }
 
 /// The authorization a snippet form was opened under (WX-1230E-01).
+/// The longest a form's broker request may take to write while it holds
+/// the start gate, which pause and input also take (WX-1230F-08). Requests
+/// are at most 1 MiB and a broker that reads writes them in milliseconds.
+pub(super) const FORM_ADMISSION_BUDGET: Duration = Duration::from_millis(250);
+
 pub(super) struct FormAuthorization<'a> {
     pub(super) current: &'a AtomicU64,
     pub(super) expected: u64,
@@ -279,7 +284,7 @@ pub(super) fn run_broker_hotkey(
     .map(|_| ())
 }
 
-fn run_broker_action(
+pub(super) fn run_broker_action(
     action_id: &str,
     command: &CommandConfig,
     parameters: &std::collections::HashMap<String, String>,
@@ -341,22 +346,48 @@ fn run_broker_action(
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
-    let sent = {
-        let _admission = authorization
-            .map(|authorization| authorization.gate.lock().unwrap_or_else(|p| p.into_inner()));
-        if revoked() || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            for value in request.parameters.values_mut() {
-                value.zeroize();
+    let sent = match authorization {
+        None => client.send_request(&request),
+        Some(authorization) => {
+            // Admission is the whole request written while the gate is
+            // held, so a pause applied under the gate either precedes it
+            // (refused here) or follows a request already handed over.
+            // The gate also serializes pause and input, so the write is
+            // bounded by FORM_ADMISSION_BUDGET, never by the command's
+            // timeout: a broker that stops reading costs the reactor at
+            // most that, and the action fails instead (WX-1230F-08).
+            let _admission = authorization.gate.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            if revoked()
+                || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || now >= deadline
+            {
+                for value in request.parameters.values_mut() {
+                    value.zeroize();
+                }
+                return Err(if now >= deadline {
+                    CommandError::Timeout
+                } else {
+                    CommandError::StaleInput
+                });
             }
-            return Err(CommandError::StaleInput);
+            client.send_request_until(&request, deadline.min(now + FORM_ADMISSION_BUDGET))
         }
-        client.send_request(&request)
     };
     // Parameters are form values the user typed; wipe this copy too.
     for value in request.parameters.values_mut() {
         value.zeroize();
     }
     sent.map_err(|error| broker_command_error(BrokerOperation::SendRequest, error))?;
+    if authorization.is_some() {
+        // The response wait is outside the gate, on the command's deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            client
+                .set_io_timeout(remaining)
+                .map_err(|error| broker_command_error(BrokerOperation::SetIoTimeout, error))?;
+        }
+    }
     match client
         .recv_response_until(deadline, shutdown)
         .map_err(|error| broker_command_error(BrokerOperation::ReceiveResponse, error))?

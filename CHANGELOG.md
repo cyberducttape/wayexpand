@@ -11,7 +11,12 @@ All notable changes to WayExpand are documented here.
   the keyboard generation that a form's own window legitimately changes; the
   action is refused at the moment it would start and the result before any
   output. An action that had already started before the pause is not undone;
-  only its output is discarded (WX-1230E-01).
+  only its output is discarded (WX-1230E-01). The admission point is the
+  broker request written while the form gate is held, which pause and input
+  also take; that write is now bounded to 250 ms instead of the command's
+  timeout, so a broker that stops reading delays a pause by at most that and
+  the action fails (WX-1230F-08). A pause does not close a form dialog that
+  is already open; submitting it afterwards is refused.
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
