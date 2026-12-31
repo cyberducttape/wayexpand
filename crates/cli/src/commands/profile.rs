@@ -867,16 +867,11 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
 /// user, not a link (WX-1230F-04).
 fn recoverable_profile(root: &Path, name: &str) -> Result<()> {
     validate_profile_name(name)?;
-    let path = root.join(format!("{name}.toml"));
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata)
-            if metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() } =>
-        {
-            Ok(())
-        }
-        Ok(_) => bail!("profile {name} is not a regular file of this user; nothing was changed"),
-        Err(_) => bail!("profile {name} does not exist; nothing was changed"),
+    // The same member rule as switch (WX-1230F-04, -07).
+    if !profile_member_exists(&root.join(format!("{name}.toml")))? {
+        bail!("profile {name} does not exist; nothing was changed");
     }
+    Ok(())
 }
 
 fn library_digest(bytes: &[u8]) -> String {
@@ -1152,31 +1147,32 @@ fn fault_point(_name: &'static str) -> Result<()> {
 }
 
 /// Profile libraries are real files of this user directly in the secured
-/// profiles directory (WX-1230E-09). A link (to another library, perhaps
-/// outside it) or any other kind of file is refused, never read through or
+/// profiles directory (WX-1230E-09). A symbolic link (to another library,
+/// perhaps outside it) or any other kind of file is refused, never read through or
 /// written through: a checkpoint through a link would overwrite whatever it
 /// points at. `Ok(false)` when there is no such file yet.
 fn profile_member_exists(path: &Path) -> Result<bool> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(config_error(format!(
-                "could not inspect profile {}: {error}",
-                path.display()
-            )))
+    // One rule with the daemon and IBus loaders (WX-1230F-07).
+    match wayexpand_core::profile_member_identity(path) {
+        Ok(_) => Ok(true),
+        Err(wayexpand_core::ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(false)
         }
-    };
-    if metadata.file_type().is_symlink()
-        || !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(config_error(format!(
-            "profile {} must be a regular file of this user, not a link or another kind of file; replace it with a copy of the library it should hold",
+        Err(
+            wayexpand_core::ConfigError::NotRegular { .. }
+            | wayexpand_core::ConfigError::InsecureOwner { .. },
+        ) => Err(config_error(format!(
+            "profile {} must be a regular file of this user, not a symbolic link or another kind of file; replace it with a copy of the library it should hold",
             path.display()
-        )));
+        ))),
+        Err(error) => Err(config_error(format!(
+            "could not inspect profile {}: {}",
+            path.display(),
+            error.safe_summary()
+        ))),
     }
-    Ok(true)
 }
 
 /// Save the current library as `profile`'s checkpoint. Only a valid,

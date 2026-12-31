@@ -313,6 +313,25 @@ struct RetiredEngine {
 /// applied before validation (WX-1229C-05). A primary that cannot be loaded
 /// fails the build, so the profile's applications pause rather than run
 /// with settings the installation never chose.
+/// Run `load` on a profile library only while it is a regular file of this
+/// user that no link replaced during the read (WX-1230F-07); the primary
+/// library (`member` false) keeps its documented symlink support.
+fn load_profile_member<T>(
+    path: &Path,
+    member: bool,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !member {
+        return load();
+    }
+    let before = wayexpand_core::profile_member_identity(path)?;
+    let loaded = load()?;
+    if wayexpand_core::profile_member_identity(path)? != before {
+        anyhow::bail!("profile library changed while being read");
+    }
+    Ok(loaded)
+}
+
 fn build_config(
     path: &Path,
     inherit_from: Option<&Path>,
@@ -325,7 +344,10 @@ fn build_config(
         } else {
             0
         };
-        let loaded = load_for_mode(path, fleet, policy).and_then(|(mut config, stamp)| {
+        let loaded = load_profile_member(path, inherit_from.is_some(), || {
+            load_for_mode(path, fleet, policy)
+        })
+        .and_then(|(mut config, stamp)| {
             if let Some(primary) = inherit_from {
                 let (primary, _) = load_for_mode(primary, fleet, policy).map_err(|error| {
                     error.context("the primary library, whose installation settings the profile inherits, could not be loaded")

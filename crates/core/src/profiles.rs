@@ -482,6 +482,58 @@ impl ProfileAssignments {
     }
 }
 
+/// The identity (device, inode) of a profile library, which must be a
+/// regular file of this user opened without following a link
+/// (WX-1230E-09, WX-1230F-07). Profiles live in a private directory, and a
+/// symbolic link there (to a library elsewhere, perhaps another user's) is
+/// refused rather than read or written through. Hard links are not
+/// refused: they cannot point outside the file system's own permissions.
+/// `O_NONBLOCK` keeps a FIFO from blocking. Loaders compare the identity
+/// before and after reading, so a file swapped for a link in between is
+/// refused rather than read through.
+pub fn profile_member_identity(path: &Path) -> Result<(u64, u64), crate::ConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let descriptor = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| {
+        if error == rustix::io::Errno::LOOP {
+            crate::ConfigError::NotRegular {
+                path: path.display().to_string(),
+            }
+        } else {
+            crate::ConfigError::Read {
+                path: path.display().to_string(),
+                source: error.into(),
+            }
+        }
+    })?;
+    let metadata = std::fs::File::from(descriptor)
+        .metadata()
+        .map_err(|source| crate::ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if !metadata.file_type().is_file() {
+        return Err(crate::ConfigError::NotRegular {
+            path: path.display().to_string(),
+        });
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if metadata.uid() != uid {
+        return Err(crate::ConfigError::InsecureOwner {
+            path: path.display().to_string(),
+            uid: metadata.uid(),
+        });
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// The private directory holding profiles beside a primary library.
 pub fn profile_root(primary: &Path) -> PathBuf {
     primary
@@ -741,7 +793,7 @@ fn validate_profile_directory(path: &Path) -> Result<(), ProfileAssignmentsError
 
 #[cfg(test)]
 mod tests {
-    use super::InstallationSettings;
+    use super::{profile_member_identity, InstallationSettings};
 
     /// `profile switch` keeps the primary's installation settings: they
     /// replace the profile's in its text, a key the primary leaves unset is
@@ -1270,5 +1322,54 @@ mod tests {
         assert!(path.exists());
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_members_are_regular_files_never_followed_links() {
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-member-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("work.toml");
+        std::fs::write(&file, "").unwrap();
+        let identity = profile_member_identity(&file).unwrap();
+        assert_eq!(profile_member_identity(&file).unwrap(), identity);
+        let link = dir.join("linked.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            profile_member_identity(&link),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        let dangling = dir.join("dangling.toml");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        assert!(profile_member_identity(&dangling).is_err());
+        assert!(matches!(
+            profile_member_identity(&dir),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        let fifo = dir.join("fifo.toml");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile_member_identity(&fifo),
+            Err(crate::ConfigError::NotRegular { .. })
+        ));
+        // A hard link is the same file: allowed, with the same identity.
+        let hard = dir.join("hard.toml");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert_eq!(profile_member_identity(&hard).unwrap(), identity);
+        assert!(profile_member_identity(&dir.join("absent.toml")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

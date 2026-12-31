@@ -11,7 +11,11 @@ All notable changes to WayExpand are documented here.
   refuse a link without touching its target, and `profile list` shows such
   a profile as invalid. The GUI now shows the warnings a successful profile
   command reports (for example a reload the daemon did not confirm) instead
-  of a plain success (WX-1230E-09).
+  of a plain success (WX-1230E-09). The daemon and the IBus engine apply the
+  same rule when they load a profile: a profile replaced by a symbolic link
+  (or swapped for one while it is read) is refused and its applications
+  pause, where it was previously served through the link. Hard links are
+  not refused (WX-1230F-07).
 - Fix: a profile switch interrupted between replacing the primary library and
   updating `profiles/active` (a crash or power loss) left the marker naming
   the old profile while the library was the new one; the next switch then
