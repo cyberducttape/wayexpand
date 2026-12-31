@@ -104,8 +104,11 @@ cat >"$work/session.sh" <<'EOF'
 set -eu
 socket="$XDG_RUNTIME_DIR/ibus.sock"
 decoy_socket="$XDG_RUNTIME_DIR/decoy-ibus.sock"
-# The decoy: a live ibus-daemon at the address the engine inherits.
-ibus-daemon --single --panel=disable --emoji-extension=disable --config=disable \
+# The decoy: a live ibus-daemon at the address the engine inherits. Its
+# own XDG_CONFIG_HOME keeps it from overwriting the address file in
+# ibus/bus that IBus's other engines (the layout engines) follow.
+mkdir -p "$E2E_WORK/decoy-config"
+XDG_CONFIG_HOME="$E2E_WORK/decoy-config" ibus-daemon --single --panel=disable --emoji-extension=disable --config=disable \
     --cache=none --address="unix:path=$decoy_socket" >"$E2E_WORK/ibus-decoy.log" 2>&1 &
 decoy_pid=$!
 # Every exit path, including the early failures below, stops the decoy.
