@@ -892,20 +892,16 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
     journal_primary(config_path).is_ok_and(|primary| primary == journal.primary)
 }
 
-/// Whether the library a record names is gone (deleted or moved): no
-/// command can settle that record against it any more.
-fn journal_library_is_gone(journal: &SwitchJournal) -> bool {
-    std::fs::symlink_metadata(&journal.primary)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// The refusal for a record of a library that no longer exists, with the
-/// deliberate way out.
-fn gone_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
-    config_error(format!(
-        "an interrupted profile switch of a library that no longer exists ({}) is pending in this profiles directory; if you are sure which profile the current library belongs to, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
-        journal.primary
-    ))
+/// Whether a command for the library at `config_path` settles `journal`:
+/// the record's own library, or any library once the record's is gone
+/// (deleted, or moved with its directory). No command could settle it
+/// otherwise. Settling is decided by the library's content (exactly one
+/// side of the switch, or the user names the owner with the usual
+/// checks), never by its path.
+fn journal_applies(journal: &SwitchJournal, config_path: &Path) -> bool {
+    journal_is_for(journal, config_path)
+        || std::fs::symlink_metadata(&journal.primary)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A profile a marker may name after recovery: a regular file of this
@@ -1092,10 +1088,7 @@ fn settle_interrupted_switch(
     let Some(journal) = read_switch_journal(root)? else {
         return Ok(None);
     };
-    if !journal_is_for(&journal, config_path) {
-        if journal_library_is_gone(&journal) {
-            return Err(gone_library_refusal(&journal));
-        }
+    if !journal_applies(&journal, config_path) {
         bail!(
             "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
             journal.primary
@@ -1176,25 +1169,8 @@ fn recover_switch_command(
     // the library as that profile, which overwrites nothing.
     let mut restore = None;
     match read_switch_journal(root) {
-        // The record's library is gone, so nothing can settle it: only a
-        // deliberate choice discards it, as for an unreadable record. One
-        // of a library that still exists is settled by that library.
-        Ok(Some(journal))
-            if !journal_is_for(&journal, config_path) && journal_library_is_gone(&journal) =>
-        {
-            if !discard_unreadable_record {
-                return Err(gone_library_refusal(&journal));
-            }
-            if let Some(chosen) = chosen {
-                recoverable_profile(root, chosen)?;
-            }
-            eprintln!(
-                "warning: discarding the profile switch record of a library that no longer exists ({})",
-                journal.primary
-            );
-        }
         Ok(Some(journal)) => {
-            if !journal_is_for(&journal, config_path) {
+            if !journal_applies(&journal, config_path) {
                 bail!(
                     "the pending profile switch belongs to another library ({}); run `wayexpand profile recover` with that library. Nothing was changed",
                     journal.primary
@@ -2045,30 +2021,39 @@ mod profile_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A record whose library was deleted or moved cannot be settled by
-    /// any command: it is refused with the way out, and only an explicit
-    /// discard drops it.
+    /// A record whose library was moved or deleted is settled by the
+    /// library a command runs with, by content and with the usual owner
+    /// checks: a moved library finishes its own switch; an unrelated one
+    /// is refused until the user names the owner.
     #[test]
-    fn a_record_of_a_library_that_no_longer_exists_can_be_discarded() {
+    fn a_record_of_a_library_that_no_longer_exists_is_settled_by_content() {
+        // Moved: its content is the switch's new side, so it finishes.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        let moved = dir.join("moved.toml");
+        std::fs::rename(&config, &moved).unwrap();
+        run_profile(&moved, &["switch", "home"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert!(std::fs::read_to_string(&moved)
+            .unwrap()
+            .contains(";home-edited"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Deleted: the other library matches neither side, so the owner
+        // checks of recovery apply; no free discard is offered.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         let other = dir.join("other.toml");
         private_write(&other, &snippet(";other"));
         interrupt_switch(&other, "work", "after-primary");
-        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_file(&other).unwrap();
         let error = run_profile(&config, &["switch", "work"]).unwrap_err();
-        let text = format!("{error:#}");
-        assert!(text.contains("no longer exists"), "{text}");
-        assert!(text.contains("--discard-unreadable-record"), "{text}");
-        assert!(run_profile(&config, &["recover", "home"]).is_err());
+        assert!(format!("{error:#}").contains("cannot be told"), "{error:#}");
+        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
-        run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap();
+        run_profile(&config, &["recover", "home"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
-        assert_eq!(
-            std::fs::read_to_string(root.join("active")).unwrap(),
-            "home"
-        );
         run_profile(&config, &["switch", "work"]).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
