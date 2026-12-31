@@ -1143,6 +1143,13 @@ fn fault_point(_name: &'static str) -> Result<()> {
     if PROFILE_FAULT.with(|fault| *fault.borrow() == Some(_name)) {
         bail!("simulated interruption at {_name}");
     }
+    // A real crash for the integration tests: debug builds only, so a
+    // release build never honours it. abort() runs no destructor and no
+    // rollback, as a power loss or SIGKILL would.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WAYEXPAND_TEST_PROFILE_CRASH").is_some_and(|point| point == _name) {
+        std::process::abort();
+    }
     Ok(())
 }
 
