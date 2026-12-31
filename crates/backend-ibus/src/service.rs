@@ -1763,13 +1763,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let inherited = env::var("IBUS_ADDRESS").ok();
     if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
         if launcher != inherited {
+            // Bus addresses are private; the reason is enough.
             warn!(
-                launcher = launcher.as_str(),
-                inherited = inherited.as_str(),
                 "IBUS_ADDRESS names another ibus-daemon than the one that launched this engine; connecting to the launcher"
             );
         }
     }
+    let connecting_to_launcher = launcher.is_some();
     let builder = match launcher.or(inherited) {
         Some(address) => Builder::address(address.as_str())?,
         None => Builder::ibus()?,
@@ -1788,18 +1788,18 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let ibus_daemon_pid = zbus::block_on(connection.inner().peer_creds())
         .ok()
         .and_then(|credentials| credentials.process_id());
-    telemetry.set_ibus_connection(ibus_daemon_pid, Some(std::os::unix::process::parent_id()));
+    let launcher_pid = std::os::unix::process::parent_id();
+    if connecting_to_launcher && ibus_daemon_pid.is_some_and(|pid| pid != launcher_pid) {
+        // The launcher's own socket led to another process: record it, the
+        // status and `wayexpand ibus status` show both PIDs.
+        warn!("the launcher's IBus socket is served by another process than the launcher");
+    }
+    telemetry.set_ibus_connection(ibus_daemon_pid, Some(launcher_pid));
     connection.request_name(BUS_NAME)?;
     watch_ibus_connection(&connection);
     Ok(())
 }
 
-/// Block until this engine should exit: its IBus connection is gone, or
-/// another WayExpand engine owns the engine name. A restarted ibus-daemon
-/// launches a fresh engine, so an engine that outlives its daemon serves
-/// nothing; it used to stay parked forever, one more stale process per IBus
-/// restart. A single failed check can be a busy daemon, so the connection
-/// is treated as gone only after several in a row.
 /// The bus of the ibus-daemon that launched this engine, read from that
 /// daemon's own listening socket (WX-1230-06), so neither an inherited
 /// IBUS_ADDRESS nor the address file (both of which can name another
@@ -1827,6 +1827,21 @@ fn launcher_ibus_address() -> Option<String> {
     listening_address(&std::fs::read_to_string("/proc/net/unix").ok()?, &inodes)
 }
 
+/// A D-Bus address value: bytes other than `-0-9A-Za-z_/.*` are
+/// percent-encoded, as the D-Bus specification requires.
+fn dbus_address_escape(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_/.*".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02x}")
+            }
+        })
+        .collect()
+}
+
 /// The D-Bus address of the one listening Unix socket among `inodes` in a
 /// `/proc/net/unix` table.
 fn listening_address(table: &str, inodes: &HashSet<String>) -> Option<String> {
@@ -1840,14 +1855,20 @@ fn listening_address(table: &str, inodes: &HashSet<String>) -> Option<String> {
         }
         let path = fields.get(7..).filter(|rest| !rest.is_empty())?.join(" ");
         Some(match path.strip_prefix('@') {
-            Some(name) => format!("unix:abstract={name}"),
-            None => format!("unix:path={path}"),
+            Some(name) => format!("unix:abstract={}", dbus_address_escape(name)),
+            None => format!("unix:path={}", dbus_address_escape(&path)),
         })
     });
     let address = found.next()?;
     found.next().is_none().then_some(address)
 }
 
+/// Block until this engine should exit: its IBus connection is gone, or
+/// another WayExpand engine owns the engine name. A restarted ibus-daemon
+/// launches a fresh engine, so an engine that outlives its daemon serves
+/// nothing; it used to stay parked forever, one more stale process per IBus
+/// restart. A single failed check can be a busy daemon, so the connection
+/// is treated as gone only after several in a row.
 fn watch_ibus_connection(connection: &Connection) {
     const CHECK_INTERVAL: Duration = Duration::from_secs(5);
     const FAILURES_BEFORE_EXIT: u32 = 3;
@@ -2965,11 +2986,17 @@ replacement = "signature"
         );
         assert_eq!(
             listening_address(table, &set(&["104"])).as_deref(),
-            Some("unix:path=/run/user/1/with space")
+            Some("unix:path=/run/user/1/with%20space")
         );
         assert_eq!(listening_address(table, &set(&["102"])), None);
         assert_eq!(listening_address(table, &set(&["999"])), None);
         assert_eq!(listening_address(table, &set(&["101", "103"])), None);
+        // Address syntax characters in a path never end the value early.
+        assert_eq!(dbus_address_escape("/a,b=c;d%e"), "/a%2cb%3dc%3bd%25e");
+        assert_eq!(
+            dbus_address_escape("/tmp/dbus-AZaz09_.*"),
+            "/tmp/dbus-AZaz09_.*"
+        );
     }
 
     /// WX-1229-02: each IBus context serves its focused application's

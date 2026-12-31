@@ -83,7 +83,12 @@ trigger = ";lyr"
 replacement = "layered"
 EOF
 chmod 0600 "$work/config/wayexpand/snippets.d/layer.toml"
-sed "s|<exec>wayexpand-ibus</exec>|<exec>$bin_dir/wayexpand-ibus</exec>|" \
+# WX-1230-06: the engine inherits an IBUS_ADDRESS that names another
+# (here: no) daemon, as when GNOME Shell started a second ibus-daemon; it
+# must still join the ibus-daemon that launched it. `env` replaces itself,
+# so that daemon stays the engine's parent; IBus does not search PATH.
+env_path=$(command -v env)
+sed "s|<exec>wayexpand-ibus</exec>|<exec>$env_path IBUS_ADDRESS=unix:path=$work/runtime/decoy-ibus.sock $bin_dir/wayexpand-ibus</exec>|" \
     "$project_dir/desktop/wayexpand-ibus.xml" >"$work/component/wayexpand.xml"
 # IBus's own keyboard-layout engines, to switch input sources mid-trigger.
 engine_switch=
