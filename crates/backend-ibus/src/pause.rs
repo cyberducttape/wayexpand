@@ -174,6 +174,10 @@ fn engine_route(environ: &[u8], ours: Option<&RouteIdentity>) -> EngineRoute {
         };
     };
     match ours {
+        // This client's own route cannot be resolved (a relative socket):
+        // any engine that selects a route may read the same pause state,
+        // so it counts as this route, never as unrelated.
+        None => EngineRoute::This,
         Some(ours) if theirs.pause_state == ours.pause_state => EngineRoute::This,
         // Unrelated only when both status directories are known and
         // differ: one that cannot be resolved may be this session's, and an
@@ -989,6 +993,12 @@ mod tests {
             ),
             Unrelated
         );
+        // This client's route unresolvable: an engine with a route counts.
+        assert_eq!(
+            engine_route(&environ(&[("XDG_RUNTIME_DIR", r.clone())]), None),
+            This
+        );
+        assert_eq!(engine_route(b"HOME=/home/u\0", None), Unrelated);
         // A relative socket cannot be resolved from here: it may be ours.
         assert_eq!(
             engine_route(
