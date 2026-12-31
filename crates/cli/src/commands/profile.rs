@@ -847,23 +847,19 @@ fn active_state(
             current.source(),
         )
     });
-    let Err(error) = current_library else {
+    let Err(_) = current_library else {
         return "valid".into();
     };
-    // Judged like the other profiles: a failure the layers have without
-    // the primary's snippets (two packs defining one trigger, a broken
-    // layer) is not this profile's, and a switch would not fix it.
-    let mut without_snippets = current.config.clone();
-    without_snippets.expansion.clear();
-    let baseline = wayexpand_core::EffectiveLibrary::with_primary(
-        config_path,
-        &policy,
-        without_snippets,
-        current.source(),
-    );
-    match baseline {
-        Err(baseline) if baseline.to_string() == error.to_string() => "valid".into(),
-        _ => "invalid: conflicts with the other snippet layers".into(),
+    // Whether the layers fail on their own: merged under an empty primary
+    // (no snippets, hotkeys or settings of this profile). If they do, this
+    // profile cannot be judged, never "valid"; if not, it is the cause.
+    let empty = match Config::parse("") {
+        Ok(empty) => empty,
+        Err(_) => return "unknown: the other snippet layers could not be checked".into(),
+    };
+    match wayexpand_core::EffectiveLibrary::with_primary(config_path, &policy, empty, "") {
+        Ok(_) => "invalid: conflicts with the other snippet layers".into(),
+        Err(_) => "unknown: the other snippet layers do not load on their own".into(),
     }
 }
 

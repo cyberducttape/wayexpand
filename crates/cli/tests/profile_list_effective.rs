@@ -151,8 +151,8 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         listed.contains("* fine [invalid: conflicts with the other snippet layers]"),
         "{listed}"
     );
-    // Two packs defining one trigger fail without any profile: that is not
-    // the active profile's conflict, as it is no other profile's.
+    // Two packs defining one trigger fail without any profile: the active
+    // profile cannot be judged then (never valid, nor blamed).
     private_file(
         &primary,
         "[[expansion]]\ntrigger = \";fine\"\nreplacement = \"Fine\"\n",
@@ -170,6 +170,9 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     );
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    assert!(listed.contains("* fine [valid]"), "{listed}");
+    assert!(
+        listed.contains("* fine [unknown: the other snippet layers do not load on their own]"),
+        "{listed}"
+    );
     fs::remove_dir_all(&home).unwrap();
 }
