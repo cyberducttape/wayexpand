@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a profile switch interrupted between replacing the primary library and
+  updating `profiles/active` (a crash or power loss) left the marker naming
+  the old profile while the library was the new one; the next switch then
+  checkpointed the new library over the old profile, destroying its only
+  copy. A switch now records its intent durably first, and the next profile
+  change finishes or undoes it from the library's content; if the library
+  was edited since, nothing is written until `wayexpand profile recover
+  <name>` says which profile it belongs to (WX-1230E-03).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
