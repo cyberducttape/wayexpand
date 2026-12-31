@@ -19,12 +19,15 @@ All notable changes to WayExpand are documented here.
   library the live profile belonged to was inferred from its name alone: a
   second library (`--config other.toml`) beside the first checkpointed its
   own snippets over the first's active profile. The profiles directory now
-  records its owner library in `profiles/active`; another library never
-  changes those profiles, the active profile or the assignments, and the
-  service never serves them for it. `wayexpand profile claim` hands the
-  profiles to a library only when their owner is gone (moved, or with
-  `--no-active` deleted). An older directory's name-only marker is taken by
-  its default library only (WX-1231G-01).
+  records its owner library's file name in `profiles/active`; another
+  library never changes those profiles, the active profile or the
+  assignments, and the service serves it alone, without profiles. An
+  unbound directory (an older release's name-only marker) is bound only by
+  a library alone in its directory; beside another snippet library it is
+  refused and the service pauses matching in assigned applications.
+  `wayexpand profile claim` hands the profiles to a library only when their
+  owner is gone, keeping the active profile only when the library holds
+  exactly its saved content (WX-1231G-01).
 - Fix: a switch with no active profile replaced the library, its only copy,
   without saving it. It is now saved first as a profile `unsaved-<time>`
   (WX-1231G-02).
