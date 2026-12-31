@@ -194,14 +194,26 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     ));
                 }
             }
-            if let Some(Err(error)) = &layers.current {
+            if let Some(Err(wayexpand_core::EffectiveLibraryError::Unstable)) = &layers.current {
+                // Transient: nothing to switch away from.
+                println!(
+                    "note: the snippet layers changed while they were read; run `wayexpand profile list` again"
+                );
+            } else if let Some(Err(error)) = &layers.current {
                 let remedy = if layers.would_load.is_empty() {
                     "no profile listed as valid would load with them either".to_owned()
                 } else {
                     layers.would_load.sort();
                     format!(
-                        "of the profiles listed as valid, a switch to {} would load",
-                        layers.would_load.join(", ")
+                        "of the profiles listed as valid, a switch to {} would load{}",
+                        layers.would_load.join(", "),
+                        if active.is_none() {
+                            // With no profile active a switch replaces the
+                            // library without saving it anywhere.
+                            " (no profile is active: save the current library first with `wayexpand profile create <name>`)"
+                        } else {
+                            ""
+                        }
                     )
                 };
                 println!(

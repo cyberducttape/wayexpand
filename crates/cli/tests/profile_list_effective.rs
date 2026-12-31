@@ -162,6 +162,18 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         listed.contains("of the profiles listed as valid, a switch to calm would load"),
         "{listed}"
     );
+    // With no profile active a switch would not save the library first.
+    let marker = profiles.join("active");
+    let active_name = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let listed = run(&["profile", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.contains("no profile is active: save the current library first"),
+        "{listed}"
+    );
+    fs::write(&marker, active_name).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
     // Two packs defining one trigger: every profile alike, with the note.
     private_file(
         &primary,
