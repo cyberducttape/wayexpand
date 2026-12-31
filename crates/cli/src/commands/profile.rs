@@ -1290,12 +1290,17 @@ fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
     validate_profile_name(profile)?;
     let target = root.join(format!("{profile}.toml"));
     profile_member_exists(&target)?;
-    Config::save_atomic_text(target, source).map_err(|error| {
+    Config::parse(source).map_err(|error| {
         config_error(format!(
             "could not checkpoint active profile: {}",
             error.safe_summary()
         ))
-    })
+    })?;
+    // Not `Config::save_atomic_text`, which resolves links (the primary may
+    // be one): a private file renamed onto the profile's own name replaces
+    // a link swapped in after the check above instead of writing through it
+    // (WX-1230F-07). Called under the profiles lock.
+    write_private_file(&target, source.as_bytes(), "profile checkpoint")
 }
 
 /// What the `profiles/active` marker names.
@@ -1978,6 +1983,27 @@ mod profile_tests {
         assert!(run_profile(&config, &["list"]).is_ok());
         run_profile(&config, &["recover", "none", "--discard-unreadable-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WX-1230F-07: the checkpoint write itself never writes through a link
+    /// swapped in after the member check: it replaces the link.
+    #[test]
+    fn a_checkpoint_replaces_a_link_rather_than_writing_through_it() {
+        let dir = temp_dir();
+        let victim = dir.join("victim.toml");
+        private_write(&victim, &snippet(";victim"));
+        let target = dir.join("work.toml");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_private_file(&target, snippet(";checkpoint").as_bytes(), "test").unwrap();
+        assert!(std::fs::read_to_string(&victim)
+            .unwrap()
+            .contains(";victim"));
+        let metadata = std::fs::symlink_metadata(&target).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains(";checkpoint"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
