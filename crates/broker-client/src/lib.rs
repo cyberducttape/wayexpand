@@ -185,6 +185,9 @@ fn write_frame<W: Write>(
 pub struct BrokerClient {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
+    /// The write budget of [`Self::send_request`]: the socket default, or
+    /// what [`Self::set_io_timeout`] set.
+    write_timeout: Duration,
 }
 
 impl BrokerClient {
@@ -193,11 +196,16 @@ impl BrokerClient {
         stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
         let reader = BufReader::new(stream.try_clone()?);
-        Ok(Self { stream, reader })
+        Ok(Self {
+            stream,
+            reader,
+            write_timeout: SOCKET_WRITE_TIMEOUT,
+        })
     }
 
     pub fn send_request(&mut self, request: &ActionRequest) -> Result<(), IpcError> {
-        self.send_request_until(request, Instant::now() + SOCKET_WRITE_TIMEOUT)
+        // The caller's I/O timeout bounds the whole request.
+        self.send_request_until(request, Instant::now() + self.write_timeout)
     }
 
     /// Send one request, finishing by `deadline` or failing with
@@ -230,9 +238,10 @@ impl BrokerClient {
         })
     }
 
-    pub fn set_io_timeout(&self, timeout: Duration) -> Result<(), IpcError> {
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), IpcError> {
         self.stream.set_read_timeout(Some(timeout))?;
         self.stream.set_write_timeout(Some(timeout))?;
+        self.write_timeout = timeout;
         Ok(())
     }
 
@@ -281,6 +290,43 @@ impl BrokerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `send_request` is bounded by the caller's I/O timeout, not a fixed
+    /// budget: a broker that stops reading costs that, then a timeout.
+    #[test]
+    fn send_request_follows_the_io_timeout() {
+        let directory = std::env::temp_dir().join(format!(
+            "wx-broker-client-timeout-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut client = BrokerClient::connect(&path).unwrap();
+        let (_held, _) = listener.accept().unwrap();
+        client.set_io_timeout(Duration::from_millis(200)).unwrap();
+        let request = ActionRequest {
+            action_id: "act".into(),
+            timeout_ms: 1000,
+            inherit_env: false,
+            env_vars: Vec::new(),
+            stdout_capture: false,
+            // Larger than any socket buffer, and never read.
+            parameters: [("big".to_owned(), "x".repeat(900 * 1024))].into(),
+        };
+        let started = Instant::now();
+        assert!(matches!(
+            client.send_request(&request),
+            Err(IpcError::DeadlineExceeded)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     /// WX-1231G-08: wherever a request is cut short (the broker stops
     /// reading, the deadline passes), what reached the broker is never a
@@ -369,6 +415,7 @@ mod tests {
         let mut client = BrokerClient {
             stream: client_end,
             reader,
+            write_timeout: SOCKET_WRITE_TIMEOUT,
         };
         let request = ActionRequest {
             action_id: "a".into(),
@@ -396,6 +443,7 @@ mod tests {
         let mut client = BrokerClient {
             stream: client_end,
             reader,
+            write_timeout: SOCKET_WRITE_TIMEOUT,
         };
         let request = ActionRequest {
             action_id: "a".into(),
