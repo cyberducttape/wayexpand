@@ -913,6 +913,8 @@ impl GuiApp {
                 | P::IbusInputNotObserved
                 | P::FieldTextMismatch
                 | P::FieldPolicyRefusal
+                | P::MultilineConsentRequired
+                | P::SnippetUnsupportedInPreedit
                 | P::IbusFieldTypeUnknown
                 | P::TriggerNotMatched
                 | P::TriggerMatchUnknown

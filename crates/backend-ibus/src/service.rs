@@ -52,6 +52,10 @@ pub enum IbusServiceError {
     Policy(String),
     #[error("could not load snippet layers: {0}")]
     Fleet(String),
+    /// The bus reached is served by another process than the ibus-daemon
+    /// that launched this engine (WX-1230F-09).
+    #[error("the IBus bus this engine reached (process {peer}) is not the ibus-daemon that launched it (process {launcher}); another ibus-daemon is running in this session. Run `wayexpand ibus restart`, or end the extra ibus-daemon")]
+    WrongIbusDaemon { peer: u32, launcher: u32 },
 }
 
 impl From<wayexpand_core::ConfigError> for IbusServiceError {
@@ -120,7 +124,24 @@ fn spawn_expansion_pause_watcher(
     pause: Arc<super::profiles::UserPause>,
     telemetry: Arc<IbusTelemetry>,
 ) -> Result<(), IbusServiceError> {
-    let path = wayexpand_core::expansion_pause_path();
+    spawn_expansion_pause_watcher_at(wayexpand_core::expansion_pause_path(), pause, telemetry)
+}
+
+fn spawn_expansion_pause_watcher_at(
+    path: Option<std::path::PathBuf>,
+    pause: Arc<super::profiles::UserPause>,
+    telemetry: Arc<IbusTelemetry>,
+) -> Result<(), IbusServiceError> {
+    if path.is_none() {
+        // Neither WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR: no pause state to
+        // follow, so `wayexpand pause` could never reach this engine, and
+        // no scan could tell which route it serves. It stays paused rather
+        // than expand uncontrolled (WX-1231G-07).
+        tracing::error!("neither WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR is set, so this engine cannot follow `wayexpand pause`; it stays paused. Start ibus-daemon from the desktop session (which sets XDG_RUNTIME_DIR) to expand");
+        pause.set(true);
+        telemetry.set_expansion_paused(true, None);
+        return Ok(());
+    }
     let read = move || {
         path.as_deref().map_or(
             wayexpand_core::ExpansionPauseReading::Absent,
@@ -990,6 +1011,7 @@ fn run_completion_pump(
 ) {
     let mut next_cache_maintenance = Instant::now() + Duration::from_millis(250);
     let mut deferred: Vec<OwnedObjectPath> = Vec::new();
+    let mut deferred_since: HashMap<OwnedObjectPath, Instant> = HashMap::new();
     loop {
         let mut wait = next_cache_maintenance.saturating_duration_since(Instant::now());
         if !deferred.is_empty() {
@@ -1007,8 +1029,33 @@ fn run_completion_pump(
             }
         }
         for path in retry {
-            if dispatch_completion(&path, &instances, &connection) == CompletionDispatch::Deferred {
-                deferred.push(path);
+            let form_wait_expired = deferred_since
+                .get(&path)
+                .is_some_and(|started| started.elapsed() >= FORM_SURROUNDING_WAIT);
+            match dispatch_completion_after_form_wait(
+                &path,
+                &instances,
+                &connection,
+                !form_wait_expired,
+            ) {
+                CompletionDispatch::AwaitingFormContext => {
+                    deferred_since
+                        .entry(path.clone())
+                        .or_insert_with(Instant::now);
+                    deferred.push(path);
+                }
+                // A busy slot, a profile publication or a key's output in
+                // flight never starts a form's wait (WX-1230E-06). Once it
+                // has started, the wait is a bounded wall-clock total
+                // (FORM_SURROUNDING_WAIT) that later busy periods also
+                // count against (WX-1230F-10).
+                CompletionDispatch::Deferred => deferred.push(path),
+                // Parked: retried on the next wakeup for this path, never
+                // polled while the user fills the form in.
+                CompletionDispatch::AwaitingFormResult => {}
+                CompletionDispatch::Done => {
+                    deferred_since.remove(&path);
+                }
             }
         }
         // Maintenance runs on its own cadence after any queued completion
@@ -1027,12 +1074,29 @@ fn run_completion_pump(
 enum CompletionDispatch {
     Done,
     Deferred,
+    /// Deferred because a form result waits for its context to return
+    /// with fresh surrounding text; only this starts the form wait.
+    AwaitingFormContext,
+    /// A form is still being filled in: park the path without polling.
+    /// The form worker's completion notifier wakes it when the result
+    /// arrives (as does any later completion on the path).
+    AwaitingFormResult,
 }
 
+#[cfg(test)]
 fn dispatch_completion(
     path: &OwnedObjectPath,
     instances: &Instances,
     connection: &Arc<Mutex<Option<Connection>>>,
+) -> CompletionDispatch {
+    dispatch_completion_after_form_wait(path, instances, connection, false)
+}
+
+fn dispatch_completion_after_form_wait(
+    path: &OwnedObjectPath,
+    instances: &Instances,
+    connection: &Arc<Mutex<Option<Connection>>>,
+    defer_form_without_surrounding: bool,
 ) -> CompletionDispatch {
     let instance = match instances.lock() {
         Ok(instances) => instances.get(path).map(|instance| {
@@ -1073,6 +1137,22 @@ fn dispatch_completion(
     if !profiles.adapter_is_current(&adapter) {
         return CompletionDispatch::Deferred;
     }
+    // A form result may be ready at the same moment its window closes. Focus
+    // has returned, but the application has not yet answered IBus'
+    // RequireSurroundingText request. Keep the completion in the engine's
+    // queue for a bounded retry window; once text arrives the ordinary
+    // trigger check below remains authoritative. If text never arrives, the
+    // timeout path drains and safely refuses the result.
+    if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
+        // Only the form's own result starts its bounded wait; another
+        // completion while the user is still filling the form in is parked
+        // without using that time up (it is drained with the form's).
+        return if adapter.form_result_ready() {
+            CompletionDispatch::AwaitingFormContext
+        } else {
+            CompletionDispatch::AwaitingFormResult
+        };
+    }
     // The authorization point (WX-1230-04): a pause that changed after
     // `apply` makes the engine refuse these results here; one changed
     // later waits for this admission before it is acknowledged.
@@ -1110,6 +1190,7 @@ const MAX_BUSY_ADMISSIONS: u32 = 1000;
 
 /// Retry interval for completions deferred behind a key's output.
 const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
+const FORM_SURROUNDING_WAIT: Duration = Duration::from_secs(2);
 
 fn run_context_reaper(
     instances: Instances,
@@ -1871,11 +1952,31 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     // IBus engines must connect to IBus' private bus, not the ordinary
-    // desktop session bus. The daemon supplies IBUS_ADDRESS when launching
-    // an engine; the command fallback also supports manual startup.
-    let builder = match env::var("IBUS_ADDRESS") {
-        Ok(address) => Builder::address(address.as_str())?,
-        Err(_) => Builder::ibus()?,
+    // desktop session bus. First choice is the bus of the ibus-daemon that
+    // launched this engine: it issued CreateEngine and forwards the input
+    // method's keys only to its own engine. An inherited IBUS_ADDRESS can
+    // name another daemon: GNOME Shell 46 started a second ibus-daemon
+    // ("-r --xim") in the same second as the first, the first launched
+    // the engine with the second's address, and the engine joined a daemon
+    // the Shell's input method never talks to (WX-1230-06). Then
+    // IBUS_ADDRESS, then the address file (manual startup).
+    // Captured once: whether this engine was launched by an ibus-daemon,
+    // and that daemon's bus when it can be read.
+    let launched_by_ibus = parent_is_ibus_daemon();
+    let launcher = launched_by_ibus.then(launcher_ibus_address).flatten();
+    let inherited = env::var("IBUS_ADDRESS").ok();
+    if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
+        if launcher.address().to_string() != *inherited {
+            // Bus addresses are private; the reason is enough.
+            warn!(
+                "IBUS_ADDRESS names another ibus-daemon than the one that launched this engine; connecting to the launcher"
+            );
+        }
+    }
+    let builder = match (launcher, inherited) {
+        (Some(launcher), _) => Builder::address(launcher.address())?,
+        (None, Some(address)) => Builder::address(address.as_str())?,
+        (None, None) => Builder::ibus()?,
     };
     // Publish the factory connection before acquiring the well-known name.
     // IBus treats name ownership as the readiness signal and can call
@@ -1891,10 +1992,123 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let ibus_daemon_pid = zbus::block_on(connection.inner().peer_creds())
         .ok()
         .and_then(|credentials| credentials.process_id());
-    telemetry.set_ibus_connection(ibus_daemon_pid, Some(std::os::unix::process::parent_id()));
+    let launcher_pid = std::os::unix::process::parent_id();
+    telemetry.set_ibus_connection(ibus_daemon_pid, Some(launcher_pid));
+    // WX-1230F-09: a bus known to be served by another process than the
+    // ibus-daemon that launched this engine is never served: that daemon
+    // issued CreateEngine and forwards keys only to its own engine, so an
+    // engine on another daemon's bus would claim readiness and expand
+    // nothing. The factory is withdrawn and the name never requested. A
+    // peer that cannot be identified (restricted /proc, no credentials)
+    // or an engine started by hand keeps the previous behaviour.
+    if let Some(peer) = ibus_daemon_pid.filter(|pid| launched_by_ibus && *pid != launcher_pid) {
+        *connection_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        return Err(IbusServiceError::WrongIbusDaemon {
+            peer,
+            launcher: launcher_pid,
+        });
+    }
+    if launched_by_ibus && ibus_daemon_pid.is_none() {
+        warn!("the IBus bus's process could not be identified; assuming it is the ibus-daemon that launched this engine");
+    }
     connection.request_name(BUS_NAME)?;
     watch_ibus_connection(&connection);
     Ok(())
+}
+
+/// Whether this engine's parent process is ibus-daemon.
+fn parent_is_ibus_daemon() -> bool {
+    let parent = std::os::unix::process::parent_id();
+    std::fs::read_to_string(format!("/proc/{parent}/comm"))
+        .is_ok_and(|comm| comm.trim_end() == "ibus-daemon")
+}
+
+/// The bus of the ibus-daemon that launched this engine, read from that
+/// daemon's own listening socket (WX-1230-06), so neither an inherited
+/// IBUS_ADDRESS nor the address file (both of which can name another
+/// daemon of the session) decides it. `None` when the parent is not
+/// ibus-daemon or does not hold exactly one listening socket.
+fn launcher_ibus_address() -> Option<LauncherSocket> {
+    let parent = std::os::unix::process::parent_id();
+    let mut inodes = HashSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{parent}/fd")).ok()? {
+        let Ok(entry) = entry else { continue };
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if let Some(inode) = target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|target| target.strip_suffix(']'))
+            {
+                inodes.insert(inode.to_owned());
+            }
+        }
+    }
+    listening_address(&std::fs::read("/proc/net/unix").ok()?, &inodes)
+}
+
+/// The launcher's listening socket, as the raw bytes `/proc/net/unix`
+/// shows. Handed to zbus as a typed address: zbus reads a `path=` value in
+/// an address string literally (it does not decode `%xx`), so a path with
+/// a space, `@` or `+` must never go through an escaped string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LauncherSocket {
+    Path(Vec<u8>),
+    Abstract(Vec<u8>),
+}
+
+impl LauncherSocket {
+    fn address(&self) -> zbus::Address {
+        use std::os::unix::ffi::OsStringExt;
+        use zbus::address::transport::{Transport, Unix, UnixSocket};
+        let socket = match self {
+            Self::Path(path) => UnixSocket::File(std::ffi::OsString::from_vec(path.clone()).into()),
+            Self::Abstract(name) => {
+                UnixSocket::Abstract(std::ffi::OsString::from_vec(name.clone()))
+            }
+        };
+        zbus::Address::new(Transport::Unix(Unix::new(socket)))
+    }
+}
+
+/// The D-Bus address of the one listening Unix socket among `inodes` in a
+/// `/proc/net/unix` table, read as bytes: the path is everything after the
+/// inode field's single separator, so repeated spaces and bytes that are
+/// not UTF-8 are kept (and escaped) exactly (WX-1230F-09).
+fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<LauncherSocket> {
+    /// `__SO_ACCEPTCON`: the socket listens.
+    const LISTENING: u32 = 0x0001_0000;
+    let mut found = table
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            // Seven space-separated fields, then one space, then the path.
+            let mut rest = line;
+            let mut fields = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let start = rest.iter().position(|&byte| byte != b' ')?;
+                rest = &rest[start..];
+                let end = rest
+                    .iter()
+                    .position(|&byte| byte == b' ')
+                    .unwrap_or(rest.len());
+                fields.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            let flags = u32::from_str_radix(std::str::from_utf8(fields[3]).ok()?, 16).ok()?;
+            let inode = std::str::from_utf8(fields[6]).ok()?;
+            if flags & LISTENING == 0 || !inodes.contains(inode) {
+                return None;
+            }
+            let path = rest.strip_prefix(b" ").filter(|path| !path.is_empty())?;
+            Some(match path.strip_prefix(b"@") {
+                Some(name) => LauncherSocket::Abstract(name.to_vec()),
+                None => LauncherSocket::Path(path.to_vec()),
+            })
+        });
+    let address = found.next()?;
+    found.next().is_none().then_some(address)
 }
 
 /// Block until this engine should exit: its IBus connection is gone, or
@@ -1987,6 +2201,17 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-1231G-07: an engine with no pause state to follow (neither
+    /// WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR) stays paused and says so.
+    #[test]
+    fn an_engine_without_a_pause_path_stays_paused() {
+        let pause = Arc::new(crate::profiles::UserPause::default());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        spawn_expansion_pause_watcher_at(None, Arc::clone(&pause), Arc::clone(&telemetry)).unwrap();
+        assert!(pause.get().1);
+        assert_eq!(telemetry.snapshot().expansion_paused, Some(true));
+    }
 
     /// A broken configuration is reported by location only. The parse error
     /// itself carries the whole file, and the engine's stderr is the journal.
@@ -2113,6 +2338,39 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
 
         drop(unrelated_guard);
+    }
+
+    /// While a form is still being filled in, another completion on its
+    /// context is parked (no polling, no form wait started); the wait
+    /// starts only once the form's own result is ready.
+    #[test]
+    fn a_completion_during_an_open_form_is_parked_not_polled() {
+        let config = Config::parse("[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\n").unwrap();
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let path = engine_path(1);
+        let instances: Instances = Arc::new(Mutex::new(HashMap::from([(
+            path.clone(),
+            EngineInstance {
+                adapter: Arc::clone(&adapter),
+                config_generation: AtomicU64::new(1),
+                profiles: ProfileRouting::default(),
+                gnome_focus: Arc::new(Mutex::new(None)),
+                owner: None,
+            },
+        )])));
+        let connection = Arc::new(Mutex::new(None));
+        adapter
+            .lock()
+            .unwrap()
+            .engine
+            .set_form_open_for_diagnostics(true);
+        assert!(adapter.lock().unwrap().form_waiting_for_surrounding_text());
+        assert_eq!(
+            dispatch_completion_after_form_wait(&path, &instances, &connection, true),
+            CompletionDispatch::AwaitingFormResult
+        );
     }
 
     #[test]
@@ -3014,6 +3272,70 @@ replacement = "signature"
         );
     }
 
+    /// WX-1230-06: the launcher's bus is its one listening socket, as a
+    /// path or an abstract name; connected or foreign sockets do not count,
+    /// and two listening sockets are ambiguous.
+    #[test]
+    fn the_launchers_bus_is_its_one_listening_socket() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 101 /home/u/.cache/ibus/dbus-AbC\n\
+            0000000000000000: 00000003 00000000 00000000 0001 03 102\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 103 @/tmp/dbus-other\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 104 /run/user/1/with space\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 105 /run/user/1/two  spaces\n";
+        let mut bytes = table.as_bytes().to_vec();
+        bytes.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 106 /run/\xff\n",
+        );
+        let table = bytes.as_slice();
+        let set = |inodes: &[&str]| inodes.iter().map(|inode| inode.to_string()).collect();
+        assert_eq!(
+            listening_address(table, &set(&["101", "102"])),
+            Some(LauncherSocket::Path(
+                b"/home/u/.cache/ibus/dbus-AbC".to_vec()
+            ))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["103"])),
+            Some(LauncherSocket::Abstract(b"/tmp/dbus-other".to_vec()))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["104"])),
+            Some(LauncherSocket::Path(b"/run/user/1/with space".to_vec()))
+        );
+        assert_eq!(listening_address(table, &set(&["102"])), None);
+        assert_eq!(listening_address(table, &set(&["999"])), None);
+        assert_eq!(listening_address(table, &set(&["101", "103"])), None);
+        // Repeated spaces and bytes that are not UTF-8 are kept exactly.
+        assert_eq!(
+            listening_address(table, &set(&["105"])),
+            Some(LauncherSocket::Path(b"/run/user/1/two  spaces".to_vec()))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["106"])),
+            Some(LauncherSocket::Path(b"/run/\xff".to_vec()))
+        );
+    }
+
+    /// zbus is given the socket path itself, never an escaped string it
+    /// would read literally: `@`, spaces and `%` reach the connect call
+    /// unchanged.
+    #[test]
+    fn the_launchers_socket_reaches_zbus_unescaped() {
+        use zbus::address::transport::{Transport, UnixSocket};
+        let path = b"/home/jane@corp.example/a b+%41".to_vec();
+        let address = LauncherSocket::Path(path.clone()).address();
+        let Transport::Unix(unix) = address.transport() else {
+            panic!("{address:?}");
+        };
+        assert_eq!(
+            unix.path(),
+            &UnixSocket::File(std::path::PathBuf::from(
+                std::str::from_utf8(&path).unwrap()
+            ))
+        );
+    }
+
     /// WX-1229D-01: the user's pause stops expansion in the IBus engine,
     /// including in a context whose application profile is (re)chosen while
     /// paused, lets keys through to the application, and lifts on resume.
@@ -3412,6 +3734,20 @@ replacement = "signature"
     #[cfg(unix)]
     #[test]
     fn form_completion_pump_delivers_after_the_origin_context_refocuses() {
+        form_completion_pump_delivers_after_refocus(false);
+    }
+
+    /// WX-1230E-06: the helper can return while the original context is
+    /// still unfocused; the result must wait for FocusIn and fresh text,
+    /// not be drained (and refused) against the unfocused context.
+    #[cfg(unix)]
+    #[test]
+    fn form_completion_pump_waits_when_the_form_returns_before_focus_in() {
+        form_completion_pump_delivers_after_refocus(true);
+    }
+
+    #[cfg(unix)]
+    fn form_completion_pump_delivers_after_refocus(return_before_focus_in: bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let _env_lock = crate::FORM_HELPER_ENV_LOCK.lock().unwrap();
@@ -3472,13 +3808,33 @@ replacement = "signature"
         // Hold the helper open while its IBus context loses and regains focus.
         // This exercises the real completion pump, not just adapter polling.
         harness.call("FocusOut", &());
-        harness.focus_text_field();
+        if return_before_focus_in {
+            std::fs::write(&release, "ready").unwrap();
+            let unfocused = harness.commits(Duration::from_millis(150));
+            assert!(
+                !unfocused.iter().any(|text| text == "Incident node-a"),
+                "nothing may be emitted while the origin is unfocused: {unfocused:?}"
+            );
+            harness.focus_text_field();
+        } else {
+            harness.focus_text_field();
+            std::fs::write(&release, "ready").unwrap();
+        }
+
+        // Some clients answer RequireSurroundingText after the form helper
+        // exits, not as part of FocusIn. The completion must stay queued until
+        // that answer arrives instead of being dropped on the empty model.
+        let early = harness.commits(Duration::from_millis(100));
+        assert!(
+            !early.iter().any(|text| text == "Incident node-a"),
+            "the completion must wait for restored surrounding text: {early:?}"
+        );
+
         let cursor = before.chars().count() as u32;
         harness.call(
             "SetSurroundingText",
             &(Value::from(ibus_text_value(&before)), cursor, cursor),
         );
-        std::fs::write(&release, "ready").unwrap();
 
         let commits = harness.commits(Duration::from_secs(2));
         assert!(

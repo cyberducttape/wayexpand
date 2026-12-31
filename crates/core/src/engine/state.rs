@@ -394,6 +394,14 @@ pub struct PendingExpansionResult {
     pub(super) form: Option<Arc<Vec<crate::FormField>>>,
 }
 
+impl PendingExpansionResult {
+    /// Whether this result opens a snippet form, whose values arrive after
+    /// the key that completed the trigger.
+    pub fn opens_form(&self) -> bool {
+        self.form.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingExpansionDispatch {
     Ready(ExpansionResult),

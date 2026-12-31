@@ -41,8 +41,10 @@ which never captures: health is then decided by the engine's own checks and
 by the pause both recorded and applied (`route.decided_by: "ibus_engine"`,
 with `ibus_configuration`, `ibus_operational` and `expansion_pause_state`),
 not by the companion's capture state. A failing IBus check returns
-`ibus_not_ready` with `WX-IBUS-001`; a recorded or pending pause returns
-`paused`. Schema 9 adds `route`. If the CLI and daemon status schemas differ, health returns
+`ibus_not_ready` with `WX-IBUS-001`; more than one engine that may be
+expanding (so a pause cannot be confirmed for all of them) returns
+`ibus_engines_ambiguous`, also with `WX-IBUS-001`; a recorded or pending pause
+returns `paused`. Schema 9 adds `route`. If the CLI and daemon status schemas differ, health returns
 `WX-VERSION-001` and points to `wayexpand upgrade --check` before recommending
 any restart or upgrade.
 Each item in `errors` has stable `id`, `component`, `message`,
@@ -709,7 +711,9 @@ engine applies: it shows `Expansion: PAUSED` only when the engine applied
 the recorded pause itself, and `PAUSE REQUESTED` or `RESUME REQUESTED` while
 the engine lags behind. Its `--json` form includes `expansion_paused`,
 `expansion_pause_operation` and `expansion_pause_state` (`running`,
-`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`).
+`paused`, `pause_pending`, `resume_pending`, `unknown` or `unsupported`;
+`null` while the engine serving this route has published no usable status,
+and `unknown` while several engines run).
 The pause lasts for the login session, survives a daemon or IBus restart,
 and is never cleared by an application-profile change, a configuration
 reload, or a sensitive field. Resuming does not override a sensitive field

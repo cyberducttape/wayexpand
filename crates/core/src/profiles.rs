@@ -48,6 +48,7 @@ pub struct InstallationSettings {
     terminal_paste_allow_multiline_typing: bool,
     terminal_paste_selection: crate::PasteSelection,
     ibus_terminal_preedit: bool,
+    ibus_preedit_without_surrounding: bool,
     font_scale: crate::FontScale,
     usage_stats: bool,
     refusal_notifications: bool,
@@ -69,6 +70,7 @@ impl InstallationSettings {
         "terminal_paste_allow_multiline_typing",
         "terminal_paste_selection",
         "ibus_terminal_preedit",
+        "ibus_preedit_without_surrounding",
         "font_scale",
         "usage_stats",
         "refusal_notifications",
@@ -162,6 +164,7 @@ impl InstallationSettings {
             terminal_paste_allow_multiline_typing: primary.terminal_paste_allow_multiline_typing,
             terminal_paste_selection: primary.terminal_paste_selection,
             ibus_terminal_preedit: primary.ibus_terminal_preedit,
+            ibus_preedit_without_surrounding: primary.ibus_preedit_without_surrounding,
             font_scale: primary.font_scale,
             usage_stats: primary.usage_stats,
             refusal_notifications: primary.refusal_notifications,
@@ -186,6 +189,7 @@ impl InstallationSettings {
             terminal_paste_allow_multiline_typing,
             terminal_paste_selection,
             ibus_terminal_preedit,
+            ibus_preedit_without_surrounding,
             font_scale,
             usage_stats,
             refusal_notifications,
@@ -203,6 +207,7 @@ impl InstallationSettings {
         profile.terminal_paste_allow_multiline_typing = terminal_paste_allow_multiline_typing;
         profile.terminal_paste_selection = terminal_paste_selection;
         profile.ibus_terminal_preedit = ibus_terminal_preedit;
+        profile.ibus_preedit_without_surrounding = ibus_preedit_without_surrounding;
         profile.font_scale = font_scale;
         profile.usage_stats = usage_stats;
         profile.refusal_notifications = refusal_notifications;
@@ -1247,6 +1252,7 @@ mod tests {
     fn every_setting_is_classified_for_profiles() {
         let mut primary = crate::Settings {
             ibus_terminal_preedit: true,
+            ibus_preedit_without_surrounding: true,
             terminal_apps: vec!["org.kde.konsole".into()],
             terminal_paste: crate::TerminalPaste::Always,
             ..crate::Settings::default()
@@ -1282,9 +1288,11 @@ mod tests {
             terminal_paste_selection: _,
             refusal_notifications: _,
             ibus_terminal_preedit,
+            ibus_preedit_without_surrounding,
         } = profile;
         assert_eq!(max_buffer_chars, 96);
         assert!(ibus_terminal_preedit);
+        assert!(ibus_preedit_without_surrounding);
         assert_eq!(terminal_apps, ["org.kde.konsole"]);
         assert_eq!(terminal_paste, crate::TerminalPaste::Always);
     }

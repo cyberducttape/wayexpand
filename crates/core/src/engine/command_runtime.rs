@@ -100,6 +100,48 @@ pub(super) fn run_command_with_parameters(
     run_command_with_parameters_and_generation(command, parameters, shutdown, None, None)
 }
 
+/// The authorization a snippet form was opened under (WX-1230E-01).
+/// The longest a form's broker request may take to write while it holds
+/// the start gate, which pause and input also take (WX-1230F-08). Requests
+/// are at most 1 MiB and a broker that reads writes them in milliseconds.
+pub(super) const FORM_ADMISSION_BUDGET: Duration = Duration::from_millis(250);
+
+pub(super) struct FormAuthorization<'a> {
+    pub(super) current: &'a AtomicU64,
+    pub(super) expected: u64,
+    pub(super) gate: &'a std::sync::Mutex<()>,
+}
+
+/// Run a snippet form's action only while the form's authorization stands.
+/// The check is linearized with the irreversible start: the process spawn,
+/// or sending the broker request. A pause applied after that point cannot
+/// undo the action; its output is still refused by the engine. A direct
+/// command is also stopped if the authorization is revoked while it runs.
+pub(super) fn run_form_command(
+    command: &CommandConfig,
+    parameters: &std::collections::HashMap<String, String>,
+    shutdown: &AtomicBool,
+    authorization: FormAuthorization<'_>,
+) -> Result<String, CommandError> {
+    if let Some(action_id) = &command.action {
+        return run_broker_action(
+            action_id,
+            command,
+            parameters,
+            Some(shutdown),
+            true,
+            Some(&authorization),
+        );
+    }
+    run_command_with_parameters_and_generation(
+        command,
+        parameters,
+        Some(shutdown),
+        Some((authorization.current, authorization.expected)),
+        Some(authorization.gate),
+    )
+}
+
 /// Execute an expansion command only while both the daemon runtime and the
 /// input context that requested it remain current. The result is still
 /// postflight-checked by the engine; this additional check stops a long-running
@@ -135,7 +177,7 @@ fn run_command_with_parameters_and_generation(
     command_start_gate: Option<&std::sync::Mutex<()>>,
 ) -> Result<String, CommandError> {
     if let Some(action_id) = &command.action {
-        return run_broker_action(action_id, command, parameters, shutdown, true);
+        return run_broker_action(action_id, command, parameters, shutdown, true, None);
     }
     if !parameters.is_empty() {
         return Err(CommandError::PolicyBlocked);
@@ -237,19 +279,26 @@ pub(super) fn run_broker_hotkey(
         &std::collections::HashMap::new(),
         shutdown,
         false,
+        None,
     )
     .map(|_| ())
 }
 
-fn run_broker_action(
+pub(super) fn run_broker_action(
     action_id: &str,
     command: &CommandConfig,
     parameters: &std::collections::HashMap<String, String>,
     shutdown: Option<&AtomicBool>,
     capture_stdout: bool,
+    authorization: Option<&FormAuthorization<'_>>,
 ) -> Result<String, CommandError> {
     let deadline = Instant::now() + Duration::from_millis(command.timeout_ms);
-    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    let revoked = || {
+        authorization.is_some_and(|authorization| {
+            authorization.current.load(Ordering::Acquire) != authorization.expected
+        })
+    };
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) || revoked() {
         return Err(CommandError::StaleInput);
     }
     let socket = std::env::var_os("WAYEXPAND_ACTION_BROKER_SOCKET")
@@ -297,12 +346,48 @@ fn run_broker_action(
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
-    let sent = client.send_request(&request);
+    let sent = match authorization {
+        None => client.send_request(&request),
+        Some(authorization) => {
+            // Admission is the whole request written while the gate is
+            // held, so a pause applied under the gate either precedes it
+            // (refused here) or follows a request already handed over.
+            // The gate also serializes pause and input, so the write is
+            // bounded by FORM_ADMISSION_BUDGET, never by the command's
+            // timeout: a broker that stops reading costs the reactor at
+            // most that, and the action fails instead (WX-1230F-08).
+            let _admission = authorization.gate.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            if revoked()
+                || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || now >= deadline
+            {
+                for value in request.parameters.values_mut() {
+                    value.zeroize();
+                }
+                return Err(if now >= deadline {
+                    CommandError::Timeout
+                } else {
+                    CommandError::StaleInput
+                });
+            }
+            client.send_request_until(&request, deadline.min(now + FORM_ADMISSION_BUDGET))
+        }
+    };
     // Parameters are form values the user typed; wipe this copy too.
     for value in request.parameters.values_mut() {
         value.zeroize();
     }
     sent.map_err(|error| broker_command_error(BrokerOperation::SendRequest, error))?;
+    if authorization.is_some() {
+        // The response wait is outside the gate, on the command's deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            client
+                .set_io_timeout(remaining)
+                .map_err(|error| broker_command_error(BrokerOperation::SetIoTimeout, error))?;
+        }
+    }
     match client
         .recv_response_until(deadline, shutdown)
         .map_err(|error| broker_command_error(BrokerOperation::ReceiveResponse, error))?
