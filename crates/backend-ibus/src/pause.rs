@@ -101,7 +101,7 @@ impl EngineScan {
         };
         if !self.other_routes.is_empty() {
             return Some(format!(
-                "a WayExpand IBus engine for another WayExpand socket is running in this session (process {}) and does not follow this pause; pause or resume it through its own socket (WAYEXPAND_SOCKET), or end that process if it is left over",
+                "a WayExpand IBus engine for another WayExpand socket is running in this session (process {}) and does not follow this pause; pause it through its own socket (WAYEXPAND_SOCKET), or end that process if it is left over",
                 pids(&self.other_routes)
             ));
         }
@@ -265,19 +265,6 @@ fn observe(
                 error.kind()
             )))
         }
-    };
-    // Another socket's engine never reads this route's pause. A pause it
-    // ignores is not done (WX-1230F-01), but it cannot make a resume
-    // uncertain: a resume is judged by this route's engines alone.
-    let resume_scan;
-    let engines = if operation.paused {
-        engines
-    } else {
-        resume_scan = EngineScan {
-            this_route: engines.this_route.clone(),
-            other_routes: Vec::new(),
-        };
-        &resume_scan
     };
     if let Some(reason) = engines.ambiguity() {
         // One status file cannot confirm them all.
@@ -607,10 +594,8 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             // rather than record a pause a service started later would
             // silently obey. An engine following another socket does not
             // read this route's pause, so it does not count.
-            // A resume is always recorded: it can only clear a pause, and
-            // without the daemon it is the only way to.
             if let Ok(engines) = engine_processes() {
-                if engines.this_route.is_empty() && paused {
+                if engines.this_route.is_empty() {
                     return Err(match engines.ambiguity() {
                         Some(reason) => {
                             format!("{daemon_error}; the {what} was not recorded: {reason}")
@@ -692,50 +677,6 @@ mod tests {
         assert_eq!(
             recorded_only(&ExpansionPauseReading::Unknown),
             PauseAgreement::Unknown
-        );
-    }
-
-    /// A resume is judged by this route's engines alone: done with none,
-    /// confirmed by the one, never made uncertain by another socket's
-    /// engine, which never reads this route's pause; a later operation
-    /// still supersedes it.
-    #[test]
-    fn a_resume_with_no_engine_on_this_route_is_done() {
-        let resume = operation(6, false);
-        let scan = || {
-            Ok(EngineScan {
-                this_route: Vec::new(),
-                other_routes: vec![77],
-            })
-        };
-        assert_eq!(
-            observe(&resume, &state(6, false), &scan(), None),
-            Observation::Final(EnginePause::Absent)
-        );
-        assert_eq!(
-            observe(&resume, &state(7, true), &scan(), None),
-            Observation::Final(EnginePause::Superseded)
-        );
-        // An engine on this route still has to confirm a resume, and its
-        // confirmation is enough past another socket's engine.
-        let ours = || {
-            Ok(EngineScan {
-                this_route: vec![42],
-                other_routes: vec![77],
-            })
-        };
-        assert!(matches!(
-            observe(&resume, &state(6, false), &ours(), None),
-            Observation::Pending(_)
-        ));
-        assert_eq!(
-            observe(
-                &resume,
-                &state(6, false),
-                &ours(),
-                Some(&status(42, true, Some((6, false))))
-            ),
-            Observation::Final(EnginePause::Applied)
         );
     }
 
@@ -1115,14 +1056,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// WX-1230F-01: an engine on this route that applied the pause does not
-    /// make it done while another socket's engine in this session keeps
-    /// expanding. A resume, which that engine never reads, is judged by
-    /// this route's engine alone.
+    /// WX-1230F-01: an engine on this route that applied the operation does
+    /// not make the pause done while another socket's engine in this
+    /// session keeps expanding; for a pause and for a resume alike.
     #[test]
     fn a_matching_engine_does_not_hide_another_sockets_engine() {
-        {
-            let paused = true;
+        for paused in [true, false] {
             let operation = operation(5, paused);
             let scan = EngineScan {
                 this_route: vec![42],
