@@ -305,10 +305,14 @@ impl ExpansionEngine {
             .store(self.input_generation, std::sync::atomic::Ordering::Release);
     }
 
-    /// Retire every snippet form opened so far (WX-1230E-01). Taken under
-    /// the start gate, so a form action either started before the pause was
-    /// applied or observes the new epoch and is refused.
-    fn revoke_forms(&mut self) {
+    /// Retire every snippet form opened so far (WX-1230E-01): call it when
+    /// the user's pause is applied (also a pause already followed by a
+    /// resume). Taken under the start gate, so a form action either started
+    /// before the pause was applied or observes the new epoch and is
+    /// refused. Internal pauses (profile routing, a profile switch) do not
+    /// call it: a form's own focus excursion can cause those, and a revoked
+    /// form never becomes valid again.
+    pub fn revoke_open_forms(&mut self) {
         let _start_gate = self
             .command_start_gate
             .lock()
@@ -440,9 +444,6 @@ impl ExpansionEngine {
     }
 
     fn on_pause_changed(&mut self, paused: bool) {
-        if paused {
-            self.revoke_forms();
-        }
         self.bump_generation();
         self.user_paused = paused;
         self.clear_buffer();

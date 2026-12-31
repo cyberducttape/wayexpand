@@ -6890,6 +6890,28 @@ fn a_form_survives_its_own_focus_excursion_and_returns_to_its_window() {
     );
 }
 
+/// An internal pause (profile routing during the form's own focus
+/// excursion) does not revoke the form; only the user's pause does.
+#[test]
+fn a_routing_pause_during_a_form_excursion_keeps_the_form() {
+    let (_helper, release) = barrier_form_helper("routing-pause", FORM_VALUES);
+    let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    queue_form(&mut engine);
+    engine.process(InputEvent::WindowChanged(Some(crate::WindowContext {
+        app_id: None,
+        title: None,
+        instance_id: Some("form-window".into()),
+    })));
+    engine.process(InputEvent::PauseChanged(true));
+    engine.process(InputEvent::PauseChanged(false));
+    engine.process(InputEvent::WindowChanged(mail_window("toplevel-mail-1")));
+    std::fs::write(&release, b"").unwrap();
+    let results = wait_for_completion(&mut engine);
+    let _ = std::fs::remove_file(&release);
+    assert_eq!(results.len(), 1, "a routing pause revoked the form");
+}
+
 #[test]
 fn a_pause_and_resume_while_a_form_is_open_revokes_it() {
     // WX-1230E-01: resuming, returning to the exact window and then
@@ -6906,6 +6928,7 @@ fn a_pause_and_resume_while_a_form_is_open_revokes_it() {
                 instance_id: Some("form-window".into()),
             })));
         }
+        engine.revoke_open_forms();
         engine.process(InputEvent::PauseChanged(true));
         engine.process(InputEvent::PauseChanged(false));
         engine.process(InputEvent::WindowChanged(mail_window("toplevel-mail-1")));
@@ -6990,6 +7013,7 @@ fn a_revoked_form_never_sends_its_broker_action() {
             engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0),
             Ok(PendingExpansionDispatch::Queued)
         );
+        engine.revoke_open_forms();
         engine.process(InputEvent::PauseChanged(true));
         if resume {
             engine.process(InputEvent::PauseChanged(false));
