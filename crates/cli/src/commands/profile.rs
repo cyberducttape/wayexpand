@@ -209,10 +209,15 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                         layers.would_load.join(", "),
                         if active.is_none() {
                             // With no profile active a switch replaces the
-                            // library without saving it anywhere.
-                            " (no profile is active: save the current library first with `wayexpand profile create <name>`)"
+                            // library without saving it anywhere. A copy
+                            // always works (`profile create` refuses a
+                            // library that clashes with `snippets.d`).
+                            format!(
+                                " (no profile is active, so a switch does not save the current library: copy {} aside first)",
+                                config_path.display()
+                            )
                         } else {
-                            ""
+                            String::new()
                         }
                     )
                 };
