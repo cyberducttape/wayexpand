@@ -1161,15 +1161,21 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
 }
 
 /// Whether the library a record names is no longer at its recorded
-/// (canonical) path: the path is missing, cannot be resolved, or now
-/// leads elsewhere (a symbolic link to a moved file). It may be gone for
-/// good or only for a moment (an unmounted drive, an editor between
-/// unlink and create), so this never settles anything by itself: it only
-/// lets the refusal name the user's explicit choices.
+/// (canonical) path: the path is missing or now leads elsewhere (a
+/// symbolic link to a moved file). It may be gone for good or only for a
+/// moment (an unmounted drive, an editor between unlink and create), so
+/// this never settles anything by itself: it only lets the refusal name
+/// the user's explicit choices. A path that cannot be checked for another
+/// reason (permissions, a stale network mount) is not taken for missing:
+/// the library may still be there.
 fn journal_library_missing(journal: &SwitchJournal) -> bool {
-    std::fs::canonicalize(&journal.primary).map_or(true, |resolved| {
-        resolved.to_str() != Some(journal.primary.as_str())
-    })
+    match std::fs::canonicalize(&journal.primary) {
+        Ok(resolved) => resolved.to_str() != Some(journal.primary.as_str()),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
 }
 
 /// The refusal for a record whose library's path is missing: only the
@@ -1470,15 +1476,16 @@ fn recover_switch_command(
                 && journal_library_missing(&journal)
                 && discard_unreadable_record =>
         {
-            // A library holding one side's content unchanged is that one,
-            // moved: discarding would skip the checks that keep it from
-            // being saved over the wrong profile.
+            // A library holding one side's content unchanged (the moved
+            // library, or a copy) may be marked only as that side: marking
+            // another profile would let the next switch save it over that
+            // profile. Adoption applies exactly that check.
             let digest = primary_digest(config_path);
             if digest.as_deref() == Some(journal.before.as_str())
                 || digest.as_deref() == Some(journal.after.as_str())
             {
                 return Err(config_error(
-                    "this library holds the content of the interrupted switch unchanged, so it is that library, moved: run `wayexpand profile recover <name> --adopt-moved-record` instead. Nothing was changed",
+                    "this library holds one side of the interrupted switch unchanged (it is that library, moved, or a copy of it), and marking another profile would let the next switch save it over that profile: run `wayexpand profile recover <name> --adopt-moved-record`, which accepts the profile it holds. Nothing was changed",
                 ));
             }
             if let Some(chosen) = chosen {
@@ -2409,6 +2416,29 @@ mod profile_tests {
             format!("{error:#}").contains("--adopt-moved-record"),
             "{error:#}"
         );
+        run_profile(&config, &["recover", "work", "--adopt-moved-record"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Deleted, with a copy left: the copy holds the new side, so it
+        // may be marked only as that side (by adoption), never discarded
+        // under another profile.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        interrupt_switch(&other, "work", "after-primary");
+        std::fs::copy(&other, &config).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        assert!(run_profile(&config, &["switch", "home"]).is_err());
+        let error =
+            run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("or a copy of it"),
+            "{error:#}"
+        );
+        assert!(run_profile(&config, &["recover", "home", "--adopt-moved-record"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
         run_profile(&config, &["recover", "work", "--adopt-moved-record"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
