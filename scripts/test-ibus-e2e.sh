@@ -84,7 +84,8 @@ replacement = "layered"
 EOF
 chmod 0600 "$work/config/wayexpand/snippets.d/layer.toml"
 # WX-1230-06: the engine inherits an IBUS_ADDRESS that names another
-# (here: no) daemon, as when GNOME Shell started a second ibus-daemon; it
+# daemon (a second, live private ibus-daemon started in session.sh, as when
+# GNOME Shell started a second ibus-daemon; WX-1230F-09); it
 # must still join the ibus-daemon that launched it. `env` replaces itself,
 # so that daemon stays the engine's parent; IBus does not search PATH.
 env_path=$(command -v env)
@@ -102,6 +103,13 @@ cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
 set -eu
 socket="$XDG_RUNTIME_DIR/ibus.sock"
+decoy_socket="$XDG_RUNTIME_DIR/decoy-ibus.sock"
+# The decoy: a live ibus-daemon at the address the engine inherits.
+ibus-daemon --single --panel=disable --emoji-extension=disable --config=disable \
+    --cache=none --address="unix:path=$decoy_socket" >"$E2E_WORK/ibus-decoy.log" 2>&1 &
+decoy_pid=$!
+# Every exit path, including the early failures below, stops the decoy.
+trap 'kill "$decoy_pid" 2>/dev/null || true' EXIT
 ibus-daemon --single --panel=disable --emoji-extension=disable --config=disable \
     --cache=none --address="unix:path=$socket" >"$E2E_WORK/ibus-daemon.log" 2>&1 &
 daemon_pid=$!
@@ -112,9 +120,14 @@ while [ ! -S "$socket" ] && [ "$tries" -gt 0 ]; do
 done
 if [ ! -S "$socket" ]; then
     printf '%s\n' "fail daemon ibus-daemon did not create $socket"
-    kill "$daemon_pid" 2>/dev/null || true
+    kill "$daemon_pid" "$decoy_pid" 2>/dev/null || true
     exit 1
 fi
+tries=100
+while [ ! -S "$decoy_socket" ] && [ "$tries" -gt 0 ]; do
+    sleep 0.1
+    tries=$((tries - 1))
+done
 export IBUS_ADDRESS="unix:path=$socket"
 # Socket creation precedes IBus service readiness. Wait for the private
 # daemon to answer a registry request and load the WayExpand component before
@@ -170,13 +183,20 @@ launcher=$(sed -n 's/.*"parent_pid":\([0-9][0-9]*\).*/\1/p' \
     "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" 2>/dev/null)
 if [ "$connected" = "$daemon_pid" ] && [ "$launcher" = "$daemon_pid" ]; then
     printf '%s\n' "pass engine-connection the engine reports daemon $daemon_pid as its connection peer and launcher"
+    if [ -S "$decoy_socket" ] && kill -0 "$decoy_pid" 2>/dev/null; then
+        printf '%s\n' "pass decoy-bus a live second ibus-daemon ($decoy_pid) at the inherited IBUS_ADDRESS was not joined"
+    else
+        printf '%s\n' "fail decoy-bus the second ibus-daemon was not running, so the inherited address was not a live bus"
+        status=1
+    fi
 else
     printf 'fail engine-connection expected daemon %s, status reports connection %s, launcher %s\n' \
         "$daemon_pid" "${connected:-none}" "${launcher:-none}"
     status=1
 fi
-kill "$daemon_pid" 2>/dev/null || true
+kill "$daemon_pid" "$decoy_pid" 2>/dev/null || true
 wait "$daemon_pid" 2>/dev/null || true
+wait "$decoy_pid" 2>/dev/null || true
 # An engine must not outlive its ibus-daemon: a restarted daemon starts a
 # fresh engine, and the old one used to stay behind forever.
 if [ "$status" -eq 0 ] && [ -n "$engine_pid" ]; then
