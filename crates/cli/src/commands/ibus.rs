@@ -235,6 +235,14 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "config_reload_failures": reading.status.config_reload_failures,
             "config_reload_error": reading.status.config_reload_error,
             "config_watcher": reading.status.config_watcher,
+            "expansion_paused": reading.status.expansion_paused,
+            "expansion_pause_operation": reading.status.expansion_pause_operation,
+            // WX-1230B-08: the recorded pause and the engine's, as one verdict.
+            "expansion_pause_state": wayexpand_backend_ibus::pause::current_pause_agreement(
+                reading.status.expansion_paused,
+                reading.status.expansion_pause_operation.as_deref(),
+            )
+            .as_str(),
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,
@@ -363,6 +371,30 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
         report.operational_readiness().label(),
         stages.join(" · ")
     );
+    if let Some(reading) = report.activity.as_ref().filter(|reading| reading.live) {
+        use wayexpand_backend_ibus::pause::PauseAgreement as A;
+        match wayexpand_backend_ibus::pause::current_pause_agreement(
+            reading.status.expansion_paused,
+            reading.status.expansion_pause_operation.as_deref(),
+        ) {
+            A::Running => {}
+            A::Paused => println!(
+                "Expansion: PAUSED by the user in every field; `wayexpand resume` resumes it."
+            ),
+            A::PausePending => println!(
+                "Expansion: PAUSE REQUESTED, but this IBus engine has not applied it, so it may still expand; run `wayexpand pause` again, or `wayexpand ibus restart`."
+            ),
+            A::ResumePending => println!(
+                "Expansion: RESUME REQUESTED, but this IBus engine still applies a pause; run `wayexpand resume` again, or `wayexpand ibus restart`."
+            ),
+            A::Unknown => println!(
+                "Expansion pause: the recorded pause state cannot be read, so it counts as paused; `wayexpand pause` or `wayexpand resume` records it again."
+            ),
+            A::Unsupported => println!(
+                "Expansion pause: NOT SUPPORTED by this IBus engine, which predates the shared pause; `wayexpand ibus restart` loads the installed one."
+            ),
+        }
+    }
     if report.activity.as_ref().is_some_and(|reading| {
         reading.live && reading.status.config_watcher.as_deref() == Some("polling")
     }) {

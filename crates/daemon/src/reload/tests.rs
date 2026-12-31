@@ -1557,6 +1557,16 @@ fn a_partial_configuration_watcher_is_retried_until_complete() {
     for dir in [&base, &links, &real] {
         fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    // A failed assertion must not leave `real` search-only: nothing could
+    // then delete it, not even `rm -rf`.
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(base.clone(), real.clone());
     let target = real.join("config.toml");
     write_config(&target, &config_text("old"));
     let path = links.join("config.toml");
@@ -1605,8 +1615,6 @@ fn a_partial_configuration_watcher_is_retried_until_complete() {
         .as_ref()
         .is_some_and(|watcher| watcher.complete));
     assert_eq!(config.watcher_retry_at, None);
-    drop(config);
-    let _ = fs::remove_dir_all(base);
 }
 
 /// WX-1229C-05: a profile is served with the primary library's

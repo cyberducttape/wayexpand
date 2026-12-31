@@ -444,6 +444,28 @@ pub fn gnome_setup_plan_terminals(plan: &str) -> bool {
         && parts.any(|part| part == "terminals=true")
 }
 
+/// The recorded options in which `current` differs from `paused` (both
+/// from [`gnome_setup_plan`]): any of `compatibility-mode`, `terminals`,
+/// `evdev-apps` and `build`, in that order (WX-1229C-08). A plan in another
+/// format differs in every option.
+pub fn gnome_setup_plan_differences(paused: &str, current: &str) -> Vec<&'static str> {
+    fn fields(plan: &str) -> Option<std::collections::BTreeMap<&str, &str>> {
+        let mut parts = plan.split(';');
+        if parts.next() != Some(PLAN_FORMAT) || parts.next() != Some("ibus") {
+            return None;
+        }
+        Some(parts.filter_map(|part| part.split_once('=')).collect())
+    }
+    const OPTIONS: [&str; 4] = ["compatibility-mode", "terminals", "evdev-apps", "build"];
+    match (fields(paused), fields(current)) {
+        (Some(paused), Some(current)) => OPTIONS
+            .into_iter()
+            .filter(|option| paused.get(option) != current.get(option))
+            .collect(),
+        _ => OPTIONS.to_vec(),
+    }
+}
+
 /// The plan recorded with the pending continuation for `config_path`, if
 /// the continuation is current and recorded one.
 pub fn gnome_ibus_setup_resume_plan(config_path: &Path) -> Option<String> {
@@ -1140,6 +1162,24 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn plan_differences_name_every_changed_option() {
+        use crate::CompatibilityMode::TrackedFocus as Safe;
+        let paused = gnome_setup_plan(Safe, true, true, "1.0+abc");
+        assert!(gnome_setup_plan_differences(&paused, &paused).is_empty());
+        let finishing = gnome_setup_plan(Safe, true, false, "1.0+abc");
+        assert_eq!(
+            gnome_setup_plan_differences(&paused, &finishing),
+            ["evdev-apps"]
+        );
+        let rebuilt = gnome_setup_plan(crate::CompatibilityMode::Off, false, true, "1.1+def");
+        assert_eq!(
+            gnome_setup_plan_differences(&paused, &rebuilt),
+            ["compatibility-mode", "terminals", "build"]
+        );
+        assert_eq!(gnome_setup_plan_differences("old-format", &paused).len(), 4);
+    }
+
+    #[test]
     fn a_paused_plan_replays_the_terminals_choice() {
         assert!(super::gnome_setup_plan_terminals(&super::gnome_setup_plan(
             crate::CompatibilityMode::TrackedFocus,
@@ -1491,6 +1531,8 @@ mod tests {
             DIGEST,
             now
         ));
+        // The marker lives in the shared state directory, not in `dir`.
+        clear_gnome_ibus_setup_resume(&config).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1677,12 +1719,21 @@ mod tests {
         let config = read_only.join("expansions.toml");
         fs::write(&config, "").unwrap();
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+        // A failed assertion must not leave the directory read-only: its
+        // file could then not be deleted, not even by `rm -rf`.
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let writable = Writable(&read_only);
         mark_gnome_ibus_setup_resume(&config, None).unwrap();
         assert!(gnome_ibus_setup_resume_transaction_pending(&config));
         assert_eq!(fs::read_dir(&read_only).unwrap().count(), 1);
         clear_gnome_ibus_setup_resume(&config).unwrap();
         assert!(!gnome_ibus_setup_resume_marker_present(&config));
-        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(writable);
         clear_gnome_ibus_setup_resume(&chain).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1919,6 +1970,7 @@ mod tests {
         let entry = fs::read_to_string(&path).unwrap();
         assert!(entry_belongs_to(&entry, &personal));
         assert!(!entry_belongs_to(&entry, &work));
+        clear_gnome_ibus_setup_resume(&personal).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

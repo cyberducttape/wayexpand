@@ -29,6 +29,7 @@ mod engine;
 mod espanso_hub;
 mod executables;
 mod expansion_diagnosis;
+mod expansion_pause;
 mod fleet;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
@@ -123,6 +124,11 @@ pub use executables::{
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
+pub use expansion_pause::{
+    expansion_pause_path, expansion_pause_path_for, expansion_paused, expansion_paused_at,
+    read_expansion_pause_at, record_expansion_pause, record_expansion_pause_at,
+    record_expansion_pause_within, ExpansionPauseReading, ExpansionPauseState,
+};
 pub use fleet::{
     CandidateLayers, FleetConfig, FleetError, Layer, LibraryLoadMode, MergeStats, Provenance,
 };
@@ -163,11 +169,12 @@ pub use setup_resume::{
     gnome_ibus_setup_resume_marker_present, gnome_ibus_setup_resume_pending,
     gnome_ibus_setup_resume_pending_for_session, gnome_ibus_setup_resume_plan,
     gnome_ibus_setup_resume_transaction, gnome_ibus_setup_resume_transaction_pending,
-    gnome_setup_plan, gnome_setup_plan_terminals, install_finish_setup_autostart,
-    mark_gnome_ibus_setup_resume, mark_gnome_ibus_setup_resume_detailed,
-    remove_finish_setup_autostart_for, remove_finish_setup_autostart_for_transaction,
-    setup_build_identity, setup_output_paused_for_logout, stable_gui_executable,
-    LoginEntryHeldByOtherSetup, SetupResumeError, SetupResumeTransaction, FINISH_SETUP_ARGUMENT,
+    gnome_setup_plan, gnome_setup_plan_differences, gnome_setup_plan_terminals,
+    install_finish_setup_autostart, mark_gnome_ibus_setup_resume,
+    mark_gnome_ibus_setup_resume_detailed, remove_finish_setup_autostart_for,
+    remove_finish_setup_autostart_for_transaction, setup_build_identity,
+    setup_output_paused_for_logout, stable_gui_executable, LoginEntryHeldByOtherSetup,
+    SetupResumeError, SetupResumeTransaction, FINISH_SETUP_ARGUMENT,
     FINISH_SETUP_TRANSACTION_OPTION, SETUP_PAUSED_FOR_LOGOUT_LINE,
 };
 pub use store::{ConfigSnapshot, ConfigStore, ConfigStoreStatus};

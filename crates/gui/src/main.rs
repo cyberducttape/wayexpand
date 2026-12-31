@@ -522,6 +522,11 @@ struct GuiApp {
     undo_bytes: usize,
     status: Status,
     paused: bool,
+    /// A pause or resume is being confirmed, and when the latest one was
+    /// asked for or settled: status sampled before then, or meanwhile,
+    /// never overwrites `paused` (WX-1230B-06).
+    pause_pending: bool,
+    pause_changed_at: Option<Instant>,
     daemon_reachable: Option<bool>,
     /// The WayExpand IBus engine is running and serving input contexts.
     ibus_active: bool,
@@ -1161,6 +1166,8 @@ impl GuiApp {
             undo_bytes: 0,
             status: Status::info(strings.ready()),
             paused: false,
+            pause_pending: false,
+            pause_changed_at: None,
             daemon_reachable: None,
             ibus_active: runtime::ibus_engine_active(),
             ibus_route: None,

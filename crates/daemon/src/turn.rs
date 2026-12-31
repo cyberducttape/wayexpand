@@ -3,6 +3,7 @@
 //! completions, picker inserts, status publication, and output recovery.
 
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 
 use crate::control::InsertRequest;
 use crate::output_connect::{BackgroundConnect, ConnectRequest, ConnectResult};
@@ -66,6 +67,13 @@ impl Daemon {
             &mut self.focus_state,
         )?;
         self.update_profile_for_focus()?;
+        // Read before the flag: the flag sampled below is at least as new
+        // as every request counted here (WX-1230-05).
+        let pause_request = self
+            .control
+            .pause_progress
+            .requested
+            .load(Ordering::Acquire);
         let transition = reactor::ReactorTransition::sample(
             &self.control.stop_requested,
             &self.control.pause_requested,
@@ -87,6 +95,33 @@ impl Daemon {
                 self.paused,
                 effective_pause, "expansion processing policy changed"
             );
+        }
+        if pause_request != self.control.pause_progress.applied.load(Ordering::Acquire) {
+            if transition.pause_changed().is_none() && !self.paused {
+                // A pause and a resume both arrived since the last turn:
+                // still pass through the pause, which drops a partly typed
+                // trigger and retires work started before it.
+                for pause in [
+                    true,
+                    compute_effective_pause(false, self.profile_switch_pending),
+                ] {
+                    process_event(
+                        &mut self.config.engine,
+                        InputEvent::PauseChanged(pause),
+                        None,
+                        &self.policy,
+                        self.active_backend,
+                    )?;
+                }
+            }
+            // Applied: matching and pending completions follow the request
+            // from this turn on, and `pause` / `resume` may acknowledge it.
+            // An output transaction already under way finished before this
+            // turn began.
+            self.control
+                .pause_progress
+                .applied
+                .store(pause_request, Ordering::Release);
         }
         if transition.reload_requested() {
             self.reload_profile_assignments();

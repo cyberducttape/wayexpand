@@ -269,6 +269,20 @@ pub struct IbusStatus {
     /// Application-profile libraries; absent in status from older engines.
     #[serde(default)]
     pub application_profiles: Option<IbusProfileStatus>,
+    /// The user's expansion pause as this engine applies it to every input
+    /// context (WX-1229D-01); absent in status from older engines, which do
+    /// not obey a pause.
+    #[serde(default)]
+    pub expansion_paused: Option<bool>,
+    /// The pause or resume operation that applied state comes from
+    /// (`wayexpand_core::ExpansionPauseState::token`), published only once
+    /// every context obeys it and every output admitted before it has
+    /// finished; `None` when no operation was recorded or the state file is
+    /// unreadable (which counts as paused). Lets `wayexpand pause` and
+    /// `resume` confirm their own operation rather than another one with
+    /// the same true or false (WX-1230-03).
+    #[serde(default)]
+    pub expansion_pause_operation: Option<String>,
     pub started_unix: u64,
     pub updated_unix: u64,
     /// Whether this engine build publishes generation handoff diagnostics.
@@ -389,6 +403,8 @@ impl IbusTelemetry {
                     ibus_daemon_pid: None,
                     parent_pid: None,
                     application_profiles: None,
+                    expansion_paused: None,
+                    expansion_pause_operation: None,
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,
@@ -617,6 +633,15 @@ impl IbusTelemetry {
                 field.profile_pause = pause.map(str::to_owned);
             });
         }
+    }
+
+    /// Publish the pause every context now obeys and the operation it
+    /// comes from.
+    pub fn set_expansion_paused(&self, paused: bool, operation: Option<String>) {
+        self.update(|state| {
+            state.status.expansion_paused = Some(paused);
+            state.status.expansion_pause_operation = operation;
+        });
     }
 
     pub fn set_application_profiles(&self, profiles: IbusProfileStatus) {
