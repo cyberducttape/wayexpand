@@ -161,14 +161,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     // The active profile's file is only a checkpoint; its
                     // live copy is the primary library, judged instead.
                     let state = if active.as_deref() == Some(profile) {
-                        match (profile_member_exists(&path), &current) {
-                            (Err(_), _) => "invalid: not a regular file of this user".into(),
-                            (Ok(_), Ok(_)) => "valid".into(),
-                            (Ok(_), Err(error)) => format!(
-                                "unknown: the primary library could not be read ({})",
-                                error.safe_summary()
-                            ),
-                        }
+                        active_state(&config_path, &path, &current, &mut layers)
                     } else {
                         list_state(&config_path, &current, &path, &mut layers)
                     };
@@ -715,6 +708,18 @@ impl LayerContext {
             current: None,
         }
     }
+
+    /// The organization policy, read once.
+    fn policy(&mut self) -> std::result::Result<wayexpand_core::OrganizationPolicy, SwitchRefusal> {
+        match self.policy.get_or_insert_with(|| {
+            crate::doctor::policy::load_policy().map_err(|error| error.to_string())
+        }) {
+            Ok(policy) => Ok(policy.clone()),
+            Err(error) => Err(SwitchRefusal::Unassessable(config_error(format!(
+                "the organization policy could not be read: {error}"
+            )))),
+        }
+    }
 }
 
 /// The library a switch to the profile at `target` would write, judged
@@ -734,8 +739,25 @@ fn switch_candidate(
         Ok(false) => return Err(SwitchRefusal::Missing),
         Err(error) => return Err(SwitchRefusal::Invalid(error)),
     }
+    // The member rule holds for the file actually read: its identity is
+    // taken before and after the load, as the daemon's loader does, so a
+    // link swapped in meanwhile is refused, never read through.
+    let identity = || {
+        wayexpand_core::profile_member_identity(target).map_err(|error| {
+            SwitchRefusal::Invalid(config_error(format!(
+                "profile is not a regular file of this user: {}",
+                error.safe_summary()
+            )))
+        })
+    };
+    let before = identity()?;
     let selected = Config::load_read_only(target)
         .map_err(|error| SwitchRefusal::Invalid(config_load_error(target, error)))?;
+    if identity()? != before {
+        return Err(SwitchRefusal::Invalid(config_error(
+            "profile was replaced while it was read; try again",
+        )));
+    }
     let invalid = |summary: String| {
         SwitchRefusal::Invalid(config_error(format!(
             "profile library is invalid: {summary}"
@@ -759,16 +781,7 @@ fn switch_candidate(
     // loading; `validate_library` checks only `snippets.d`. A failure the
     // current library already has in exactly the same way (an unrelated
     // broken layer) does not block the profile.
-    let policy = match layers.policy.get_or_insert_with(|| {
-        crate::doctor::policy::load_policy().map_err(|error| error.to_string())
-    }) {
-        Ok(policy) => policy.clone(),
-        Err(error) => {
-            return Err(SwitchRefusal::Unassessable(config_error(format!(
-                "the organization policy could not be read: {error}"
-            ))))
-        }
-    };
+    let policy = layers.policy()?;
     let library = |loaded: &wayexpand_core::LoadedConfig| {
         wayexpand_core::EffectiveLibrary::with_primary(
             config_path,
@@ -789,6 +802,56 @@ fn switch_candidate(
 
 /// How `list` labels a profile: `valid` only when a switch would accept
 /// it; `unknown` when that cannot be judged (WX-1230F-06).
+/// The active profile in `list`: its live copy is the primary library, so
+/// that is judged, by the same steps a switch applies to a candidate except
+/// the carried settings (it is their source).
+fn active_state(
+    config_path: &Path,
+    profile_file: &Path,
+    current: &std::result::Result<wayexpand_core::LoadedConfig, wayexpand_core::ConfigError>,
+    layers: &mut LayerContext,
+) -> String {
+    if profile_member_exists(profile_file).is_err() {
+        return "invalid: not a regular file of this user".into();
+    }
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return format!(
+                "unknown: the primary library could not be read ({})",
+                error.safe_summary()
+            )
+        }
+    };
+    if wayexpand_core::FleetConfig::validate_library(
+        current.config.clone(),
+        config_path.parent().unwrap_or_else(|| Path::new(".")),
+    )
+    .is_err()
+    {
+        return "invalid".into();
+    }
+    if !layers.layered {
+        return "valid".into();
+    }
+    let policy = match layers.policy() {
+        Ok(policy) => policy,
+        Err(_) => return "unknown: the organization policy could not be read".into(),
+    };
+    let current_library = layers.current.get_or_insert_with(|| {
+        wayexpand_core::EffectiveLibrary::with_primary(
+            config_path,
+            &policy,
+            current.config.clone(),
+            current.source(),
+        )
+    });
+    match current_library {
+        Ok(_) => "valid".into(),
+        Err(_) => "invalid: conflicts with the other snippet layers".into(),
+    }
+}
+
 fn list_state(
     config_path: &Path,
     current: &std::result::Result<wayexpand_core::LoadedConfig, wayexpand_core::ConfigError>,

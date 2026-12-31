@@ -136,5 +136,20 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         "{}",
         String::from_utf8_lossy(&switched.stderr)
     );
+    // The active profile is judged as the others: its live copy (the
+    // primary) conflicting with the pack is not valid.
+    let listed = run(&["profile", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listed.contains("* fine [valid]"), "{listed}");
+    private_file(
+        &primary,
+        "[[expansion]]\ntrigger = \";;team\"\nreplacement = \"mine\"\n",
+    );
+    let listed = run(&["profile", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.contains("* fine [invalid: conflicts with the other snippet layers]"),
+        "{listed}"
+    );
     fs::remove_dir_all(&home).unwrap();
 }
