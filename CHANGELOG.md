@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a profile file replaced by a link to another library was written
+  through when switching away from it, overwriting the library it pointed
+  at. Profile libraries must now be regular files of the user in the
+  profiles directory; `profile switch`, `assign-app` and the checkpoint
+  refuse a link without touching its target, and `profile list` shows such
+  a profile as invalid. The GUI now shows the warnings a successful profile
+  command reports (for example a reload the daemon did not confirm) instead
+  of a plain success (WX-1230E-09).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a

@@ -627,7 +627,8 @@ struct GuiApp {
     profile_app_assignments: Vec<AppProfileAssignment>,
     profile_loaded: bool,
     profile_error: Option<String>,
-    profile_receiver: Option<mpsc::Receiver<(ProfileOperation, Result<String, String>)>>,
+    profile_receiver:
+        Option<mpsc::Receiver<(ProfileOperation, Result<app::ProfileOutput, String>)>>,
     pack_dialog_open: bool,
     pack_candidate_path: String,
     pack_catalog_path: String,

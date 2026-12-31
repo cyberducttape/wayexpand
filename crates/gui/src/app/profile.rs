@@ -37,7 +37,10 @@ impl GuiApp {
                     .and_then(|output| {
                         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
                         if output.status.success() {
-                            Ok(stdout)
+                            Ok(ProfileOutput {
+                                stdout,
+                                notices: profile_notices(&String::from_utf8_lossy(&output.stderr)),
+                            })
                         } else {
                             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
                             Err(if stderr.is_empty() {
@@ -79,9 +82,16 @@ impl GuiApp {
             return;
         };
         self.profile_receiver = None;
+        // WX-1230E-09: a change can be saved and still report a problem
+        // (a reload the daemon did not confirm, an interrupted switch it
+        // settled); show it instead of a plain success.
+        let notices = match &result {
+            Ok(output) if !output.notices.is_empty() => Some(output.notices.join(" ")),
+            _ => None,
+        };
         match (operation, result) {
             (ProfileOperation::List, Ok(output)) => {
-                let (profiles, active, assignments) = parse_profile_list(&output);
+                let (profiles, active, assignments) = parse_profile_list(&output.stdout);
                 self.profiles = profiles;
                 self.active_profile = active;
                 self.profile_app_assignments = assignments;
@@ -94,7 +104,10 @@ impl GuiApp {
             (ProfileOperation::Switch(name), Ok(_)) | (ProfileOperation::Create(name), Ok(_)) => {
                 self.active_profile = Some(name.clone());
                 self.profile_error = None;
-                self.status = Status::success(format!("Active profile: {name}"));
+                self.status = match &notices {
+                    Some(notices) => Status::warning(format!("Active profile: {name}. {notices}")),
+                    None => Status::success(format!("Active profile: {name}")),
+                };
                 self.perform_reload();
                 self.profile_loaded = false;
                 self.start_profile_operation(ProfileOperation::List);
@@ -102,6 +115,9 @@ impl GuiApp {
             (ProfileOperation::AssignApp { .. }, Ok(_))
             | (ProfileOperation::UnassignApp(_), Ok(_)) => {
                 self.profile_error = None;
+                if let Some(notices) = notices {
+                    self.status = Status::warning(notices);
+                }
                 self.profile_loaded = false;
                 self.start_profile_operation(ProfileOperation::List);
             }
@@ -114,6 +130,33 @@ impl GuiApp {
             }
         }
     }
+}
+
+/// What a successful `wayexpand profile` run printed: its output, and the
+/// warnings and notes it reported on stderr.
+pub(crate) struct ProfileOutput {
+    pub(crate) stdout: String,
+    pub(crate) notices: Vec<String>,
+}
+
+/// The `warning:` and `note:` lines of a successful profile command.
+fn profile_notices(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            line.strip_prefix("warning: ")
+                .or_else(|| line.strip_prefix("note: "))
+        })
+        .map(|line| {
+            let mut line = line.to_owned();
+            if let Some(first) = line.get(..1) {
+                let upper = first.to_uppercase();
+                line.replace_range(..1, &upper);
+            }
+            line
+        })
+        .collect()
 }
 
 pub(crate) fn wayexpand_cli() -> std::path::PathBuf {
@@ -177,7 +220,24 @@ fn parse_profile_list(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_profile_list;
+    use super::{parse_profile_list, profile_notices};
+
+    /// WX-1230E-09: a saved change that reports a problem on stderr shows
+    /// it; other stderr text is not surfaced as a notice.
+    #[test]
+    fn warnings_of_a_successful_profile_command_are_kept() {
+        let notices = profile_notices(
+            "warning: profile is active, but the daemon did not confirm a reload: refused\nnote: finished an interrupted switch to profile work\ntrace noise\n",
+        );
+        assert_eq!(
+            notices,
+            [
+                "Profile is active, but the daemon did not confirm a reload: refused",
+                "Finished an interrupted switch to profile work",
+            ]
+        );
+        assert!(profile_notices("").is_empty());
+    }
 
     #[test]
     fn parses_cli_profile_rows_and_keeps_invalid_entries_disabled() {
