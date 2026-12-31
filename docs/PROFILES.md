@@ -36,8 +36,9 @@ content does not prove which library it was): run
 is that one, moved (the usual checks apply), or
 `--discard-unreadable-record` if it was deleted. A library whose path cannot
 be checked (permissions, a stale mount) may still be there: restore access and
-run the command again, and add `--even-if-unreachable` to the discard only if
-it is gone for good. An unreadable record is
+run the command again, and add `--even-if-unreachable` to either choice only
+if it is gone for good or moved. A choice is refused with a library that
+cannot itself be read, since it may be the record's own. An unreadable record is
 discarded only with
 `wayexpand profile recover <name> --discard-unreadable-record`. `profile
 list` reports an interrupted switch and changes nothing.
