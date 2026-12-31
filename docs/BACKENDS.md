@@ -145,7 +145,9 @@ text without raw keyboard capture or deleting existing client text. Password
 and PIN fields and known selections remain excluded; regex triggers,
 command-backed snippets, forms and `{{cursor}}` snippets are not supported in
 this mode, in every normal field, including fields whose surrounding text
-works; `wayexpand why` reports them as unsupported in preedit. Possible trigger prefixes may briefly appear as
+works. Regex triggers do not match in this mode; command and form snippets
+are refused, and `wayexpand why` reports them as unsupported in preedit.
+Possible trigger prefixes may briefly appear as
 preedit, or be temporarily hidden if the client does not display preedit. A
 terminal that reports a normal input purpose and is not listed in
 `terminal_apps` cannot be told apart from an ordinary field in this mode, so

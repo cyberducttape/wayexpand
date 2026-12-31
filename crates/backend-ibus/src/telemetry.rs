@@ -53,8 +53,8 @@ pub enum IbusRefusal {
     /// `terminal_paste_allow_multiline_typing` is off (WX-1230F-10).
     MultilineConsent,
     /// IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`)
-    /// cannot apply this kind of snippet: command output and forms arrive
-    /// after the key, and a regex match cannot be confirmed from held text.
+    /// cannot apply this kind of snippet: command output and form values
+    /// arrive after the key.
     PreeditUnsupported,
 }
 
@@ -957,8 +957,8 @@ pub enum IbusFieldVerdict {
     Policy,
     /// A multiline replacement waits for the explicit multiline consent.
     MultilineConsent,
-    /// The snippet is a kind IBus preedit cannot apply (a command, a form
-    /// or a regex trigger).
+    /// The snippet is a kind IBus preedit cannot apply (a command or a
+    /// form).
     PreeditUnsupported,
     /// The engine saw no keys in this field.
     Idle,
@@ -1137,7 +1137,7 @@ impl IbusFieldVerdict {
                 "the replacement contains line breaks or tabs, which IBus preedit commits only with `terminal_paste_allow_multiline_typing = true` (a newline in a terminal can run a command; in this mode a terminal that is not in `terminal_apps` cannot be told from an ordinary field)"
             }
             Self::PreeditUnsupported => {
-                "IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`) cannot apply this snippet: command-backed snippets and forms finish after the key, and regex triggers cannot be confirmed from held text. Use a literal trigger with plain text here, or Quick Picker"
+                "IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`) cannot apply this snippet: command-backed snippets and forms finish after the key. Use a plain-text snippet here, or Quick Picker (regex triggers do not match in preedit at all)"
             }
             Self::Idle => "no keys were seen in this field",
             Self::EvdevRoute => "this app is assigned to the app-scoped evdev route (settings.terminal_apps or raw_capture_apps), which expands here instead of IBus",

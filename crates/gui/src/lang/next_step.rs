@@ -497,13 +497,13 @@ impl Strings {
                 "Cuplikan ini berisi baris baru atau tab, yang hanya diketik WayExpand melalui praedit IBus setelah Anda mengizinkan pengetikan multibaris; pemicu dibiarkan seperti yang diketik."
             }
             (Problem::SnippetUnsupportedInPreedit, En) => {
-                "This snippet runs a command, opens a form or uses a regex trigger, which WayExpand cannot apply through IBus preedit in this field; the trigger was left as typed."
+                "This snippet runs a command or opens a form, which WayExpand cannot apply through IBus preedit in this field; the trigger was left as typed."
             }
             (Problem::SnippetUnsupportedInPreedit, De) => {
-                "Dieser Textbaustein führt einen Befehl aus, öffnet ein Formular oder nutzt einen Regex-Auslöser; das kann WayExpand in diesem Feld nicht über die IBus-Vorbearbeitung anwenden. Der Auslöser blieb wie getippt."
+                "Dieser Textbaustein führt einen Befehl aus oder öffnet ein Formular; das kann WayExpand in diesem Feld nicht über die IBus-Vorbearbeitung anwenden. Der Auslöser blieb wie getippt."
             }
             (Problem::SnippetUnsupportedInPreedit, Id) => {
-                "Cuplikan ini menjalankan perintah, membuka formulir, atau memakai pemicu regex, yang tidak dapat diterapkan WayExpand melalui praedit IBus di kolom ini; pemicu dibiarkan seperti yang diketik."
+                "Cuplikan ini menjalankan perintah atau membuka formulir, yang tidak dapat diterapkan WayExpand melalui praedit IBus di kolom ini; pemicu dibiarkan seperti yang diketik."
             }
             (Problem::IbusFieldTypeUnknown, En) => {
                 "IBus did not identify this as a normal text field, so WayExpand left capture off."
@@ -1230,13 +1230,13 @@ impl Strings {
                 "Setel `terminal_paste_allow_multiline_typing = true` hanya jika baris baru boleh diketik ke setiap kolom yang dilayani mode ini, termasuk terminal (baris baru di terminal dapat menjalankan perintah); tambahkan terminal Anda ke `terminal_apps`. Jika tidak, pertahankan cuplikan dalam satu baris."
             }
             (Problem::SnippetUnsupportedInPreedit, En) => {
-                "Use a literal trigger with a plain-text replacement in this field, or open Quick Picker to copy the snippet. Command, form and regex snippets work only where the application reports the text around the cursor."
+                "Use a literal trigger with a plain-text replacement in this field, or open Quick Picker to copy the snippet. Command and form snippets work only where the application reports the text around the cursor."
             }
             (Problem::SnippetUnsupportedInPreedit, De) => {
-                "Nutzen Sie in diesem Feld einen wörtlichen Auslöser mit reinem Text, oder kopieren Sie den Baustein über den Schnellwähler. Befehls-, Formular- und Regex-Bausteine funktionieren nur, wo die Anwendung den Text um den Cursor meldet."
+                "Nutzen Sie in diesem Feld einen wörtlichen Auslöser mit reinem Text, oder kopieren Sie den Baustein über den Schnellwähler. Befehls- und Formularbausteine funktionieren nur, wo die Anwendung den Text um den Cursor meldet."
             }
             (Problem::SnippetUnsupportedInPreedit, Id) => {
-                "Gunakan pemicu literal dengan pengganti teks biasa di kolom ini, atau buka Quick Picker untuk menyalin cuplikan. Cuplikan perintah, formulir, dan regex hanya berfungsi jika aplikasi melaporkan teks di sekitar kursor."
+                "Gunakan pemicu literal dengan pengganti teks biasa di kolom ini, atau buka Quick Picker untuk menyalin cuplikan. Cuplikan perintah dan formulir hanya berfungsi jika aplikasi melaporkan teks di sekitar kursor."
             }
             (Problem::IbusFieldTypeUnknown, En) => {
                 "Run the real-application test in a normal text field. If capture remains unavailable, switch away from WayExpand and back, then retry; field-type checks stay enabled to protect sensitive inputs."

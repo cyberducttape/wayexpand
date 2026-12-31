@@ -1436,8 +1436,9 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   deletion. Password/PIN fields and known selections remain excluded; regex
   triggers, command-backed snippets, forms and `{{cursor}}` snippets are not
   supported in this mode, in every normal field it serves, even where the
-  surrounding text would work (they are refused, and reported as
-  `snippet-unsupported-in-preedit` or, for `{{cursor}}`, `refused-by-policy`).
+  surrounding text would work. Regex triggers do not match; command and form
+  snippets are refused as `snippet-unsupported-in-preedit`, and `{{cursor}}`
+  snippets as `refused-by-policy`.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed
