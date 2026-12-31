@@ -3,7 +3,12 @@
 //! the IBus engine merge on top (here an installed pack), not only the
 //! profile file and `snippets.d`.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::Command,
+};
 
 fn private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
@@ -88,6 +93,41 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         "{listed}"
     );
     assert!(listed.contains("  fine [valid]"), "{listed}");
+    // WX-1230F-06: a linked profile is invalid; an unreadable primary makes
+    // the others unknown, never valid; and list changes nothing.
+    std::os::unix::fs::symlink(profiles.join("fine.toml"), profiles.join("linked.toml")).unwrap();
+    let good_primary = fs::read(&primary).unwrap();
+    private_file(&primary, "not valid = [toml");
+    let snapshot = |dir: &Path| {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                (path.clone(), meta.len(), meta.mode(), fs::read(&path).ok())
+            })
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = (snapshot(&library), snapshot(&profiles));
+    let listed = run(&["profile", "list"]);
+    assert!(listed.status.success());
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.contains("  fine [unknown: the primary library could not be read"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("  linked [invalid: not a regular file of this user]"),
+        "{listed}"
+    );
+    assert!(!listed.contains("[valid]"), "{listed}");
+    assert_eq!((snapshot(&library), snapshot(&profiles)), before);
+    assert!(!run(&["profile", "switch", "linked"]).status.success());
+    fs::remove_file(profiles.join("linked.toml")).unwrap();
+    fs::write(&primary, good_primary).unwrap();
+
     // `switch` agrees with what `list` said.
     assert!(!run(&["profile", "switch", "clash"]).status.success());
     let switched = run(&["profile", "switch", "fine"]);

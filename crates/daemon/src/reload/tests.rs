@@ -1686,6 +1686,39 @@ fn a_profile_inherits_the_primary_installation_settings() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+/// WX-1230F-07: a served profile replaced by a link to a valid library is
+/// refused, not read through: its snippets are never sourced, and the
+/// profile fails closed. The primary keeps its symlink support.
+#[test]
+fn a_profile_replaced_by_a_link_is_not_served() {
+    let (directory, base_path) = isolated_temporary_config();
+    let profiles = directory.join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o700)).unwrap();
+    write_config(&base_path, &config_text("base"));
+    let outside = directory.join("outside.toml");
+    write_config(&outside, &config_text("outside"));
+    let profile = profiles.join("work.toml");
+    write_config(&profile, &config_text("work"));
+    let mut config =
+        ReloadableConfig::load_with_policy(&base_path, OrganizationPolicy::default()).unwrap();
+    config.switch_path(profile.clone());
+    config.finish_pending_reload();
+    assert!(config.healthy());
+
+    fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink(&outside, &profile).unwrap();
+    config.reload_now();
+    config.finish_pending_reload();
+    assert_eq!(config.status_state(), "reload-rejected");
+    let results = config.engine.process(InputEvent::Text(":x".into()));
+    assert!(
+        results.iter().all(|result| result.insert != "outside"),
+        "a linked profile was read through"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
 /// WX-1229D-04: while a profile is served, an edit to the primary library's
 /// installation settings reaches it through the watcher alone, with the
 /// integrity poll held off and no explicit reload.

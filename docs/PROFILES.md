@@ -19,7 +19,34 @@ with the installation settings of the primary library and the snippet layers
 served on top of it (installed packs, organization snippets, `snippets.d`). A
 profile that is fine on its own but defines a trigger one of those layers
 also defines is listed as `[invalid: conflicts with the other snippet
-layers]`.
+layers]`. When the primary library (or the organization policy) cannot
+be read, a profile is listed as `[unknown: …]` with the reason, never as
+valid. The active profile is judged by the primary library, which is its live
+copy; its file in `profiles/` is only the last checkpoint. `list` never
+writes anything.
+
+A switch writes two files: the primary library, then `profiles/active`. It
+records its intent in `profiles/switch-journal` first, so a switch cut short
+(a crash or power loss between the two) is settled by the next profile
+change: if the primary library is still the old one the switch is undone, if
+it is already the new one the switch is finished. If the library was edited
+after the interruption, which profile those edits belong to cannot be told;
+nothing is written until you say so with `wayexpand profile recover <name>`
+(one of the two profiles of that switch, or `--no-active` for no profile),
+which changes only the marker. An activation that reports an error is treated
+the same way unless the library is verifiably the old one. The record names
+the library it belongs to: with several libraries in one directory, only a
+command for that library settles it. An unreadable record is discarded only
+with `wayexpand profile recover <name> --discard-unreadable-record`. `profile
+list` reports an interrupted switch and changes nothing.
+
+Each profile must be a regular file owned by you in the `profiles` directory.
+A profile that is a symbolic link (to a library elsewhere) or another kind of
+file is refused everywhere: `profile switch`, `assign-app`, `recover` and the
+checkpoint never read or write through it, `profile list` shows it as
+invalid, and the daemon and IBus engine do not serve it, so the applications
+assigned to it pause until it is replaced by a copy of the library. Hard links
+are not refused. The primary library itself may still be a symbolic link.
 
 ### Which settings a profile controls
 

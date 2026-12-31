@@ -13,7 +13,7 @@ pub(crate) fn profile_command(args: Args) -> Result<()> {
 }
 
 fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
+    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
         let mut assume_yes = false;
@@ -50,14 +50,23 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     if action != "list" && name.is_none() {
         usage_bail!("{USAGE}");
     }
-    let config_path = args
-        .next()
+    let mut discard_unreadable_record = false;
+    let mut rest: Vec<String> = args.collect();
+    if action == "recover" {
+        rest.retain(|argument| {
+            let flag = argument == "--discard-unreadable-record";
+            discard_unreadable_record |= flag;
+            !flag
+        });
+    }
+    if rest.len() > 1 {
+        usage_bail!("{USAGE}");
+    }
+    let config_path = rest
+        .pop()
         .map(crate::args::config_path_arg)
         .transpose()?
         .unwrap_or_else(default_config_path);
-    if args.next().is_some() {
-        usage_bail!("{USAGE}");
-    }
     let root = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -89,9 +98,29 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some(lock_profiles(&root)?)
     };
     let active_path = root.join("active");
+    if action == "recover" {
+        return recover_switch_command(
+            &root,
+            &active_path,
+            &config_path,
+            name.as_deref().unwrap(),
+            discard_unreadable_record,
+        );
+    }
     if action != "list" {
+        // WX-1230E-03: settle an interrupted switch before anything reads
+        // the marker or checkpoints the library over a profile.
+        if let Some(note) = settle_interrupted_switch(&root, &active_path, &config_path)? {
+            eprintln!("{note}");
+        }
         if let Some(name) = repair_reserved_active_marker(&active_path)? {
             reserved_marker_note(&name);
+        }
+    } else if root_present {
+        match read_switch_journal(&root) {
+            Ok(Some(journal)) => println!("{}", journal.interrupted_note()),
+            Ok(None) => {}
+            Err(error) => println!("note: {error:#}"),
         }
     }
     let active = read_profile_active(&active_path)?;
@@ -112,7 +141,10 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             // as `switch` judges it: with the installation settings carried
             // from the primary library and the snippet layers the daemon
             // and the IBus engine merge on top. Read-only.
-            let current = Config::load_read_only(&config_path).ok();
+            // Never `.ok()`: an unreadable primary makes every profile
+            // `unknown`, not `valid` (WX-1230F-06).
+            let current = Config::load_read_only(&config_path);
+            let mut layers = LayerContext::new(&config_path);
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
             {
@@ -126,20 +158,19 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     let Some(profile) = path.file_stem().and_then(|value| value.to_str()) else {
                         continue;
                     };
-                    let state = match Config::load_read_only(&path) {
-                        Ok(loaded) => match wayexpand_core::FleetConfig::validate_library(
-                            loaded.config.clone(),
-                            config_path.parent().unwrap_or_else(|| Path::new(".")),
-                        ) {
-                            Ok(()) => match &current {
-                                Some(current) => {
-                                    profile_effective_state(&config_path, current, &loaded)
-                                }
-                                None => "valid",
-                            },
-                            Err(_) => "invalid",
-                        },
-                        Err(_) => "invalid",
+                    // The active profile's file is only a checkpoint; its
+                    // live copy is the primary library, judged instead.
+                    let state = if active.as_deref() == Some(profile) {
+                        match (profile_member_exists(&path), &current) {
+                            (Err(_), _) => "invalid: not a regular file of this user".into(),
+                            (Ok(_), Ok(_)) => "valid".into(),
+                            (Ok(_), Err(error)) => format!(
+                                "unknown: the primary library could not be read ({})",
+                                error.safe_summary()
+                            ),
+                        }
+                    } else {
+                        list_state(&config_path, &current, &path, &mut layers)
                     };
                     println!(
                         "{}{} [{state}]",
@@ -203,35 +234,71 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Ok(());
             }
             let target = root.join(format!("{name}.toml"));
-            let selected = Config::load_read_only(&target)
-                .map_err(|error| config_load_error(&target, error))?;
+            if !profile_member_exists(&target)? {
+                bail!("profile {name} does not exist");
+            }
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
-            // WX-1229C-05: the installation settings `wayexpand setup` chose
-            // stay; the profile brings its snippets and library settings.
-            let selected = wayexpand_core::InstallationSettings::carry_into(&selected, &current)
-                .map_err(|error| {
-                    config_error(format!(
-                        "profile library is invalid: {}",
-                        error.safe_summary()
-                    ))
-                })?;
-            wayexpand_core::FleetConfig::validate_library(
-                selected.config.clone(),
-                config_path.parent().unwrap_or_else(|| Path::new(".")),
-            )
-            .map_err(|error| {
-                config_error(format!(
-                    "profile library is invalid: {}",
-                    error.safe_summary()
-                ))
-            })?;
-            ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
+            let selected = match switch_candidate(
+                &config_path,
+                &current,
+                &target,
+                &mut LayerContext::new(&config_path),
+            ) {
+                Ok(selected) => selected,
+                Err(SwitchRefusal::Missing) => bail!("profile {name} does not exist"),
+                Err(
+                    SwitchRefusal::Invalid(error)
+                    | SwitchRefusal::LayerConflict(error)
+                    | SwitchRefusal::Unassessable(error),
+                ) => return Err(error),
+            };
             if let Some(active_profile) = active.as_deref() {
                 checkpoint_profile(&root, active_profile, current.source())?;
             }
-            let activated =
-                activate_profile_text(&config_path, selected.source(), &current.revision)?;
+            fault_point("after-checkpoint")?;
+            // WX-1230E-03: the primary library and the marker are two
+            // files. Record the intent durably first, so an interruption
+            // between them is finished or undone by the next profile
+            // change instead of checkpointing one profile's library over
+            // another's.
+            write_switch_journal(
+                &root,
+                &SwitchJournal {
+                    primary: journal_primary(&config_path)?,
+                    from: active.clone(),
+                    to: name.to_owned(),
+                    before: library_digest(current.source().as_bytes()),
+                    after: library_digest(selected.source().as_bytes()),
+                },
+            )?;
+            fault_point("after-journal")?;
+            let activated = match fault_point("activation-refused")
+                .and_then(|()| {
+                    activate_profile_text(&config_path, selected.source(), &current.revision)
+                })
+                // A commit reported as failed after the bytes landed
+                // (durability uncertain, rollback failed).
+                .and_then(|activated| fault_point("activation-uncertain").map(|()| activated))
+            {
+                Ok(activated) => activated,
+                Err(error) => {
+                    // WX-1230F-02: an error does not prove that nothing
+                    // was replaced (a commit whose durability is
+                    // uncertain, a failed rollback). The record goes
+                    // only when the library is verifiably the old one.
+                    if primary_digest(&config_path).as_deref()
+                        == Some(library_digest(current.source().as_bytes()).as_str())
+                    {
+                        let _ = remove_switch_journal(&root);
+                        return Err(error);
+                    }
+                    return Err(error.context(format!(
+                            "the library may already hold profile {name}; the switch record is kept, so the next profile change finishes or undoes it from the library's content (or run `wayexpand profile recover`)"
+                        )));
+                }
+            };
+            fault_point("after-primary")?;
             if let Err(error) = write_profile_active(&active_path, name) {
                 // Put the library back only if nothing replaced the profile
                 // just written, and say so when it could not be put back.
@@ -248,7 +315,21 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                         Err(other) => Err(other.into()),
                     },
                 };
+                // Only a verified old library and old marker end the record.
+                if restored.is_ok()
+                    && marker.is_ok()
+                    && primary_digest(&config_path).as_deref()
+                        == Some(library_digest(current.source().as_bytes()).as_str())
+                {
+                    let _ = remove_switch_journal(&root);
+                }
                 return Err(profile_rollback_error(error, restored, marker, name));
+            }
+            fault_point("after-marker")?;
+            if let Err(error) = remove_switch_journal(&root) {
+                // The switch itself is complete; the record is settled (as
+                // finished) by the next profile change.
+                eprintln!("warning: profile {name} is active, but its switch record could not be removed: {error:#}");
             }
             let same_as_default = std::fs::canonicalize(&config_path)
                 .ok()
@@ -310,21 +391,27 @@ fn update_app_profile_assignment(
     if let Some(name) = profile {
         validate_profile_name(name)?;
         let profile_path = root.join(format!("{name}.toml"));
-        let config = Config::load_read_only(&profile_path)
-            .map_err(|error| config_load_error(&profile_path, error))?;
-        wayexpand_core::FleetConfig::validate_library(
-            config.config.clone(),
-            config_path.parent().unwrap_or_else(|| Path::new(".")),
-        )
-        .map_err(|error| {
-            config_error(format!(
-                "profile library is invalid: {}",
-                error.safe_summary()
-            ))
-        })?;
+        if !profile_member_exists(&profile_path)? {
+            bail!("profile {name} does not exist");
+        }
+        // Judged as the daemon serves it: with the primary's installation
+        // settings and the snippet layers (WX-1230F-06).
         let current = Config::load_read_only(config_path)
             .map_err(|error| config_load_error(config_path, error))?;
-        ensure_profile_loads_with_layers(config_path, &current, &config)?;
+        match switch_candidate(
+            config_path,
+            &current,
+            &profile_path,
+            &mut LayerContext::new(config_path),
+        ) {
+            Ok(_) => {}
+            Err(SwitchRefusal::Missing) => bail!("profile {name} does not exist"),
+            Err(
+                SwitchRefusal::Invalid(error)
+                | SwitchRefusal::LayerConflict(error)
+                | SwitchRefusal::Unassessable(error),
+            ) => return Err(error),
+        }
     }
     // One serialized read-modify-write: a concurrent assignment (another
     // CLI run, or the GUI, which runs this command) is applied after this
@@ -568,47 +655,91 @@ fn activate_profile_text(
     })
 }
 
-/// A portably valid profile's state in `profile list`, by the checks
-/// `switch` applies (WX-1230E-08): `valid` only when it would be accepted.
-/// A failure the primary library already has in the same way (an unrelated
-/// broken layer) does not make the profile invalid, as for `switch`.
-fn profile_effective_state(
-    config_path: &Path,
-    current: &wayexpand_core::LoadedConfig,
-    profile: &wayexpand_core::LoadedConfig,
-) -> &'static str {
-    let Ok(selected) = wayexpand_core::InstallationSettings::carry_into(profile, current) else {
-        return "invalid";
-    };
-    if wayexpand_core::FleetConfig::validate_library(
-        selected.config.clone(),
-        config_path.parent().unwrap_or_else(|| Path::new(".")),
-    )
-    .is_err()
-    {
-        return "invalid";
-    }
-    match ensure_profile_loads_with_layers(config_path, current, &selected) {
-        Ok(()) => "valid",
-        Err(_) => "invalid: conflicts with the other snippet layers",
+/// Why a profile cannot be switched to, kept typed so `list` can tell a
+/// profile that is wrong from one it could not judge (WX-1230F-06).
+enum SwitchRefusal {
+    /// No such profile file.
+    Missing,
+    /// The profile file, or the library it holds, is unusable.
+    Invalid(anyhow::Error),
+    /// It defines a trigger the snippet layers served on top also define.
+    LayerConflict(anyhow::Error),
+    /// What it would be judged against (the organization policy) could not
+    /// be read: neither valid nor invalid.
+    Unassessable(anyhow::Error),
+}
+
+/// The organization policy and the current library's effective library,
+/// computed once per `list` rather than once per profile.
+struct LayerContext {
+    layered: bool,
+    policy: Option<Result<wayexpand_core::OrganizationPolicy, String>>,
+    current:
+        Option<Result<wayexpand_core::EffectiveLibrary, wayexpand_core::EffectiveLibraryError>>,
+}
+
+impl LayerContext {
+    fn new(config_path: &Path) -> Self {
+        Self {
+            layered: wayexpand_core::serves_standard_layers(config_path),
+            policy: None,
+            current: None,
+        }
     }
 }
 
-/// Refuse a profile the daemon could not serve. The daemon merges the same
-/// snippet layers (installed packs, organization snippets, `snippets.d`)
-/// on top of a profile as on top of the default library, and a trigger
-/// defined in two of them stops it loading; `validate_library` checks only
-/// `snippets.d`. A failure the current library already has in exactly the
-/// same way (an unrelated broken layer) does not block the profile.
-fn ensure_profile_loads_with_layers(
+/// The library a switch to the profile at `target` would write, judged
+/// exactly as `switch` judges it, in this order: the member rule (a regular
+/// file of this user), the library itself, the installation settings
+/// carried from the primary, the library's own validation, then the
+/// snippet layers the daemon and the IBus engine merge on top. Shared by
+/// `switch` and `list` (WX-1230E-08, WX-1230F-06). Read-only.
+fn switch_candidate(
     config_path: &Path,
     current: &wayexpand_core::LoadedConfig,
-    profile: &wayexpand_core::LoadedConfig,
-) -> Result<()> {
-    if !wayexpand_core::serves_standard_layers(config_path) {
-        return Ok(());
+    target: &Path,
+    layers: &mut LayerContext,
+) -> std::result::Result<wayexpand_core::LoadedConfig, SwitchRefusal> {
+    match profile_member_exists(target) {
+        Ok(true) => {}
+        Ok(false) => return Err(SwitchRefusal::Missing),
+        Err(error) => return Err(SwitchRefusal::Invalid(error)),
     }
-    let policy = crate::doctor::policy::load_policy()?;
+    let selected = Config::load_read_only(target)
+        .map_err(|error| SwitchRefusal::Invalid(config_load_error(target, error)))?;
+    let invalid = |summary: String| {
+        SwitchRefusal::Invalid(config_error(format!(
+            "profile library is invalid: {summary}"
+        )))
+    };
+    // WX-1229C-05: the installation settings `wayexpand setup` chose stay;
+    // the profile brings its snippets and library settings.
+    let selected = wayexpand_core::InstallationSettings::carry_into(&selected, current)
+        .map_err(|error| invalid(error.safe_summary()))?;
+    wayexpand_core::FleetConfig::validate_library(
+        selected.config.clone(),
+        config_path.parent().unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(|error| invalid(error.safe_summary()))?;
+    if !layers.layered {
+        return Ok(selected);
+    }
+    // The daemon merges the same snippet layers (installed packs,
+    // organization snippets, `snippets.d`) on top of a profile as on top of
+    // the default library, and a trigger defined in two of them stops it
+    // loading; `validate_library` checks only `snippets.d`. A failure the
+    // current library already has in exactly the same way (an unrelated
+    // broken layer) does not block the profile.
+    let policy = match layers.policy.get_or_insert_with(|| {
+        crate::doctor::policy::load_policy().map_err(|error| error.to_string())
+    }) {
+        Ok(policy) => policy.clone(),
+        Err(error) => {
+            return Err(SwitchRefusal::Unassessable(config_error(format!(
+                "the organization policy could not be read: {error}"
+            ))))
+        }
+    };
     let library = |loaded: &wayexpand_core::LoadedConfig| {
         wayexpand_core::EffectiveLibrary::with_primary(
             config_path,
@@ -617,12 +748,47 @@ fn ensure_profile_loads_with_layers(
             loaded.source(),
         )
     };
-    match wayexpand_core::candidate_regresses(&library(current), library(profile)) {
-        None => Ok(()),
-        Some(error) => Err(config_error(format!(
+    let current_library = layers.current.get_or_insert_with(|| library(current));
+    match wayexpand_core::candidate_regresses(current_library, library(&selected)) {
+        None => Ok(selected),
+        Some(error) => Err(SwitchRefusal::LayerConflict(config_error(format!(
             "the profile would not load with the other snippet layers: {}",
             error.safe_summary()
-        ))),
+        )))),
+    }
+}
+
+/// How `list` labels a profile: `valid` only when a switch would accept
+/// it; `unknown` when that cannot be judged (WX-1230F-06).
+fn list_state(
+    config_path: &Path,
+    current: &std::result::Result<wayexpand_core::LoadedConfig, wayexpand_core::ConfigError>,
+    target: &Path,
+    layers: &mut LayerContext,
+) -> String {
+    // The member rule first: a link or other file is invalid even when the
+    // primary cannot be read.
+    if profile_member_exists(target).is_err() {
+        return "invalid: not a regular file of this user".into();
+    }
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return format!(
+                "unknown: the primary library could not be read ({})",
+                error.safe_summary()
+            )
+        }
+    };
+    match switch_candidate(config_path, current, target, layers) {
+        Ok(_) => "valid".into(),
+        Err(SwitchRefusal::Missing | SwitchRefusal::Invalid(_)) => "invalid".into(),
+        Err(SwitchRefusal::LayerConflict(_)) => {
+            "invalid: conflicts with the other snippet layers".into()
+        }
+        Err(SwitchRefusal::Unassessable(_)) => {
+            "unknown: the organization policy could not be read".into()
+        }
     }
 }
 
@@ -686,11 +852,155 @@ fn prepare_profile_root(root: &Path) -> Result<()> {
 }
 
 fn write_profile_active(path: &Path, name: &str) -> Result<()> {
+    write_private_file(path, name.as_bytes(), "profile state")
+}
+
+/// The record of a profile switch in progress (WX-1230E-03), written
+/// before the primary library is replaced and removed once the marker
+/// names the new profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchJournal {
+    /// The primary library the switch replaced (canonical path): profiles
+    /// of several libraries in one directory share this record, so it is
+    /// settled only against its own library (WX-1230F-04).
+    primary: String,
+    from: Option<String>,
+    to: String,
+    /// SHA-256 of the primary library before and after the switch.
+    before: String,
+    after: String,
+}
+
+const SWITCH_JOURNAL_FILE: &str = "switch-journal";
+const SWITCH_JOURNAL_HEADER: &str = "wayexpand-profile-switch 2";
+const MAX_SWITCH_JOURNAL_BYTES: u64 = 8192;
+
+impl SwitchJournal {
+    fn encode(&self) -> String {
+        format!(
+            "{SWITCH_JOURNAL_HEADER}\nprimary={}\nfrom={}\nto={}\nbefore={}\nafter={}\n",
+            self.primary,
+            self.from.as_deref().unwrap_or(""),
+            self.to,
+            self.before,
+            self.after
+        )
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != SWITCH_JOURNAL_HEADER {
+            return None;
+        }
+        let mut field = |key: &str| {
+            lines
+                .next()?
+                .strip_prefix(key)?
+                .strip_prefix('=')
+                .map(str::to_owned)
+        };
+        let primary = field("primary")?;
+        let from = field("from")?;
+        let to = field("to")?;
+        let before = field("before")?;
+        let after = field("after")?;
+        let name_ok = |name: &str| wayexpand_core::profile_name_problem(name).is_none();
+        let digest_ok = |digest: &str| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        (primary.starts_with('/')
+            && (from.is_empty() || name_ok(&from))
+            && name_ok(&to)
+            && digest_ok(&before)
+            && digest_ok(&after))
+        .then(|| Self {
+            primary,
+            from: (!from.is_empty()).then_some(from),
+            to,
+            before,
+            after,
+        })
+    }
+
+    fn origin_label(&self) -> String {
+        self.from
+            .as_deref()
+            .map_or_else(|| "no profile".to_owned(), |name| format!("profile {name}"))
+    }
+
+    fn interrupted_note(&self) -> String {
+        format!(
+            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>` (or `--no-active`) naming the profile the current library belongs to",
+            self.primary,
+            self.origin_label(),
+            self.to
+        )
+    }
+}
+
+/// The canonical primary path a switch record is bound to; a path that
+/// cannot be written on one line is refused rather than recorded wrongly.
+fn journal_primary(config_path: &Path) -> Result<String> {
+    let canonical = std::fs::canonicalize(config_path).map_err(|error| {
+        config_error(format!(
+            "could not resolve the library {}: {error}",
+            config_path.display()
+        ))
+    })?;
+    canonical
+        .to_str()
+        .filter(|path| !path.contains('\n'))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            config_error(format!(
+                "the library path {} cannot be recorded for a safe profile switch",
+                canonical.display()
+            ))
+        })
+}
+
+/// The digest of the library on disk now; `None` when it cannot be read.
+fn primary_digest(config_path: &Path) -> Option<String> {
+    std::fs::read(config_path)
+        .ok()
+        .map(|bytes| library_digest(&bytes))
+}
+
+/// Whether `journal` belongs to the library at `config_path`.
+fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
+    journal_primary(config_path).is_ok_and(|primary| primary == journal.primary)
+}
+
+/// A profile a marker may name after recovery: a regular file of this
+/// user, not a link (WX-1230F-04).
+fn recoverable_profile(root: &Path, name: &str) -> Result<()> {
+    validate_profile_name(name)?;
+    // The same member rule as switch (WX-1230F-04, -07).
+    if !profile_member_exists(&root.join(format!("{name}.toml")))? {
+        bail!("profile {name} does not exist; nothing was changed");
+    }
+    Ok(())
+}
+
+fn library_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Replace `path` with `bytes` durably: a private temporary file, synced,
+/// renamed over it, and the directory synced.
+fn write_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| config_error("profile state has no parent"))?;
+        .ok_or_else(|| config_error(format!("{what} has no parent")))?;
     let temporary = parent.join(format!(
-        ".active-{}-{}",
+        ".{}-{}-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state"),
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -702,17 +1012,275 @@ fn write_profile_active(path: &Path, name: &str) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .map_err(|error| config_error(format!("could not create profile state: {error}")))?;
+        .map_err(|error| config_error(format!("could not create {what}: {error}")))?;
     use std::io::Write;
-    file.write_all(name.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|error| config_error(format!("could not write profile state: {error}")))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|error| config_error(format!("could not activate profile state: {error}")))?;
-    std::fs::File::open(parent)
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(config_error(format!("could not write {what}: {error}")));
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(config_error(format!("could not commit {what}: {error}")));
+    }
+    sync_directory(parent)
+}
+
+fn sync_directory(directory: &Path) -> Result<()> {
+    std::fs::File::open(directory)
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| config_error(format!("could not sync profiles directory: {error}")))?;
+        .map_err(|error| config_error(format!("could not sync profiles directory: {error}")))
+}
+
+fn write_switch_journal(root: &Path, journal: &SwitchJournal) -> Result<()> {
+    write_private_file(
+        &root.join(SWITCH_JOURNAL_FILE),
+        journal.encode().as_bytes(),
+        "profile switch record",
+    )
+}
+
+fn remove_switch_journal(root: &Path) -> Result<()> {
+    match std::fs::remove_file(root.join(SWITCH_JOURNAL_FILE)) {
+        Ok(()) => sync_directory(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(config_error(format!(
+            "could not remove the profile switch record: {error}"
+        ))),
+    }
+}
+
+/// Read the switch record without following links, as a private regular
+/// file of this user; `None` when there is none.
+fn read_switch_journal(root: &Path) -> Result<Option<SwitchJournal>> {
+    let path = root.join(SWITCH_JOURNAL_FILE);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_error(format!(
+                "could not open the profile switch record {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    let metadata = file.metadata().map_err(|error| {
+        config_error(format!(
+            "could not inspect the profile switch record: {error}"
+        ))
+    })?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_SWITCH_JOURNAL_BYTES
+    {
+        bail!(
+            "the profile switch record {} is not a private file of this user; inspect it, then remove it",
+            path.display()
+        );
+    }
+    let mut text = String::new();
+    file.take(MAX_SWITCH_JOURNAL_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            config_error(format!("could not read the profile switch record: {error}"))
+        })?;
+    SwitchJournal::decode(&text).map(Some).ok_or_else(|| {
+        config_error(format!(
+            "the profile switch record {} is unreadable; run `wayexpand profile recover <name>` naming the profile the current library belongs to",
+            path.display()
+        ))
+    })
+}
+
+/// Point the marker at `profile`, or remove it for none.
+fn set_profile_marker(active_path: &Path, profile: Option<&str>) -> Result<()> {
+    match profile {
+        Some(name) => write_profile_active(active_path, name),
+        None => match std::fs::remove_file(active_path) {
+            Ok(()) => active_path.parent().map_or(Ok(()), sync_directory),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(config_error(format!(
+                "could not clear the active profile: {error}"
+            ))),
+        },
+    }
+}
+
+/// Finish or undo a switch that was interrupted between replacing the
+/// primary library and committing the marker (WX-1230E-03). The primary
+/// library decides: still the old library, the switch is undone; already
+/// the new one, it is finished. Anything else was edited since, and which
+/// profile those edits belong to cannot be told: nothing is changed and
+/// the user is asked. Idempotent; called under the profiles lock.
+fn settle_interrupted_switch(
+    root: &Path,
+    active_path: &Path,
+    config_path: &Path,
+) -> Result<Option<String>> {
+    let Some(journal) = read_switch_journal(root)? else {
+        return Ok(None);
+    };
+    if !journal_is_for(&journal, config_path) {
+        bail!(
+            "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
+            journal.primary
+        );
+    }
+    let primary = std::fs::read(config_path).map_err(|error| {
+        config_error(format!(
+            "an interrupted profile switch was found, but the library {} could not be read to settle it: {error}",
+            config_path.display()
+        ))
+    })?;
+    let digest = library_digest(&primary);
+    // Identical old and new libraries: the switch is finished, as asked.
+    let (marker, note) = if digest == journal.after {
+        (
+            Some(journal.to.as_str()),
+            format!(
+                "note: finished an interrupted switch to profile {}",
+                journal.to
+            ),
+        )
+    } else if digest == journal.before {
+        (
+            journal.from.as_deref(),
+            format!(
+                "note: undid an interrupted switch to profile {}; {} stays active",
+                journal.to,
+                journal.origin_label()
+            ),
+        )
+    } else {
+        bail!(
+            "a switch from {} to profile {} was interrupted, and the library has been edited since, so which profile it belongs to cannot be told. Nothing was changed. Run `wayexpand profile recover {}` or `wayexpand profile recover {}` naming the profile the current library belongs to; no profile is overwritten",
+            journal.origin_label(),
+            journal.to,
+            journal.from.as_deref().unwrap_or("--no-active"),
+            journal.to
+        );
+    };
+    // The marker may name only a profile that is really there.
+    if let Some(name) = marker {
+        recoverable_profile(root, name).map_err(|error| {
+            error.context("the interrupted profile switch cannot be settled automatically; run `wayexpand profile recover <name>` or `--no-active`")
+        })?;
+    }
+    set_profile_marker(active_path, marker)?;
+    remove_switch_journal(root)?;
+    Ok(Some(note))
+}
+
+/// `wayexpand profile recover <name>`: say which profile the current
+/// library belongs to after an interrupted switch. Only the marker and the
+/// record change; no library or profile is written.
+fn recover_switch_command(
+    root: &Path,
+    active_path: &Path,
+    config_path: &Path,
+    name: &str,
+    discard_unreadable_record: bool,
+) -> Result<()> {
+    // `--no-active` (never a profile name) means no profile; a profile
+    // called `none` stays an ordinary profile (WX-1230F-04).
+    let chosen = (name != "--no-active").then_some(name);
+    let candidates = match read_switch_journal(root) {
+        Ok(Some(journal)) => {
+            if !journal_is_for(&journal, config_path) {
+                bail!(
+                    "the pending profile switch belongs to another library ({}); run `wayexpand profile recover` with that library. Nothing was changed",
+                    journal.primary
+                );
+            }
+            Some(vec![journal.from, Some(journal.to)])
+        }
+        Ok(None) => {
+            println!("no interrupted profile switch to recover");
+            return Ok(());
+        }
+        // An unreadable record says neither which library nor which
+        // profiles it was about: only a deliberate choice discards it.
+        Err(error) if discard_unreadable_record => {
+            eprintln!("warning: discarding an unreadable profile switch record: {error:#}");
+            None
+        }
+        Err(error) => {
+            return Err(error.context(
+                "the profile switch record is unreadable; if you are sure which profile the current library belongs to, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). The library itself is not changed",
+            ))
+        }
+    };
+    if let Some(chosen) = chosen {
+        recoverable_profile(root, chosen)?;
+    }
+    if let Some(candidates) = &candidates {
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.as_deref() == chosen)
+        {
+            bail!(
+                "the interrupted switch was between {} and {}; name one of them (`--no-active` for no profile)",
+                candidates[0].as_deref().unwrap_or("--no-active"),
+                candidates[1].as_deref().unwrap_or("--no-active")
+            );
+        }
+    }
+    set_profile_marker(active_path, chosen)?;
+    remove_switch_journal(root)?;
+    match chosen {
+        Some(name) => println!("profile {name} is active; the current library is its live copy"),
+        None => println!("no profile is active; the current library is unchanged"),
+    }
     Ok(())
+}
+
+// Test-only interruption points in a switch: returning here skips every
+// later step and every rollback, as a crash would.
+#[cfg(test)]
+thread_local! {
+    static PROFILE_FAULT: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn fault_point(_name: &'static str) -> Result<()> {
+    #[cfg(test)]
+    if PROFILE_FAULT.with(|fault| *fault.borrow() == Some(_name)) {
+        bail!("simulated interruption at {_name}");
+    }
+    Ok(())
+}
+
+/// Profile libraries are real files of this user directly in the secured
+/// profiles directory (WX-1230E-09). A symbolic link (to another library,
+/// perhaps outside it) or any other kind of file is refused, never read through or
+/// written through: a checkpoint through a link would overwrite whatever it
+/// points at. `Ok(false)` when there is no such file yet.
+fn profile_member_exists(path: &Path) -> Result<bool> {
+    // One rule with the daemon and IBus loaders (WX-1230F-07).
+    match wayexpand_core::profile_member_identity(path) {
+        Ok(_) => Ok(true),
+        Err(wayexpand_core::ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(false)
+        }
+        Err(
+            wayexpand_core::ConfigError::NotRegular { .. }
+            | wayexpand_core::ConfigError::InsecureOwner { .. },
+        ) => Err(config_error(format!(
+            "profile {} must be a regular file of this user, not a symbolic link or another kind of file; replace it with a copy of the library it should hold",
+            path.display()
+        ))),
+        Err(error) => Err(config_error(format!(
+            "could not inspect profile {}: {}",
+            path.display(),
+            error.safe_summary()
+        ))),
+    }
 }
 
 /// Save the current library as `profile`'s checkpoint. Only a valid,
@@ -720,7 +1288,9 @@ fn write_profile_active(path: &Path, name: &str) -> Result<()> {
 /// recreated as a library (WX-1229D-03).
 fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
     validate_profile_name(profile)?;
-    Config::save_atomic_text(root.join(format!("{profile}.toml")), source).map_err(|error| {
+    let target = root.join(format!("{profile}.toml"));
+    profile_member_exists(&target)?;
+    Config::save_atomic_text(target, source).map_err(|error| {
         config_error(format!(
             "could not checkpoint active profile: {}",
             error.safe_summary()
@@ -1117,5 +1687,297 @@ mod profile_tests {
             "a FIFO is refused without blocking"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WX-1230E-09: a profile replaced by a link is never read or written
+    /// through: switching away cannot overwrite the library it points at,
+    /// switching to it or assigning it is refused, and nothing changes.
+    #[test]
+    fn linked_profiles_are_refused_without_touching_their_target() {
+        let run = |config: &Path, words: &[&str]| {
+            profile_command_with(
+                words
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .chain([config.display().to_string()]),
+            )
+        };
+        let write = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        write(
+            &config,
+            "[[expansion]]\ntrigger = ';home'\nreplacement = 'x'\n",
+        );
+        run(&config, &["create", "home"]).unwrap();
+        let root = dir.join("profiles");
+        write(
+            &root.join("work.toml"),
+            "[[expansion]]\ntrigger = ';work'\nreplacement = 'x'\n",
+        );
+        let victim = dir.join("other-library.toml");
+        let victim_text = "[[expansion]]\ntrigger = ';victim'\nreplacement = 'x'\n";
+        write(&victim, victim_text);
+
+        // The active profile's file now links to another library.
+        std::fs::remove_file(root.join("home.toml")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("home.toml")).unwrap();
+        let primary = std::fs::read(&config).unwrap();
+        let error = run(&config, &["switch", "work"]).unwrap_err().to_string();
+        assert!(error.contains("regular file"), "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_text);
+        assert_eq!(std::fs::read(&config).unwrap(), primary);
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "home"
+        );
+
+        // Switching to, or assigning, a linked profile is refused too.
+        std::os::unix::fs::symlink(&victim, root.join("linked.toml")).unwrap();
+        assert!(run(&config, &["switch", "linked"]).is_err());
+        assert!(run(&config, &["assign-app", "org.example.App", "linked"]).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), primary);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn run_profile(config: &Path, words: &[&str]) -> Result<()> {
+        profile_command_with(
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .chain([config.display().to_string()]),
+        )
+    }
+
+    fn private_write(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn snippet(trigger: &str) -> String {
+        format!("[[expansion]]\ntrigger = '{trigger}'\nreplacement = 'x'\n")
+    }
+
+    /// Profile `home` active with edits made since it was activated, and a
+    /// `work` profile with its own library.
+    fn two_profiles() -> (PathBuf, PathBuf) {
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        private_write(&config, &snippet(";home"));
+        run_profile(&config, &["create", "home"]).unwrap();
+        private_write(&dir.join("profiles/work.toml"), &snippet(";work"));
+        // Edited after activation: these edits belong to `home`.
+        private_write(&config, &snippet(";home-edited"));
+        (dir, config)
+    }
+
+    fn interrupt_switch(config: &Path, name: &str, at: &'static str) {
+        PROFILE_FAULT.with(|fault| *fault.borrow_mut() = Some(at));
+        let result = run_profile(config, &["switch", name]);
+        PROFILE_FAULT.with(|fault| *fault.borrow_mut() = None);
+        assert!(
+            format!("{:#}", result.unwrap_err()).contains("simulated interruption"),
+            "{at}"
+        );
+    }
+
+    /// WX-1230E-03: a switch interrupted at any point between its steps is
+    /// finished or undone by the next profile change; no profile's library
+    /// is lost or checkpointed over another's, and settling is idempotent.
+    #[test]
+    fn an_interrupted_switch_never_checkpoints_one_profile_over_another() {
+        for at in [
+            "after-checkpoint",
+            "after-journal",
+            "after-primary",
+            "after-marker",
+        ] {
+            let (dir, config) = two_profiles();
+            let root = dir.join("profiles");
+            interrupt_switch(&config, "work", at);
+            // Listing reports an interrupted switch and changes nothing.
+            let journal = root.join(SWITCH_JOURNAL_FILE);
+            let journal_before = std::fs::read(&journal).ok();
+            run_profile(&config, &["list"]).unwrap();
+            assert_eq!(std::fs::read(&journal).ok(), journal_before, "{at}");
+
+            run_profile(&config, &["switch", "work"]).unwrap();
+            run_profile(&config, &["switch", "home"]).unwrap();
+            let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+            assert!(
+                read(root.join("home.toml")).contains(";home-edited"),
+                "{at}"
+            );
+            assert!(read(root.join("work.toml")).contains(";work"), "{at}");
+            assert!(read(config.clone()).contains(";home-edited"), "{at}");
+            assert_eq!(read(root.join("active")), "home", "{at}");
+            assert!(!journal.exists(), "{at}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// WX-1230E-03: when the library was edited after the interruption,
+    /// whose edits they are cannot be told: nothing is written until the
+    /// user names the profile, and no profile is overwritten.
+    #[test]
+    fn an_interrupted_switch_with_later_edits_waits_for_the_user() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        private_write(&config, &snippet(";edited-after-crash"));
+        let snapshot = || {
+            ["home.toml", "work.toml", "active", SWITCH_JOURNAL_FILE]
+                .map(|name| std::fs::read(root.join(name)).ok())
+        };
+        let before = snapshot();
+        let error = run_profile(&config, &["switch", "home"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile recover"), "{error}");
+        assert_eq!(snapshot(), before);
+        // Only the two profiles of the interrupted switch can be named.
+        private_write(&root.join("other.toml"), &snippet(";other"));
+        assert!(run_profile(&config, &["recover", "other"]).is_err());
+        assert_eq!(snapshot(), before);
+        run_profile(&config, &["recover", "work"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "work"
+        );
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        // The edits now belong to `work`; `home` kept its own library.
+        run_profile(&config, &["switch", "home"]).unwrap();
+        assert!(std::fs::read_to_string(root.join("work.toml"))
+            .unwrap()
+            .contains(";edited-after-crash"));
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains(";home-edited"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn switch_records_decode_only_what_they_encode() {
+        let journal = SwitchJournal {
+            primary: "/home/u/.config/wayexpand/expansions.toml".into(),
+            from: None,
+            to: "work".into(),
+            before: "a".repeat(64),
+            after: "b".repeat(64),
+        };
+        assert_eq!(
+            SwitchJournal::decode(&journal.encode()),
+            Some(journal.clone())
+        );
+        let named = SwitchJournal {
+            from: Some("home".into()),
+            ..journal.clone()
+        };
+        assert_eq!(SwitchJournal::decode(&named.encode()), Some(named));
+        for broken in [
+            String::new(),
+            journal.encode().replace("to=work", "to=../x"),
+            journal.encode().replace(&"a".repeat(64), "short"),
+            journal.encode().replace(SWITCH_JOURNAL_HEADER, "other 1"),
+            journal.encode().replace("primary=/", "primary=relative/"),
+        ] {
+            assert_eq!(SwitchJournal::decode(&broken), None, "{broken}");
+        }
+    }
+
+    /// WX-1230F-02: an activation error after the new library landed keeps
+    /// the record; the next change settles from the library, and the old
+    /// profile is never checkpointed over. A refusal before any commit
+    /// (library verifiably unchanged) ends the record.
+    #[test]
+    fn an_uncertain_activation_keeps_the_switch_record() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "activation-uncertain");
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        assert!(std::fs::read_to_string(&config).unwrap().contains(";work"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "home"
+        );
+        run_profile(&config, &["switch", "home"]).unwrap();
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        assert!(read(root.join("home.toml")).contains(";home-edited"));
+        assert!(read(root.join("work.toml")).contains(";work"));
+        assert!(read(config.clone()).contains(";home-edited"));
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "activation-refused");
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains(";home-edited"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WX-1230F-04: a record is settled only against its own library; a
+    /// profile named `none` is recoverable; `--no-active` means none; an
+    /// unreadable record needs an explicit discard; recovery never names a
+    /// missing or linked profile.
+    #[test]
+    fn recovery_is_bound_to_its_library_and_names_real_profiles() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        private_write(&config, &snippet(";edited-after-crash"));
+        // Another library in the same directory shares profiles/.
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        let error = run_profile(&other, &["switch", "home"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another library"),
+            "{error:#}"
+        );
+        assert!(run_profile(&other, &["recover", "work"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        // A missing or linked profile is never named.
+        std::fs::rename(root.join("work.toml"), dir.join("work-moved.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "work"]).is_err());
+        std::os::unix::fs::symlink(dir.join("work-moved.toml"), root.join("work.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "work"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "home"
+        );
+        // `--no-active` is not a candidate of this switch (home -> work).
+        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
+        run_profile(&config, &["recover", "home"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A profile called `none` is an ordinary profile.
+        let dir = temp_dir();
+        let config = dir.join("expansions.toml");
+        private_write(&config, &snippet(";a"));
+        run_profile(&config, &["create", "none"]).unwrap();
+        let root = dir.join("profiles");
+        private_write(&root.join("work.toml"), &snippet(";w"));
+        interrupt_switch(&config, "work", "after-primary");
+        private_write(&config, &snippet(";later"));
+        run_profile(&config, &["recover", "none"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "none"
+        );
+        // An unreadable record: refused without the explicit discard.
+        private_write(&root.join(SWITCH_JOURNAL_FILE), "garbage");
+        assert!(run_profile(&config, &["recover", "none"]).is_err());
+        assert!(run_profile(&config, &["list"]).is_ok());
+        run_profile(&config, &["recover", "none", "--discard-unreadable-record"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

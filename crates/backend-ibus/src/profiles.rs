@@ -415,7 +415,18 @@ fn build_libraries(
             continue;
         }
         let path = profile_library_path(primary_path, Some(profile));
-        let built = ConfigStore::load(&path)
+        // WX-1230F-07: a profile replaced by a link (or swapped for one
+        // while it is read) is refused, never read through.
+        let built = wayexpand_core::profile_member_identity(&path)
+            .and_then(|before| {
+                let store = ConfigStore::load(&path)?;
+                if wayexpand_core::profile_member_identity(&path)? != before {
+                    return Err(wayexpand_core::ConfigError::NotRegular {
+                        path: path.display().to_string(),
+                    });
+                }
+                Ok(store)
+            })
             .map_err(|error| error.safe_summary())
             .and_then(|store| {
                 super::service::build_effective_config(
@@ -1118,7 +1129,7 @@ mod tests {
     /// when it changes, pauses an application whose profile cannot load,
     /// and keeps the last valid assignments when the file is rejected.
     #[test]
-    fn the_loader_follows_profile_files_and_fails_closed() {
+    fn the_loader_follows_profile_edits_and_fails_closed() {
         let root = private_temp_root("wayexpand-ibus-profiles");
         private_dir(&root);
         let primary_path = root.join("expansions.toml");
@@ -1205,7 +1216,9 @@ mod tests {
             Some("Work v2 longer")
         );
 
-        // A symlinked profile is rebuilt when its target changes.
+        // WX-1230F-07: a profile replaced by a link to a valid library is
+        // refused and its applications pause (fail closed); the link's
+        // target is never served. Replacing it with a real file serves it.
         let target = root.join("work-target.toml");
         private_file(
             &target,
@@ -1214,19 +1227,20 @@ mod tests {
         std::fs::remove_file(&work).unwrap();
         std::os::unix::fs::symlink(&target, &work).unwrap();
         let libraries = refresh_now();
-        assert_eq!(
-            replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
-            Some("Linked v1")
-        );
+        assert!(matches!(
+            libraries.choose(Some("org.example.work"), &primary),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        std::fs::remove_file(&work).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         private_file(
-            &target,
-            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Linked v2 longer\"\n",
+            &work,
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Real v3\"\n",
         );
         let libraries = refresh_now();
         assert_eq!(
             replacement(libraries.choose(Some("org.example.work"), &primary)).as_deref(),
-            Some("Linked v2 longer")
+            Some("Real v3")
         );
 
         // A rejected assignment file keeps the last valid assignments and

@@ -8,7 +8,39 @@ All notable changes to WayExpand are documented here.
   profile as valid that `profile switch` then refused, because it checked
   the profile only with `snippets.d`. It now applies the switch's own checks,
   including installed packs and organization snippets, and names a conflict
-  with those layers (WX-1230E-08).
+  with those layers (WX-1230E-08). `list` and `switch` now share one check
+  (member rule, carried installation settings, library validation, layers);
+  `assign-app` uses it too. An unreadable primary library or organization
+  policy lists profiles as `unknown` instead of `valid`, and the active
+  profile is judged by its live copy (WX-1230F-06).
+- Fix: a profile file replaced by a link to another library was written
+  through when switching away from it, overwriting the library it pointed
+  at. Profile libraries must now be regular files of the user in the
+  profiles directory; `profile switch`, `assign-app` and the checkpoint
+  refuse a link without touching its target, and `profile list` shows such
+  a profile as invalid. The GUI now shows the warnings a successful profile
+  command reports (for example a reload the daemon did not confirm) instead
+  of a plain success (WX-1230E-09). The daemon and the IBus engine apply the
+  same rule when they load a profile: a profile replaced by a symbolic link
+  (or swapped for one while it is read) is refused and its applications
+  pause, where it was previously served through the link. Hard links are
+  not refused (WX-1230F-07).
+- Fix: the GUI's profile warnings (a reload the daemon did not confirm) and
+  the advice about an interrupted switch were replaced by the next status
+  message within moments. They are now shown beside the profile controls
+  until a later result resolves them, and the first profile row is no
+  longer lost when it is not the active one (WX-1230F-05).
+- Fix: a profile switch interrupted between replacing the primary library and
+  updating `profiles/active` (a crash or power loss) left the marker naming
+  the old profile while the library was the new one; the next switch then
+  checkpointed the new library over the old profile, destroying its only
+  copy. A switch now records its intent durably first, and the next profile
+  change finishes or undoes it from the library's content; if the library
+  was edited since, nothing is written until `wayexpand profile recover
+  <name>` (or `--no-active`) says which profile it belongs to (WX-1230E-03).
+  An activation error keeps the record unless the library is verifiably
+  unchanged, the record is bound to its library, and recovery names only a
+  real profile file (WX-1230F-02, WX-1230F-04).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a

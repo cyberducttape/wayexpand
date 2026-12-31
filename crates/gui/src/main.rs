@@ -627,7 +627,12 @@ struct GuiApp {
     profile_app_assignments: Vec<AppProfileAssignment>,
     profile_loaded: bool,
     profile_error: Option<String>,
-    profile_receiver: Option<mpsc::Receiver<(ProfileOperation, Result<String, String>)>>,
+    /// Warnings of the last profile change (WX-1230F-05).
+    profile_notice: Option<String>,
+    /// Interrupted-switch advice reported by the last profile list.
+    profile_recovery: Option<String>,
+    profile_receiver:
+        Option<mpsc::Receiver<(ProfileOperation, Result<app::ProfileOutput, String>)>>,
     pack_dialog_open: bool,
     pack_candidate_path: String,
     pack_catalog_path: String,
@@ -1251,6 +1256,8 @@ impl GuiApp {
             profile_app_assignments: Vec::new(),
             profile_loaded: false,
             profile_error: None,
+            profile_notice: None,
+            profile_recovery: None,
             profile_receiver: None,
             pack_dialog_open: false,
             pack_candidate_path: String::new(),
