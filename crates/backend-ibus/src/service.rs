@@ -1024,7 +1024,10 @@ fn run_completion_pump(
                     deferred.push(path);
                 }
                 // A busy slot, a profile publication or a key's output in
-                // flight never uses up a form's wait (WX-1230E-06).
+                // flight never starts a form's wait (WX-1230E-06). Once it
+                // has started, the wait is a bounded wall-clock total
+                // (FORM_SURROUNDING_WAIT) that later busy periods also
+                // count against (WX-1230F-10).
                 CompletionDispatch::Deferred => deferred.push(path),
                 CompletionDispatch::Done => {
                     deferred_since.remove(&path);

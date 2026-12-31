@@ -2571,6 +2571,29 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             .filter(|field| field.keys > 0)
             .collect();
     }
+    // The opt-in preedit for fields without reliable surrounding text is
+    // its own replacement contract too (WX-1230E-10): working as designed,
+    // not broken, but experimental and unverified at the target, so it is
+    // a warning rather than a pass, and never a failure. Judged first
+    // (WX-1230F-10): while it is enabled it serves every eligible ordinary
+    // field, and a field that also reported surrounding text, or a working
+    // terminal, must not turn an active experimental mode into a pass.
+    let experimental = normal_fields
+        .iter()
+        .filter(|field| field.keys > 0 && field.preedit_without_surrounding_active == Some(true))
+        .count();
+    if experimental > 0 {
+        return check(
+            "surrounding-text",
+            "Replacement context observed",
+            IbusCheckState::Warn,
+            format!(
+                "{experimental} of {} recent normal field(s) used the opt-in IBus preedit (`ibus_preedit_without_surrounding`), which serves every eligible ordinary field while it is enabled; replacement there does not rely on surrounding text, and actual insertion remains unverified",
+                normal_fields.iter().filter(|field| field.keys > 0).count()
+            ),
+            None,
+        );
+    }
     if normal_fields
         .iter()
         .any(|field| field.keys > 0 && field.surrounding_reports > 0 && field.surrounding_nonempty)
@@ -2601,22 +2624,6 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             "Replacement context observed",
             IbusCheckState::Pass,
             "a recent terminal field used enabled IBus preedit; terminal replacement does not rely on surrounding text, and actual insertion remains unverified",
-            None,
-        );
-    }
-    // The opt-in preedit for fields without reliable surrounding text is
-    // its own replacement contract too (WX-1230E-10): working as designed,
-    // not broken, but experimental and unverified at the target, so it is
-    // a warning rather than a pass, and never a failure.
-    if normal_fields
-        .iter()
-        .any(|field| field.keys > 0 && field.preedit_without_surrounding_active == Some(true))
-    {
-        return check(
-            "surrounding-text",
-            "Replacement context observed",
-            IbusCheckState::Warn,
-            "a recent normal field used the opt-in IBus preedit for fields without reliable surrounding text (`ibus_preedit_without_surrounding`); replacement there does not rely on surrounding text, and actual insertion remains unverified",
             None,
         );
     }
@@ -3475,6 +3482,28 @@ mod tests {
         assert_eq!(
             surrounding_text_check(Some(&reading)).state,
             IbusCheckState::Fail
+        );
+        telemetry.preedit_without_surrounding(Some(field), true);
+        // WX-1230F-10: nonempty surrounding text reported by the same
+        // field does not turn the experimental mode into a pass.
+        telemetry.surrounding_text(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Warn
+        );
+        // With the mode off, the same field's surrounding text passes.
+        telemetry.preedit_without_surrounding(Some(field), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
         );
     }
 
