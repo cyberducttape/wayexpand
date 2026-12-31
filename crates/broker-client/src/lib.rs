@@ -142,28 +142,32 @@ impl BrokerClient {
         request: &ActionRequest,
         deadline: Instant,
     ) -> Result<(), IpcError> {
-        let mut frame = encode(request)?;
-        frame.push(b'\n');
-        let mut written = 0;
-        while written < frame.len() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(IpcError::DeadlineExceeded);
-            }
-            self.stream.set_write_timeout(Some(remaining))?;
-            match self.stream.write(&frame[written..]) {
-                Ok(0) => return Err(IpcError::ConnectionClosed),
-                Ok(count) => written += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(IpcError::DeadlineExceeded)
+        // The terminator is written separately: pushing it onto the frame
+        // could reallocate and leave an unwiped copy of the form values in
+        // freed memory, which Zeroizing does not reach.
+        let frame = encode(request)?;
+        for part in [frame.as_slice(), b"\n".as_slice()] {
+            let mut written = 0;
+            while written < part.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(IpcError::DeadlineExceeded);
                 }
-                Err(error) => return Err(error.into()),
+                self.stream.set_write_timeout(Some(remaining))?;
+                match self.stream.write(&part[written..]) {
+                    Ok(0) => return Err(IpcError::ConnectionClosed),
+                    Ok(count) => written += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(IpcError::DeadlineExceeded)
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(())
@@ -230,6 +234,31 @@ mod tests {
             error,
             IpcError::MessageTooLarge(_, MAX_MESSAGE_BYTES)
         ));
+    }
+
+    /// A request to a reading broker arrives as one terminated frame.
+    #[test]
+    fn a_deadline_send_writes_one_terminated_frame() {
+        let (client_end, broker_end) = UnixStream::pair().unwrap();
+        let reader = BufReader::new(client_end.try_clone().unwrap());
+        let mut client = BrokerClient {
+            stream: client_end,
+            reader,
+        };
+        let request = ActionRequest {
+            action_id: "a".into(),
+            timeout_ms: 1000,
+            inherit_env: false,
+            env_vars: Vec::new(),
+            stdout_capture: false,
+            parameters: [("p".to_owned(), "v".to_owned())].into_iter().collect(),
+        };
+        client
+            .send_request_until(&request, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let decoded = decode_request_frame(&mut BufReader::new(broker_end)).unwrap();
+        assert_eq!(decoded.action_id, "a");
+        assert_eq!(decoded.parameters["p"], "v");
     }
 
     /// WX-1230F-08: a broker that accepts but never reads cannot hold a
