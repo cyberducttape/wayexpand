@@ -803,6 +803,9 @@ fn switch_candidate(
 
 /// How `list` labels a profile: `valid` only when a switch would accept
 /// it; `unknown` when that cannot be judged (WX-1230F-06).
+const LAYERS_DO_NOT_LOAD_WITH_IT: &str =
+    "invalid: the served library does not load with the other snippet layers";
+
 /// The active profile in `list`: its live copy is the primary library, so
 /// that is judged, by the same steps a switch applies to a candidate except
 /// the carried settings (it is their source).
@@ -847,19 +850,9 @@ fn active_state(
             current.source(),
         )
     });
-    let Err(_) = current_library else {
-        return "valid".into();
-    };
-    // Whether the layers fail on their own: merged under an empty primary
-    // (no snippets, hotkeys or settings of this profile). If they do, this
-    // profile cannot be judged, never "valid"; if not, it is the cause.
-    let empty = match Config::parse("") {
-        Ok(empty) => empty,
-        Err(_) => return "unknown: the other snippet layers could not be checked".into(),
-    };
-    match wayexpand_core::EffectiveLibrary::with_primary(config_path, &policy, empty, "") {
-        Ok(_) => "invalid: conflicts with the other snippet layers".into(),
-        Err(_) => "unknown: the other snippet layers do not load on their own".into(),
+    match current_library {
+        Ok(_) => "valid".into(),
+        Err(_) => LAYERS_DO_NOT_LOAD_WITH_IT.into(),
     }
 }
 
@@ -884,6 +877,26 @@ fn list_state(
         }
     };
     match switch_candidate(config_path, current, target, layers) {
+        // A switch also lets through a profile that fails exactly as the
+        // current library already does (a broken or clashing layer): that
+        // one would not load either, which is said.
+        Ok(selected) if matches!(layers.current, Some(Err(_))) => {
+            let loads = layers.policy().is_ok_and(|policy| {
+                wayexpand_core::EffectiveLibrary::with_primary(
+                    config_path,
+                    &policy,
+                    selected.config.clone(),
+                    selected.source(),
+                )
+                .is_ok()
+            });
+            if loads {
+                "valid".into()
+            } else {
+                "valid, but the snippet layers do not load (the current library fails the same way)"
+                    .into()
+            }
+        }
         Ok(_) => "valid".into(),
         Err(SwitchRefusal::Missing | SwitchRefusal::Invalid(_)) => "invalid".into(),
         Err(SwitchRefusal::LayerConflict(_)) => {

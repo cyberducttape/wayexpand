@@ -148,11 +148,13 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert!(
-        listed.contains("* fine [invalid: conflicts with the other snippet layers]"),
+        listed.contains(
+            "* fine [invalid: the served library does not load with the other snippet layers]"
+        ),
         "{listed}"
     );
-    // Two packs defining one trigger fail without any profile: the active
-    // profile cannot be judged then (never valid, nor blamed).
+    // Two packs defining one trigger fail without any profile: no profile
+    // is listed as plainly valid then.
     private_file(
         &primary,
         "[[expansion]]\ntrigger = \";fine\"\nreplacement = \"Fine\"\n",
@@ -168,11 +170,22 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         &second.join("snippets/main.toml"),
         "[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the other pack\"\n",
     );
+    private_file(
+        &profiles.join("other.toml"),
+        "[[expansion]]\ntrigger = \";other\"\nreplacement = \"Other\"\n",
+    );
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert!(
-        listed.contains("* fine [unknown: the other snippet layers do not load on their own]"),
+        listed.contains(
+            "* fine [invalid: the served library does not load with the other snippet layers]"
+        ),
         "{listed}"
     );
+    assert!(
+        listed.contains("  other [valid, but the snippet layers do not load"),
+        "{listed}"
+    );
+    assert!(!listed.contains("[valid]"), "{listed}");
     fs::remove_dir_all(&home).unwrap();
 }
