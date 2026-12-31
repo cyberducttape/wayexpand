@@ -475,6 +475,9 @@ struct GuiApp {
     preview_library_revision: wayexpand_core::ConfigRevision,
     preview_library_snippets: Arc<wayexpand_core::SnippetLibrary>,
     pending_reload_revision: Option<wayexpand_core::ConfigRevision>,
+    /// A reload was asked for while one was pending; it runs once that
+    /// one completes, whose snapshot is then not applied.
+    reload_again: bool,
     config_document: toml_edit::DocumentMut,
     config: Config,
     selected: Option<usize>,
@@ -1134,6 +1137,7 @@ impl GuiApp {
             preview_library_revision,
             preview_library_snippets,
             pending_reload_revision: None,
+            reload_again: false,
             config_document,
             config,
             selected,

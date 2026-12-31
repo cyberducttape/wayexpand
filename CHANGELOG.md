@@ -54,6 +54,12 @@ All notable changes to WayExpand are documented here.
   `wayexpand profile claim` hands the profiles to a library only when their
   owner is gone, keeping the active profile only when the library holds
   exactly its saved content (WX-1231G-01).
+- Fix: the GUI read the human `profile list`, where a note holding a path
+  with ` -> ` could add rows; it now reads `wayexpand profile list --json`
+  (schema 1). A profile change waits until a save is settled, and a reload
+  asked for while another is pending now runs after it. The interrupted-
+  switch advice names a custom library in its `recover` command
+  (WX-1231G-06).
 - Fix: a switch with no active profile replaced the library, its only copy,
   without saving it. It is now saved first as a profile `unsaved-<time>`
   (WX-1231G-02).

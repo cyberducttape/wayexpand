@@ -13,7 +13,7 @@ pub(crate) fn profile_command(args: Args) -> Result<()> {
 }
 
 fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile claim [--no-active] [--even-if-unreachable] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
+    const USAGE: &str = "usage: wayexpand profile list [--json] [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile claim [--no-active] [--even-if-unreachable] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
         let mut assume_yes = false;
@@ -71,7 +71,15 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         usage_bail!("{USAGE}");
     }
     let mut discard_unreadable_record = false;
+    let mut json = false;
     let mut rest: Vec<String> = args.collect();
+    if action == "list" {
+        rest.retain(|argument| {
+            let flag = argument == "--json";
+            json |= flag;
+            !flag
+        });
+    }
     if action == "recover" {
         rest.retain(|argument| {
             let flag = argument == "--discard-unreadable-record";
@@ -118,6 +126,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some(lock_profiles(&root)?)
     };
     let active_path = root.join("active");
+    let mut list = ProfileList::new(json);
     // WX-1231G-01: only the library that owns the directory changes it;
     // `list` only reports another owner.
     let foreign_owner = if action == "list" {
@@ -151,13 +160,20 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     } else if root_present {
         match read_switch_journal(&root) {
-            Ok(Some(journal)) => println!("{}", journal.interrupted_note()),
+            Ok(Some(journal)) => {
+                list.interrupted_switch = true;
+                list.note(journal.interrupted_note(&config_path));
+            }
             Ok(None) => {}
-            Err(error) => println!("note: {error:#}"),
+            Err(error) => {
+                list.interrupted_switch = true;
+                list.note(format!("note: {error:#}"));
+            }
         }
     }
     if let Some(problem) = &foreign_owner {
-        println!("note: {problem}");
+        list.owned = false;
+        list.note(format!("note: {problem}"));
     }
     // Another library's active profile is not this library's.
     let active = if foreign_owner.is_some() {
@@ -175,7 +191,13 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     match action.as_str() {
         "list" => {
             if !root_present {
-                println!("No profiles yet. Create one with `wayexpand profile create personal`.");
+                if json {
+                    list.print_json(&config_path, None, &[]);
+                } else {
+                    println!(
+                        "No profiles yet. Create one with `wayexpand profile create personal`."
+                    );
+                }
                 return Ok(());
             }
             // WX-1230E-08: "valid" means a switch would accept it, judged
@@ -206,19 +228,24 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     } else {
                         list_state(&config_path, &current, &path, &mut layers)
                     };
-                    println!(
-                        "{}{} [{state}]",
-                        if active.as_deref() == Some(profile) {
-                            "* "
-                        } else {
-                            "  "
-                        },
-                        profile
-                    );
+                    if !json {
+                        println!(
+                            "{}{} [{state}]",
+                            if active.as_deref() == Some(profile) {
+                                "* "
+                            } else {
+                                "  "
+                            },
+                            profile
+                        );
+                    }
+                    list.rows.push((profile.to_owned(), state));
                 }
             }
-            for (app_id, profile) in &assignments.applications {
-                println!("  {app_id} -> {profile}");
+            if !json {
+                for (app_id, profile) in &assignments.applications {
+                    println!("  {app_id} -> {profile}");
+                }
             }
             // `valid` above means a switch would accept the profile, which
             // lets through a failure the current library already has. Such
@@ -237,8 +264,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             if let Some(Err(wayexpand_core::EffectiveLibraryError::Unstable)) = &layers.current {
                 // Transient: nothing to switch away from.
-                println!(
+                list.note(
                     "note: the snippet layers changed while they were read; run `wayexpand profile list` again"
+                        .to_owned(),
                 );
             } else if let Some(Err(error)) = &layers.current {
                 let remedy = if layers.would_load.is_empty() {
@@ -258,10 +286,14 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                         }
                     )
                 };
-                println!(
+                list.note(format!(
                     "note: the served library does not load with the other snippet layers ({}); {remedy}",
                     error.safe_summary()
-                );
+                ));
+            }
+            if json {
+                let assigned: Vec<_> = assignments.applications.iter().collect();
+                list.print_json(&config_path, active.as_deref(), &assigned);
             }
         }
         "create" => {
@@ -1179,13 +1211,113 @@ impl SwitchJournal {
             .map_or_else(|| "no profile".to_owned(), |name| format!("profile {name}"))
     }
 
-    fn interrupted_note(&self) -> String {
+    /// The advice `list` gives; the recovery command names the library
+    /// `list` ran with unless it is the default one (WX-1231G-06).
+    fn interrupted_note(&self, config_path: &Path) -> String {
+        let library = if std::fs::canonicalize(config_path)
+            .ok()
+            .zip(std::fs::canonicalize(default_config_path()).ok())
+            .is_some_and(|(selected, default)| selected == default)
+        {
+            String::new()
+        } else {
+            format!(" {}", shell_quote(&config_path.display().to_string()))
+        };
         format!(
-            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>` (or `--no-active`) naming the profile the current library belongs to",
+            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>{library}` (or `--no-active` in place of <name>) naming the profile the current library belongs to",
             self.primary,
             self.origin_label(),
             self.to
         )
+    }
+}
+
+/// Quote `text` for a POSIX shell when it needs it.
+fn shell_quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// What `profile list` found, printed as text as it goes or, with
+/// `--json`, as one schema-versioned object at the end (WX-1231G-06):
+/// `{"schema": 1, "config", "owned", "interrupted_switch", "active",
+/// "profiles": [{"name", "active", "state", "detail"}], "assignments":
+/// [{"app_id", "profile"}], "notes"}`.
+struct ProfileList {
+    json: bool,
+    owned: bool,
+    interrupted_switch: bool,
+    rows: Vec<(String, String)>,
+    notes: Vec<String>,
+}
+
+impl ProfileList {
+    fn new(json: bool) -> Self {
+        Self {
+            json,
+            owned: true,
+            interrupted_switch: false,
+            rows: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// A `note: ...` line: printed now as text, kept for JSON.
+    fn note(&mut self, line: String) {
+        if self.json {
+            self.notes
+                .push(line.strip_prefix("note: ").unwrap_or(&line).to_owned());
+        } else {
+            println!("{line}");
+        }
+    }
+
+    fn print_json(
+        &self,
+        config_path: &Path,
+        active: Option<&str>,
+        assigned: &[(&String, &String)],
+    ) {
+        let profiles: Vec<_> = self
+            .rows
+            .iter()
+            .map(|(name, state)| {
+                let (state, detail) = match state.split_once(": ") {
+                    Some((state, detail)) => (state, Some(detail)),
+                    None => (state.as_str(), None),
+                };
+                serde_json::json!({
+                    "name": name,
+                    "active": active == Some(name.as_str()),
+                    "state": state,
+                    "detail": detail,
+                })
+            })
+            .collect();
+        let assignments: Vec<_> = assigned
+            .iter()
+            .map(|(app_id, profile)| serde_json::json!({"app_id": app_id, "profile": profile}))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "config": config_path.display().to_string(),
+                "owned": self.owned,
+                "interrupted_switch": self.interrupted_switch,
+                "active": active,
+                "profiles": profiles,
+                "assignments": assignments,
+                "notes": self.notes,
+            })
+        );
     }
 }
 

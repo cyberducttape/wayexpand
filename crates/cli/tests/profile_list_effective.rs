@@ -93,6 +93,20 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         "{listed}"
     );
     assert!(listed.contains("  fine [valid]"), "{listed}");
+    // WX-1231G-06: the same list as schema-versioned JSON, with the
+    // state and its detail apart.
+    let json = run(&["profile", "list", "--json"]);
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["schema"], 1);
+    assert_eq!(json["owned"], true);
+    let rows = json["profiles"].as_array().unwrap();
+    let clash = rows.iter().find(|row| row["name"] == "clash").unwrap();
+    assert_eq!(clash["state"], "invalid");
+    assert_eq!(clash["detail"], "conflicts with the other snippet layers");
+    let fine = rows.iter().find(|row| row["name"] == "fine").unwrap();
+    assert_eq!(fine["state"], "valid");
+    assert!(fine["detail"].is_null());
     // WX-1230F-06: a linked profile is invalid; an unreadable primary makes
     // the others unknown, never valid; and list changes nothing.
     std::os::unix::fs::symlink(profiles.join("fine.toml"), profiles.join("linked.toml")).unwrap();
