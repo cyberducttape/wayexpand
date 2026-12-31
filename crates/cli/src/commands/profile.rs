@@ -882,6 +882,22 @@ fn journal_is_for(journal: &SwitchJournal, config_path: &Path) -> bool {
     journal_primary(config_path).is_ok_and(|primary| primary == journal.primary)
 }
 
+/// Whether the library a record names is gone (deleted or moved): no
+/// command can settle that record against it any more.
+fn journal_library_is_gone(journal: &SwitchJournal) -> bool {
+    std::fs::symlink_metadata(&journal.primary)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The refusal for a record of a library that no longer exists, with the
+/// deliberate way out.
+fn gone_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
+    config_error(format!(
+        "an interrupted profile switch of a library that no longer exists ({}) is pending in this profiles directory; if you are sure which profile the current library belongs to, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
+        journal.primary
+    ))
+}
+
 /// A profile a marker may name after recovery: a regular file of this
 /// user, not a link (WX-1230F-04).
 fn recoverable_profile(root: &Path, name: &str) -> Result<()> {
@@ -1072,6 +1088,9 @@ fn settle_interrupted_switch(
         return Ok(None);
     };
     if !journal_is_for(&journal, config_path) {
+        if journal_library_is_gone(&journal) {
+            return Err(gone_library_refusal(&journal));
+        }
         bail!(
             "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
             journal.primary
@@ -1152,6 +1171,23 @@ fn recover_switch_command(
     // the library as that profile, which overwrites nothing.
     let mut restore = None;
     match read_switch_journal(root) {
+        // The record's library is gone, so nothing can settle it: only a
+        // deliberate choice discards it, as for an unreadable record. One
+        // of a library that still exists is settled by that library.
+        Ok(Some(journal))
+            if !journal_is_for(&journal, config_path) && journal_library_is_gone(&journal) =>
+        {
+            if !discard_unreadable_record {
+                return Err(gone_library_refusal(&journal));
+            }
+            if let Some(chosen) = chosen {
+                recoverable_profile(root, chosen)?;
+            }
+            eprintln!(
+                "warning: discarding the profile switch record of a library that no longer exists ({})",
+                journal.primary
+            );
+        }
         Ok(Some(journal)) => {
             if !journal_is_for(&journal, config_path) {
                 bail!(
@@ -1896,6 +1932,34 @@ mod profile_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A record whose library was deleted or moved cannot be settled by
+    /// any command: it is refused with the way out, and only an explicit
+    /// discard drops it.
+    #[test]
+    fn a_record_of_a_library_that_no_longer_exists_can_be_discarded() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        interrupt_switch(&other, "work", "after-primary");
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_file(&other).unwrap();
+        let error = run_profile(&config, &["switch", "work"]).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("no longer exists"), "{text}");
+        assert!(text.contains("--discard-unreadable-record"), "{text}");
+        assert!(run_profile(&config, &["recover", "home"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "home"
+        );
+        run_profile(&config, &["switch", "work"]).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// WX-1230F-04: a record is settled only against its own library; a
     /// profile named `none` is recoverable; `--no-active` means none; an
     /// unreadable record needs an explicit discard; recovery never names a
@@ -1915,6 +1979,8 @@ mod profile_tests {
             "{error:#}"
         );
         assert!(run_profile(&other, &["recover", "work"]).is_err());
+        // A library that still exists settles its own record: no discard.
+        assert!(run_profile(&other, &["recover", "work", "--discard-unreadable-record"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
         // With both profiles present, `--no-active` is not a candidate of
         // this switch (home -> work).
