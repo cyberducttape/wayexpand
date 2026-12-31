@@ -34,10 +34,10 @@ after the interruption, which profile those edits belong to cannot be told;
 nothing is written until you say so with `wayexpand profile recover <name>`
 (one of the two profiles of that switch, or `--no-active` for no profile),
 which changes only the marker. While the library still holds one side's
-content unchanged, `recover` accepts only that profile. When a profile it
-would name is gone, `--no-active` settles the record and warns that the
-current library may be their only copy: save it with `wayexpand profile
-create <name>` before switching. An activation that reports an error is treated
+content unchanged, `recover` accepts only that profile. When a profile of
+the switch is gone or no longer a regular file, the library may be its only
+copy, so only `--no-active` is accepted; it warns you to save the library with
+`wayexpand profile create <name>` before switching. An activation that reports an error is treated
 the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
 command for that library settles it. An unreadable record is discarded only

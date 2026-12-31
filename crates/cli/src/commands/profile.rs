@@ -1217,7 +1217,10 @@ fn recover_switch_command(
     // `--no-active` (never a profile name) means no profile; a profile
     // called `none` stays an ordinary profile (WX-1230F-04).
     let chosen = (name != "--no-active").then_some(name);
-    let candidates = match read_switch_journal(root) {
+    let shown = |candidate: Option<&str>| candidate.unwrap_or("--no-active").to_owned();
+    // Profiles of the switch that can no longer be marked: gone, or no
+    // longer a regular file of this user.
+    let missing: Vec<String> = match read_switch_journal(root) {
         Ok(Some(journal)) => {
             if !journal_is_for(&journal, config_path) {
                 bail!(
@@ -1225,33 +1228,51 @@ fn recover_switch_command(
                     journal.primary
                 );
             }
-            // The library on disk tells which side it is when it still
-            // holds exactly one side's content: naming the other would mark
-            // this library as that profile's, and the next switch would
-            // save it over that profile. Only a library edited since (it
-            // matches neither) leaves the choice to the user.
-            let digest = primary_digest(config_path);
-            let is_before = digest.as_deref() == Some(journal.before.as_str());
-            let is_after = digest.as_deref() == Some(journal.after.as_str());
-            let mut candidates = match (is_before, is_after) {
-                (true, false) => vec![journal.from],
-                (false, true) => vec![Some(journal.to)],
-                _ => vec![journal.from, Some(journal.to)],
-            };
-            // When a named profile cannot be marked (gone, or no longer a
-            // regular file), the library may be its content, so naming the
-            // other could save it over that one: no profile at all is
-            // always a way out, since it marks nothing and so can
-            // overwrite no profile.
-            if !candidates.contains(&None)
-                && candidates
-                    .iter()
-                    .flatten()
-                    .any(|name| recoverable_profile(root, name).is_err())
-            {
-                candidates.push(None);
+            let switch = format!("{} and {}", shown(journal.from.as_deref()), journal.to);
+            let missing: Vec<String> = [journal.from.as_ref(), Some(&journal.to)]
+                .into_iter()
+                .flatten()
+                .filter(|name| recoverable_profile(root, name).is_err())
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                // The library may be a missing profile's content: marking
+                // the other profile would let the next switch save it over
+                // that one. Only no profile is safe; it marks nothing.
+                if let Some(chosen) = chosen {
+                    bail!(
+                        "profile {} of the interrupted switch ({switch}) is missing or not a regular file, and the current library may be its only copy, so {chosen} cannot be marked as its owner. Run `wayexpand profile recover --no-active`, then save the library with `wayexpand profile create <name>`. Nothing was changed",
+                        missing.join(" and ")
+                    );
+                }
+            } else {
+                // The library on disk tells which side it is when it still
+                // holds exactly one side's content: naming the other would
+                // mark this library as that profile's, and the next switch
+                // would save it over that profile. Only a library edited
+                // since (it matches neither) leaves the choice to the user.
+                let digest = primary_digest(config_path);
+                let is_before = digest.as_deref() == Some(journal.before.as_str());
+                let is_after = digest.as_deref() == Some(journal.after.as_str());
+                let allowed = match (is_before, is_after) {
+                    (true, false) => vec![journal.from.clone()],
+                    (false, true) => vec![Some(journal.to.clone())],
+                    _ => vec![journal.from.clone(), Some(journal.to.clone())],
+                };
+                if !allowed.iter().any(|side| side.as_deref() == chosen) {
+                    match allowed.as_slice() {
+                        [only] => bail!(
+                            "the current library still holds the content of {} unchanged, so it belongs to that one: run `wayexpand profile recover {}`. Nothing was changed",
+                            shown(only.as_deref()),
+                            shown(only.as_deref())
+                        ),
+                        _ => bail!(
+                            "the interrupted switch was between {switch}; name one of them. Nothing was changed"
+                        ),
+                    }
+                }
             }
-            Some(candidates)
+            missing
         }
         Ok(None) => {
             println!("no interrupted profile switch to recover");
@@ -1260,8 +1281,11 @@ fn recover_switch_command(
         // An unreadable record says neither which library nor which
         // profiles it was about: only a deliberate choice discards it.
         Err(error) if discard_unreadable_record => {
+            if let Some(chosen) = chosen {
+                recoverable_profile(root, chosen)?;
+            }
             eprintln!("warning: discarding an unreadable profile switch record: {error:#}");
-            None
+            Vec::new()
         }
         Err(error) => {
             return Err(error.context(
@@ -1269,31 +1293,6 @@ fn recover_switch_command(
             ))
         }
     };
-    if let Some(chosen) = chosen {
-        recoverable_profile(root, chosen)?;
-    }
-    if let Some(candidates) = &candidates {
-        if !candidates
-            .iter()
-            .any(|candidate| candidate.as_deref() == chosen)
-        {
-            let shown = |candidate: &Option<String>| {
-                candidate.as_deref().unwrap_or("--no-active").to_owned()
-            };
-            match candidates.as_slice() {
-                [only] => bail!(
-                    "the current library still holds the content of {} unchanged, so it belongs to that one: run `wayexpand profile recover {}`. Nothing was changed",
-                    shown(only),
-                    shown(only)
-                ),
-                _ => bail!(
-                    "the interrupted switch was between {} and {}; name one of them (`--no-active` for no profile)",
-                    shown(&candidates[0]),
-                    shown(&candidates[1])
-                ),
-            }
-        }
-    }
     set_profile_marker(active_path, chosen)?;
     remove_switch_journal(root)?;
     match chosen {
@@ -1303,12 +1302,10 @@ fn recover_switch_command(
             // A profile of this switch that is gone may have its only copy
             // in the current library: the next switch, with no profile
             // active, would replace it without a checkpoint.
-            for name in candidates.iter().flatten().flatten() {
-                if recoverable_profile(root, name).is_err() {
-                    eprintln!(
-                        "warning: profile {name} is missing, and the current library may be its only copy; save it with `wayexpand profile create {name}` (after moving aside whatever is at that path) before switching profiles"
-                    );
-                }
+            for name in &missing {
+                eprintln!(
+                    "warning: profile {name} is missing, and the current library may be its only copy; save it with `wayexpand profile create {name}` (after moving aside whatever is at that path) before switching profiles"
+                );
             }
         }
     }
@@ -2047,6 +2044,15 @@ mod profile_tests {
         std::os::unix::fs::symlink(dir.join("work-moved.toml"), root.join("work.toml")).unwrap();
         assert!(run_profile(&config, &["recover", "work"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        // ... nor, while one is missing, the other: the library may be
+        // the missing one's.
+        let error = run_profile(&config, &["recover", "home"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("recover --no-active"),
+            "{error:#}"
+        );
+        std::fs::remove_file(root.join("work.toml")).unwrap();
+        std::fs::rename(dir.join("work-moved.toml"), root.join("work.toml")).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("active")).unwrap(),
             "home"
@@ -2083,6 +2089,7 @@ mod profile_tests {
         interrupt_switch(&config, "work", "after-primary");
         private_write(&config, &snippet(";edited"));
         std::fs::remove_file(root.join("home.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "work"]).is_err());
         run_profile(&config, &["recover", "--no-active"]).unwrap();
         run_profile(&config, &["create", "home"]).unwrap();
         // Edited since, and neither profile left: --no-active still works.
