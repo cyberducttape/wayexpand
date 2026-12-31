@@ -613,13 +613,21 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
                             "{daemon_error}; nothing is running to pause, so no pause was recorded (WayExpand expands once it starts; pause it then)"
                         ));
                     }
-                    wayexpand_core::record_expansion_pause(false).map_err(|error| {
+                    let direct = wayexpand_core::record_expansion_pause(false).map_err(|error| {
                         format!("the WayExpand service is not running ({daemon_error}), and the resume could not be recorded: {error}")
                     })?;
-                    return Ok(
+                    // A daemon that started meanwhile read the old state:
+                    // it is asked too, as for any direct record.
+                    let recheck = wayexpand_core::DaemonClient::from_environment()
+                        .and_then(|client| client.execute(operation));
+                    let still_absent = matches!(&recheck, Err(error) if daemon_absent(error));
+                    after_direct_record(direct, recheck, false, what)?;
+                    return Ok(if still_absent {
                         "resumed (nothing is running now; WayExpand expands once it starts)\n"
-                            .to_owned(),
-                    );
+                    } else {
+                        "resumed\n"
+                    }
+                    .to_owned());
                 }
             }
             // No daemon: a running IBus engine still obeys the state, and
