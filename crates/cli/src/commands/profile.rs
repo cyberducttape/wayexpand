@@ -1125,13 +1125,16 @@ fn recover_switch_command(
                 (false, true) => vec![Some(journal.to)],
                 _ => vec![journal.from, Some(journal.to)],
             };
-            // That profile may be gone or no longer a regular file: then
-            // no profile at all is the way out, which marks nothing and
-            // so can overwrite no profile.
-            if let [Some(only)] = candidates.as_slice() {
-                if recoverable_profile(root, only).is_err() {
-                    candidates.push(None);
-                }
+            // When no named profile can be marked (gone, or no longer a
+            // regular file), no profile at all is the way out: it marks
+            // nothing and so can overwrite no profile.
+            if !candidates.contains(&None)
+                && candidates
+                    .iter()
+                    .flatten()
+                    .all(|name| recoverable_profile(root, name).is_err())
+            {
+                candidates.push(None);
             }
             Some(candidates)
         }
@@ -1180,7 +1183,19 @@ fn recover_switch_command(
     remove_switch_journal(root)?;
     match chosen {
         Some(name) => println!("profile {name} is active; the current library is its live copy"),
-        None => println!("no profile is active; the current library is unchanged"),
+        None => {
+            println!("no profile is active; the current library is unchanged");
+            // A profile of this switch that is gone may have its only copy
+            // in the current library: the next switch, with no profile
+            // active, would replace it without a checkpoint.
+            for name in candidates.iter().flatten().flatten() {
+                if recoverable_profile(root, name).is_err() {
+                    eprintln!(
+                        "warning: profile {name} is missing, and the current library may be its only copy; save it with `wayexpand profile create {name}` (after moving aside whatever is at that path) before switching profiles"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1853,6 +1868,16 @@ mod profile_tests {
         interrupt_switch(&config, "home", "after-primary");
         std::fs::remove_file(root.join("home.toml")).unwrap();
         assert!(run_profile(&config, &["recover", "work"]).is_err());
+        run_profile(&config, &["recover", "--no-active"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        // The library saved back as that profile is the remedy.
+        run_profile(&config, &["create", "home"]).unwrap();
+        // Edited since, and neither profile left: --no-active still works.
+        interrupt_switch(&config, "work", "after-primary");
+        private_write(&config, &snippet(";edited"));
+        std::fs::remove_file(root.join("home.toml")).unwrap();
+        std::fs::remove_file(root.join("work.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "home"]).is_err());
         run_profile(&config, &["recover", "--no-active"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
