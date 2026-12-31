@@ -371,6 +371,12 @@ impl GuiApp {
                 if let Some(error) = self.profile_error.as_deref() {
                     ui.colored_label(palette.danger, error);
                 }
+                for notice in [&self.profile_recovery, &self.profile_notice]
+                    .into_iter()
+                    .flatten()
+                {
+                    ui.colored_label(palette.warning, notice);
+                }
             });
         }
         let more_actions = self.strings.more_actions();
@@ -543,6 +549,12 @@ impl GuiApp {
                                 palette.danger,
                                 self.profile_error.clone().unwrap_or_default(),
                             );
+                        }
+                        for notice in [self.profile_recovery.clone(), self.profile_notice.clone()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            ui.colored_label(palette.warning, notice);
                         }
                         if self.profile_receiver.is_none()
                             && ui.button(self.strings.refresh_profiles()).clicked()

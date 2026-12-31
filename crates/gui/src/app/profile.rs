@@ -35,7 +35,11 @@ impl GuiApp {
                     .output()
                     .map_err(|error| format!("Could not start `wayexpand profile`: {error}"))
                     .and_then(|output| {
-                        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        // Only the end is trimmed: a list's first row may
+                        // start with its two-space (not active) prefix.
+                        let stdout = String::from_utf8_lossy(&output.stdout)
+                            .trim_end()
+                            .to_owned();
                         if output.status.success() {
                             Ok(ProfileOutput {
                                 stdout,
@@ -82,6 +86,18 @@ impl GuiApp {
             return;
         };
         self.profile_receiver = None;
+        self.finish_profile_operation(operation, result);
+    }
+
+    /// Apply a finished profile command. Its warnings and the list's
+    /// interrupted-switch advice are kept in their own fields, shown by the
+    /// profile controls, so the reload status that follows a switch cannot
+    /// hide them (WX-1230F-05).
+    pub(crate) fn finish_profile_operation(
+        &mut self,
+        operation: ProfileOperation,
+        result: Result<ProfileOutput, String>,
+    ) {
         // WX-1230E-09: a change can be saved and still report a problem
         // (a reload the daemon did not confirm, an interrupted switch it
         // settled); show it instead of a plain success.
@@ -92,6 +108,9 @@ impl GuiApp {
         match (operation, result) {
             (ProfileOperation::List, Ok(output)) => {
                 let (profiles, active, assignments) = parse_profile_list(&output.stdout);
+                // The advice stays until a list no longer reports it.
+                let recovery = profile_notices(&output.stdout);
+                self.profile_recovery = (!recovery.is_empty()).then(|| recovery.join(" "));
                 self.profiles = profiles;
                 self.active_profile = active;
                 self.profile_app_assignments = assignments;
@@ -104,17 +123,21 @@ impl GuiApp {
             (ProfileOperation::Switch(name), Ok(_)) | (ProfileOperation::Create(name), Ok(_)) => {
                 self.active_profile = Some(name.clone());
                 self.profile_error = None;
+                self.profile_notice = notices.clone();
+                self.perform_reload();
+                // After the reload request, so its "reload running" does not
+                // replace the result; the notice above outlasts later ones.
                 self.status = match &notices {
                     Some(notices) => Status::warning(format!("Active profile: {name}. {notices}")),
                     None => Status::success(format!("Active profile: {name}")),
                 };
-                self.perform_reload();
                 self.profile_loaded = false;
                 self.start_profile_operation(ProfileOperation::List);
             }
             (ProfileOperation::AssignApp { .. }, Ok(_))
             | (ProfileOperation::UnassignApp(_), Ok(_)) => {
                 self.profile_error = None;
+                self.profile_notice = notices.clone();
                 if let Some(notices) = notices {
                     self.status = Status::warning(notices);
                 }
@@ -220,7 +243,79 @@ fn parse_profile_list(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_profile_list, profile_notices};
+    use super::{parse_profile_list, profile_notices, ProfileOutput};
+    use crate::{GuiApp, ProfileOperation};
+
+    fn profile_test_app(name: &str) -> (GuiApp, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-profile-{name}-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        (GuiApp::load(path.clone()).unwrap(), path)
+    }
+
+    /// WX-1230F-05: a switch's warning outlasts the reload status that
+    /// follows it and the list refresh; the next clean result clears it.
+    /// Interrupted-switch advice from the list stays until a list no
+    /// longer reports it, whatever other results arrive.
+    #[test]
+    fn profile_warnings_survive_the_reload_and_list_refresh() {
+        let (mut app, path) = profile_test_app("notice");
+        let warning =
+            "warning: profile is active, but the daemon did not confirm a reload: refused";
+        app.finish_profile_operation(
+            ProfileOperation::Switch("work".into()),
+            Ok(ProfileOutput {
+                stdout: String::new(),
+                notices: profile_notices(warning),
+            }),
+        );
+        app.profile_receiver = None;
+        // A later status (a failed reload) does not remove the notice.
+        app.status = crate::Status::error("reload failed".to_owned());
+        app.finish_profile_operation(
+            ProfileOperation::List,
+            Ok(ProfileOutput {
+                stdout: "  home [valid]\n* work [valid]\nnote: a switch of /x from profile home to profile work was interrupted\n".into(),
+                notices: Vec::new(),
+            }),
+        );
+        assert!(app
+            .profile_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("did not confirm a reload")));
+        assert!(app
+            .profile_recovery
+            .as_deref()
+            .is_some_and(|note| note.contains("was interrupted")));
+        // The first row keeps its prefix: both profiles are listed.
+        assert_eq!(app.profiles.len(), 2);
+        assert_eq!(app.profiles[0].name, "home");
+        assert_eq!(app.active_profile.as_deref(), Some("work"));
+
+        // A clean assignment replaces the notice; the advice remains.
+        app.finish_profile_operation(
+            ProfileOperation::UnassignApp("org.example.App".into()),
+            Ok(ProfileOutput {
+                stdout: String::new(),
+                notices: Vec::new(),
+            }),
+        );
+        app.profile_receiver = None;
+        assert!(app.profile_notice.is_none());
+        assert!(app.profile_recovery.is_some());
+        // A list without the advice clears it.
+        app.finish_profile_operation(
+            ProfileOperation::List,
+            Ok(ProfileOutput {
+                stdout: "* work [valid]\n".into(),
+                notices: Vec::new(),
+            }),
+        );
+        assert!(app.profile_recovery.is_none());
+        let _ = std::fs::remove_file(path);
+    }
 
     /// WX-1230E-09: a saved change that reports a problem on stderr shows
     /// it; other stderr text is not surfaced as a notice.

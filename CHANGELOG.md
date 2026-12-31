@@ -16,6 +16,11 @@ All notable changes to WayExpand are documented here.
   (or swapped for one while it is read) is refused and its applications
   pause, where it was previously served through the link. Hard links are
   not refused (WX-1230F-07).
+- Fix: the GUI's profile warnings (a reload the daemon did not confirm) and
+  the advice about an interrupted switch were replaced by the next status
+  message within moments. They are now shown beside the profile controls
+  until a later result resolves them, and the first profile row is no
+  longer lost when it is not the active one (WX-1230F-05).
 - Fix: a profile switch interrupted between replacing the primary library and
   updating `profiles/active` (a crash or power loss) left the marker naming
   the old profile while the library was the new one; the next switch then
