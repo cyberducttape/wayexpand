@@ -4,6 +4,33 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a profile switch interrupted between replacing the primary library and
+  updating `profiles/active` (a crash or power loss) left the marker naming
+  the old profile while the library was the new one; the next switch then
+  checkpointed the new library over the old profile, destroying its only
+  copy. A switch now records its intent durably first, and the next profile
+  change finishes or undoes it from the library's content; if the library
+  was edited since, nothing is written until `wayexpand profile recover
+  <name>` (or `--no-active`) says which profile it belongs to (WX-1230E-03).
+  An activation error keeps the record unless the library is verifiably
+  unchanged, the record is bound to its library, and recovery names only a
+  real profile file (WX-1230F-02, WX-1230F-04).
+- Fix: profiles were shared by every library in a directory, and which
+  library the live profile belonged to was inferred from its name alone: a
+  second library (`--config other.toml`) beside the first checkpointed its
+  own snippets over the first's active profile. The profiles directory now
+  records its owner library's file name in `profiles/active`; another
+  library never changes those profiles, the active profile or the
+  assignments, and the service serves it alone, without profiles. An
+  unbound directory (an older release's name-only marker) is bound only by
+  a library alone in its directory; beside another snippet library profile
+  changes are refused (the service serves it as before) until
+  `wayexpand profile claim` says whose it is. `claim` never displaces a
+  live owner, and keeps the active profile only when the library holds
+  exactly its saved content (WX-1231G-01).
+- Fix: a switch with no active profile replaced the library, its only copy,
+  without saving it. It is now saved first as a profile `unsaved-<time>`
+  (WX-1231G-02).
 - Fix: an IBus engine started with neither `WAYEXPAND_SOCKET` nor
   `XDG_RUNTIME_DIR` had no pause state to follow and expanded through
   `wayexpand pause`; it now stays paused and logs why. While this route's

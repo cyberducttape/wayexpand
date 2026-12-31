@@ -513,10 +513,15 @@ fn main() -> Result<()> {
     // control socket, status and reload keep working, so the user can see
     // the problem and recover with `wayexpand profile reset-assignments`
     // or a manual fix followed by `wayexpand reload`.
-    let profile_assignments_path = wayexpand_core::profile_assignments_path(&path);
     let (profile_assignments, profile_assignments_unavailable) =
-        match wayexpand_core::ProfileAssignments::load(&profile_assignments_path) {
+        match wayexpand_core::ProfileAssignments::load_for_primary(&path) {
             Ok(assignments) => (assignments, false),
+            // Another library's profiles (WX-1231G-01): this library is
+            // served alone, its own snippets everywhere.
+            Err(error @ wayexpand_core::ProfileAssignmentsError::ForeignOwner { .. }) => {
+                warn!(error = %error.safe_summary(), "this library's profiles directory belongs to another library; serving this library without profiles");
+                (wayexpand_core::ProfileAssignments::default(), false)
+            }
             Err(error) => {
                 warn!(
                     error = %error.safe_summary(),

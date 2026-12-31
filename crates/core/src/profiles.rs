@@ -234,6 +234,13 @@ pub enum ProfileAssignmentsError {
     Conflict,
     #[error("could not take the profile assignment write lock: {0}")]
     Lock(String),
+    /// The profiles directory belongs to another primary library
+    /// (WX-1231G-01): its profiles and assignments are never served for
+    /// this one.
+    #[error("the profiles directory belongs to another library ({owner}); run `wayexpand profile list` with this library for what to do")]
+    ForeignOwner { owner: String },
+    #[error("the profiles directory owner cannot be read: {0}")]
+    Owner(String),
 }
 
 impl ProfileAssignmentsError {
@@ -243,6 +250,9 @@ impl ProfileAssignmentsError {
         match self {
             Self::Invalid(_) => {
                 "profile assignments are invalid; run `wayexpand profile reset-assignments` (it shows the problem, and keeps the file it moves aside)".into()
+            }
+            Self::ForeignOwner { .. } => {
+                "the profiles directory belongs to another library; run `wayexpand profile list` with this library for what to do".into()
             }
             other => other.to_string(),
         }
@@ -268,6 +278,26 @@ fn assignment_stamp(path: &Path) -> Result<AssignmentStamp, ProfileAssignmentsEr
 }
 
 impl ProfileAssignments {
+    /// Load the assignments of `primary`'s profiles directory, only if the
+    /// directory belongs to that library (WX-1231G-01, see
+    /// [`profile_ownership`]). Another library's directory is refused with
+    /// `ForeignOwner`, which callers serve as no assignments (the library's
+    /// own base snippets), never as that library's profiles.
+    pub fn load_for_primary(primary: &Path) -> Result<Self, ProfileAssignmentsError> {
+        match profile_ownership(primary) {
+            Ok(ProfileOwnership::Ours) => Self::load(&profile_assignments_path(primary)),
+            Ok(ProfileOwnership::Other(owner)) => {
+                Err(ProfileAssignmentsError::ForeignOwner { owner })
+            }
+            // Unbound beside another library (an older release's
+            // directory): served as that release served it, rather than
+            // pausing everything; only the CLI refuses to bind it
+            // implicitly, since a wrong binding could write over a profile.
+            Ok(ProfileOwnership::Unattributed(_)) => Self::load(&profile_assignments_path(primary)),
+            Err(error) => Err(ProfileAssignmentsError::Owner(error)),
+        }
+    }
+
     /// Load a bounded, private mapping. A missing mapping is an empty mapping;
     /// malformed or insecure state is an error so the daemon cannot guess.
     pub fn load(path: &Path) -> Result<Self, ProfileAssignmentsError> {
@@ -485,6 +515,248 @@ impl ProfileAssignments {
                 .map_or(ProfileSelection::Base, ProfileSelection::Assigned),
         }
     }
+}
+
+/// The file in a profiles directory naming its owner library and active
+/// profile.
+pub const PROFILE_MARKER_FILE: &str = "active";
+
+/// First line of an owner-bound marker; a marker without it is a legacy
+/// one holding only a profile name.
+const PROFILE_MARKER_HEADER: &str = "wayexpand-profile-active 1";
+
+/// Owner path plus a profile name, with room to spare; anything longer is
+/// not a marker.
+pub const MAX_PROFILE_MARKER_BYTES: u64 = 8 * 1024;
+
+/// What a profiles directory's marker records (WX-1231G-01): the library
+/// that owns the directory, by its file name beside the directory, and its
+/// active profile. The profiles directory is always the configured
+/// library's directory plus `profiles/`, so libraries share one exactly
+/// when they sit in one directory under different names; the name (not
+/// the link target) is what tells them apart, and it survives a symlinked
+/// library being replaced or retargeted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileMarker {
+    /// The owner's file name; `None` for a legacy marker (a profile name
+    /// only, written by an older release), whose owner is unknown.
+    pub owner: Option<String>,
+    /// The active profile, unvalidated (the caller checks the name);
+    /// `None` when no profile is active.
+    pub profile: Option<String>,
+}
+
+fn marker_field_ok(value: &str) -> bool {
+    !value.contains(['\n', '\r'])
+}
+
+impl ProfileMarker {
+    /// The owner-bound form. Only one with an owner is ever written.
+    pub fn encode(&self) -> Option<String> {
+        let owner = self.owner.as_deref()?;
+        if owner.is_empty() || owner.contains('/') || !marker_field_ok(owner) {
+            return None;
+        }
+        let profile = self.profile.as_deref().unwrap_or("");
+        if !marker_field_ok(profile) {
+            return None;
+        }
+        Some(format!(
+            "{PROFILE_MARKER_HEADER}\nowner={owner}\nprofile={profile}\n"
+        ))
+    }
+
+    /// Exactly what `encode` writes, or a legacy name-only marker; any
+    /// other shape is refused.
+    pub fn decode(text: &str) -> Option<Self> {
+        if !text.starts_with(PROFILE_MARKER_HEADER) {
+            // Legacy: the whole file is one profile name.
+            if text.is_empty() || !marker_field_ok(text) {
+                return None;
+            }
+            return Some(Self {
+                owner: None,
+                profile: Some(text.to_owned()),
+            });
+        }
+        let rest = text
+            .strip_prefix(PROFILE_MARKER_HEADER)?
+            .strip_prefix('\n')?
+            .strip_suffix('\n')?;
+        let mut lines = rest.split('\n');
+        let owner = lines.next()?.strip_prefix("owner=")?;
+        let profile = lines.next()?.strip_prefix("profile=")?;
+        if lines.next().is_some() {
+            return None;
+        }
+        let marker = Self {
+            owner: Some(owner.to_owned()),
+            profile: (!profile.is_empty()).then(|| profile.to_owned()),
+        };
+        // Exactly what `encode` writes.
+        (marker.encode().as_deref() == Some(text)).then_some(marker)
+    }
+}
+
+/// The name a marker binds a library to: its file name beside the
+/// profiles directory. `None` when it has none that can be recorded.
+pub fn profile_owner_name(primary: &Path) -> Option<String> {
+    primary
+        .file_name()?
+        .to_str()
+        .filter(|name| !name.is_empty() && marker_field_ok(name))
+        .map(str::to_owned)
+}
+
+/// Whose a profiles directory is, as seen by `primary`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileOwnership {
+    /// `primary`'s: bound to its name, or unbound and taken by it.
+    Ours,
+    /// Bound to another library: the owner's file name.
+    Other(String),
+    /// Unbound (a legacy marker or none) with another snippet library
+    /// beside `primary`, named here: whose it is cannot be told.
+    Unattributed(String),
+}
+
+/// Whose `primary`'s profiles directory is (WX-1231G-01). A marker bound
+/// to a name decides. An unbound directory (a legacy name-only marker, or
+/// none yet) is `primary`'s only when no other file beside it looks like a
+/// snippet library; otherwise which library its profiles belong to cannot
+/// be told, and only an explicit `profile claim` binds it. The CLI and the
+/// running service use this one rule. Err: the marker cannot be read.
+pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
+    let root = profile_root(primary);
+    if matches!(fs::symlink_metadata(&root), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        // No profiles yet: nothing to attribute.
+        return Ok(ProfileOwnership::Ours);
+    }
+    let marker = read_profile_marker(&root.join(PROFILE_MARKER_FILE))?;
+    let ours = profile_owner_name(primary);
+    match marker.and_then(|marker| marker.owner) {
+        Some(owner) if Some(&owner) == ours.as_ref() => Ok(ProfileOwnership::Ours),
+        Some(owner) => Ok(ProfileOwnership::Other(owner)),
+        // Unbound. A directory holding no profile (just created, or left
+        // empty) is nobody's to mix up.
+        None if !holds_a_profile(&root) => Ok(ProfileOwnership::Ours),
+        None => Ok(match other_snippet_library_beside(primary) {
+            None => ProfileOwnership::Ours,
+            Some(other) => ProfileOwnership::Unattributed(other),
+        }),
+    }
+}
+
+/// Whether a profiles directory holds any `.toml` file (a profile or the
+/// assignments).
+fn holds_a_profile(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("toml")
+        })
+    })
+}
+
+/// The name of another file beside `primary` that is a snippet library,
+/// if any (WX-1231G-01): a `.toml` file that parses with snippets or
+/// hotkeys, unless it is `primary` itself under another name (a link to
+/// it, or its link target) or the target of a profile link. Settings
+/// files, notes and files that do not parse are not libraries anyone
+/// serves.
+pub fn other_snippet_library_beside(primary: &Path) -> Option<String> {
+    let directory = primary.parent()?;
+    let ours = primary.file_name()?;
+    let mut same: Vec<std::path::PathBuf> = fs::canonicalize(primary).into_iter().collect();
+    if let Ok(entries) = fs::read_dir(profile_root(primary)) {
+        same.extend(
+            entries
+                .flatten()
+                .filter_map(|entry| fs::canonicalize(entry.path()).ok()),
+        );
+    }
+    fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let candidate = entry.file_name() != ours
+            && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
+            && !fs::canonicalize(&path).is_ok_and(|resolved| same.contains(&resolved))
+            && may_be_snippet_library(&path);
+        candidate.then(|| entry.file_name().to_string_lossy().into_owned())
+    })
+}
+
+/// Whether `path` is a regular file of at most 1 MiB that parses as TOML
+/// with an `expansion` or `hotkey` key. Opened without blocking.
+fn may_be_snippet_library(path: &Path) -> bool {
+    const LIMIT: u64 = 1024 * 1024;
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        // A dangling link or an unreadable file: not a library anyone uses.
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut text).is_err() || text.len() as u64 > LIMIT {
+        return false;
+    }
+    toml::from_str::<toml::Table>(&text).is_ok_and(|table| {
+        ["expansion", "hotkey"]
+            .iter()
+            .any(|key| table.contains_key(*key))
+    })
+}
+
+/// Read a profiles directory's marker through one descriptor: opened
+/// without following links or blocking, checked as a private regular file
+/// of this user by that descriptor, and read only up to its bound. `None`
+/// when there is no marker. The error is a plain description (no profile
+/// content).
+pub fn read_profile_marker(path: &Path) -> Result<Option<ProfileMarker>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("active profile state must be a private user-owned regular file".into())
+        }
+        Err(error) => return Err(format!("could not open active profile state: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect active profile state: {error}"))?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("active profile state must be a private user-owned regular file".into());
+    }
+    if metadata.len() > MAX_PROFILE_MARKER_BYTES {
+        return Err("active profile state is too large".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read active profile state: {error}"))?;
+    if bytes.len() as u64 > MAX_PROFILE_MARKER_BYTES {
+        return Err("active profile state is too large".into());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "active profile state is not valid UTF-8".to_owned())?;
+    ProfileMarker::decode(&text)
+        .map(Some)
+        .ok_or_else(|| "active profile state is malformed".to_owned())
 }
 
 /// The private directory holding profiles beside a primary library.
@@ -751,6 +1023,53 @@ mod tests {
     /// `profile switch` keeps the primary's installation settings: they
     /// replace the profile's in its text, a key the primary leaves unset is
     /// removed, and everything else is kept as written.
+    /// WX-1231G-01: which files beside a library may be another library,
+    /// and that a library without a profiles directory is never
+    /// unattributed.
+    #[test]
+    fn other_libraries_beside_are_told_by_their_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-beside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let primary = dir.join("expansions.toml");
+        std::fs::write(&primary, "").unwrap();
+        std::fs::write(dir.join("broker.toml"), "[broker]\nstrict_env = true\n").unwrap();
+        std::fs::write(dir.join("gui-setup.toml"), "route = \"x\"\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "[[expansion]]\n").unwrap();
+        std::fs::write(dir.join("settings.toml"), "[settings]\n").unwrap();
+        std::fs::write(dir.join("broken.toml"), "[[expansion]]\nnot = [valid").unwrap();
+        assert_eq!(super::other_snippet_library_beside(&primary), None);
+        for (name, text) in [
+            ("spaced.toml", "[[ expansion ]]\ntrigger = \"a\"\n"),
+            ("inline.toml", "expansion = [{ trigger = \"a\" }]\n"),
+            ("keys.toml", "[[hotkey]]\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                super::other_snippet_library_beside(&primary).as_deref(),
+                Some(name),
+                "{name}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        // No profiles directory: ours, whatever is beside.
+        std::fs::write(dir.join("work.toml"), "[[expansion]]\n").unwrap();
+        assert_eq!(
+            super::profile_ownership(&primary).unwrap(),
+            super::ProfileOwnership::Ours
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_switched_profile_keeps_the_installation_settings() {
         let loaded = |text: &str| crate::LoadedConfig::from_text(text.to_owned()).unwrap();

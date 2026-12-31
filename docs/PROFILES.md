@@ -12,7 +12,56 @@ wayexpand profile switch work
 ```
 
 `switch` activates a profile as the primary configuration. The current active
-library is checkpointed back to its profile before switching.
+library is checkpointed back to its profile before switching. If no profile is
+active, the library belongs to no profile; it is saved first as a new profile
+named `unsaved-<time>` (unless a profile already holds exactly the same
+content), so its only copy is never replaced.
+
+The profiles directory belongs to one library: the one whose profiles they are.
+`profiles/active` records that library's file name (the name beside
+`profiles/`, not a link's target, so a symlinked library that an editor
+replaces keeps its profiles) along with the active profile. Another library
+beside it (`wayexpand --config other.toml profile ...`) never changes these
+profiles, their assignments or the active profile, and the running service
+serves that library alone, without profiles; `profile list` with it says
+whose they are. Keep each library in its own directory if you use more than
+one. A directory that records no owner (set up by an older release, which
+records only a profile name) is bound by the next profile change of a library
+alone in its directory. If another snippet library (a `.toml` file with
+snippets or hotkeys) is beside it, whose the profiles are cannot be told:
+profile changes are refused until you say which library they belong to with
+`wayexpand profile claim` run with it, and the service meanwhile serves them as
+the older release did.
+
+`wayexpand profile claim` gives the profiles to the library it runs with: one
+that records no owner, or one whose owner's file is gone (you renamed or
+deleted that library). A live owner is never displaced. The active profile
+stays active only if the library holds exactly that profile's saved content;
+otherwise none is active, and the next switch saves the library as a profile
+first. An interrupted switch goes with the profiles and is settled from the
+library's content, or dropped with `--no-active` (which also replaces an
+unreadable `profiles/active`); nothing is written over a profile. Claiming
+profiles the library already owns changes nothing.
+
+A switch writes two files: the primary library, then `profiles/active`. It
+records its intent in `profiles/switch-journal` first, so a switch cut short
+(a crash or power loss between the two) is settled by the next profile
+change: if the primary library is still the old one the switch is undone, if
+it is already the new one the switch is finished. If the library was edited
+after the interruption, which profile those edits belong to cannot be told;
+nothing is written until you say so with `wayexpand profile recover <name>`
+(one of the two sides of that switch, `--no-active` standing for no profile),
+which changes only the marker. While the library still holds one side's
+content unchanged, `recover` accepts only that profile. When a profile that
+may own the library is gone, the library may be its only copy: `recover` then
+accepts only that profile and saves the library as it, never replacing
+anything at its path (move a link or other file there aside first). An
+activation that reports an error is treated the same way unless the library
+is verifiably the old one. The record belongs to the library that owns the
+profiles; if that library was renamed or deleted, `profile claim` (above)
+hands it over with them. An unreadable record is discarded only with
+`wayexpand profile recover <name> --discard-unreadable-record`. `profile
+list` reports an interrupted switch and changes nothing.
 
 ### Which settings a profile controls
 
