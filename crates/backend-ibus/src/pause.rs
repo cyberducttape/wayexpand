@@ -567,12 +567,20 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
                     ))
                 }
             }
-            // With neither the daemon nor an IBus engine running there is
-            // nothing to pause: report the daemon's error rather than
-            // record a pause a service started later would silently obey.
-            if matches!(engine_processes(), Ok(engines) if engines.this_route.is_empty() && engines.other_routes.is_empty())
-            {
-                return Err(daemon_error.to_string());
+            // With neither the daemon nor an IBus engine on this route
+            // running there is nothing to pause: report the daemon's error
+            // rather than record a pause a service started later would
+            // silently obey. An engine following another socket does not
+            // read this route's pause, so it does not count.
+            if let Ok(engines) = engine_processes() {
+                if engines.this_route.is_empty() {
+                    return Err(match engines.ambiguity() {
+                        Some(reason) => {
+                            format!("{daemon_error}; the {what} was not recorded: {reason}")
+                        }
+                        None => daemon_error.to_string(),
+                    });
+                }
             }
             // No daemon: a running IBus engine still obeys the state, and
             // one started later reads it.
