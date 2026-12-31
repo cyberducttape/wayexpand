@@ -1,9 +1,7 @@
 //! Focused-window tracking: window events into the engine and focus snapshots for the control socket.
 
 use crate::*;
-use wayexpand_core::{
-    is_profile_library_path, profile_assignments_path, profile_library_path, ProfileSelection,
-};
+use wayexpand_core::{is_profile_library_path, profile_library_path, ProfileSelection};
 
 // The shared core limit leaves room in the 1 KiB control frame for the hex
 // token, a u64 generation, and the longest valid UTF-8 trigger (128 scalars).
@@ -245,8 +243,7 @@ impl Daemon {
     }
 
     pub(crate) fn reload_profile_assignments(&mut self) {
-        let path = profile_assignments_path(&self.path);
-        match wayexpand_core::ProfileAssignments::load(&path) {
+        match wayexpand_core::ProfileAssignments::load_for_primary(&self.path) {
             Ok(assignments) => {
                 self.profile_assignments = assignments;
                 if self.profile_assignments_unavailable {

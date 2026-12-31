@@ -14,11 +14,20 @@ All notable changes to WayExpand are documented here.
   <name>` (or `--no-active`) says which profile it belongs to (WX-1230E-03).
   An activation error keeps the record unless the library is verifiably
   unchanged, the record is bound to its library, and recovery names only a
-  real profile file (WX-1230F-02, WX-1230F-04). A record whose library's
-  path is missing is settled only by the user's choice:
-  `recover <name> --adopt-moved-record` for a moved library, or
-  `--discard-unreadable-record` for a deleted one (either with
-  `--even-if-unreachable` for one whose path cannot be checked).
+  real profile file (WX-1230F-02, WX-1230F-04).
+- Fix: profiles were shared by every library in a directory, and which
+  library the live profile belonged to was inferred from its name alone: a
+  second library (`--config other.toml`) beside the first checkpointed its
+  own snippets over the first's active profile. The profiles directory now
+  records its owner library in `profiles/active`; another library never
+  changes those profiles, the active profile or the assignments, and the
+  service never serves them for it. `wayexpand profile claim` hands the
+  profiles to a library only when their owner is gone (moved, or with
+  `--no-active` deleted). An older directory's name-only marker is taken by
+  its default library only (WX-1231G-01).
+- Fix: a switch with no active profile replaced the library, its only copy,
+  without saving it. It is now saved first as a profile `unsaved-<time>`
+  (WX-1231G-02).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
