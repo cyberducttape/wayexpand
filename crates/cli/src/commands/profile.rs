@@ -1103,8 +1103,20 @@ fn settle_interrupted_switch(
             ),
         )
     } else {
+        // The marker is written after the library, so a marker naming the
+        // new profile usually means the switch finished and only the
+        // record was left. It is not proof (a marker write that failed
+        // after landing, with its rollback failing too, leaves the same
+        // marker over the old library), so it only guides the user.
+        let hint = match read_profile_active(active_path) {
+            Ok(Some(marker)) if marker == journal.to => format!(
+                " The active profile is already marked as {}, so the switch most likely finished before the library was edited; if so, run `wayexpand profile recover {}`.",
+                journal.to, journal.to
+            ),
+            _ => String::new(),
+        };
         bail!(
-            "a switch from {} to profile {} was interrupted, and the library has been edited since, so which profile it belongs to cannot be told. Nothing was changed. Run `wayexpand profile recover {}` or `wayexpand profile recover {}` naming the profile the current library belongs to; no profile is overwritten",
+            "a switch from {} to profile {} was interrupted, and the library has been edited since, so which profile it belongs to cannot be told. Nothing was changed. Run `wayexpand profile recover {}` or `wayexpand profile recover {}` naming the profile the current library belongs to; no profile is overwritten.{hint}",
             journal.origin_label(),
             journal.to,
             journal.from.as_deref().unwrap_or("--no-active"),
@@ -1751,6 +1763,35 @@ mod profile_tests {
             assert!(!journal.exists(), "{at}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A switch that wrote its marker but not its record removal, then an
+    /// edit: the marker is no proof (a failed marker rollback leaves the
+    /// same marker over the old library), so nothing is settled; the error
+    /// names the marked profile as the likely answer.
+    #[test]
+    fn an_edit_after_the_marker_still_waits_but_points_at_the_marked_profile() {
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-marker");
+        private_write(&config, &snippet(";edited-after-marker"));
+        let snapshot = || {
+            ["home.toml", "work.toml", "active", SWITCH_JOURNAL_FILE]
+                .map(|name| std::fs::read(root.join(name)).ok())
+        };
+        let before = snapshot();
+        let error = run_profile(&config, &["switch", "home"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("already marked as work")
+                && error.contains("wayexpand profile recover work"),
+            "{error}"
+        );
+        assert_eq!(snapshot(), before);
+        run_profile(&config, &["recover", "work"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WX-1230E-03: when the library was edited after the interruption,
