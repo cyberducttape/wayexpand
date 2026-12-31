@@ -144,6 +144,9 @@ pub(super) struct AsyncCommandRuntime {
     hotkey_queue_slots: Arc<AtomicUsize>,
     shared_input_generation: Arc<AtomicU64>,
     completion_notifier: Arc<RwLock<Option<CompletionNotifier>>>,
+    /// A form's result has been sent and not yet drained: set just before
+    /// the form worker publishes it, cleared when the engine drains it.
+    pub(super) form_result_ready: Arc<AtomicBool>,
 }
 
 type PoolTask = Box<dyn FnOnce(QueueSlotGuard) + Send + 'static>;
@@ -577,6 +580,7 @@ impl AsyncCommandRuntime {
             active_jobs: Arc::new(ActiveJobs::new()),
             command_queue_slots: Arc::new(AtomicUsize::new(0)),
             hotkey_queue_slots: Arc::new(AtomicUsize::new(0)),
+            form_result_ready: Arc::new(AtomicBool::new(false)),
             shared_input_generation,
             completion_notifier,
         }
@@ -631,6 +635,7 @@ impl AsyncCommandRuntime {
             notifier: Arc::clone(&self.completion_notifier),
             metrics: Arc::clone(&self.expansion_metrics),
             active_jobs: Arc::clone(&self.active_jobs),
+            form_result_ready: Arc::clone(&self.form_result_ready),
         };
         self.enqueue_task(
             &self.pool.command_queue,
@@ -727,6 +732,7 @@ struct CommandWorkerContext {
     notifier: Arc<RwLock<Option<CompletionNotifier>>>,
     metrics: Arc<CommandMetricsState>,
     active_jobs: Arc<ActiveJobs>,
+    form_result_ready: Arc<AtomicBool>,
 }
 
 struct HotkeyWorkerContext {
@@ -818,6 +824,9 @@ fn process_command_job(
                 }
                 Err(error) => Err(error),
             };
+            // Before publishing, so a host woken by it sees the form's own
+            // result as ready (and only then starts waiting for its window).
+            context.form_result_ready.store(true, Ordering::Release);
             let _ = send_completion_and_notify(
                 &context.completion_sender,
                 AsyncCommandCompletion {

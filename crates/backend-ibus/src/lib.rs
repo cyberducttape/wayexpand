@@ -1219,6 +1219,12 @@ impl IbusEngineAdapter {
     /// result and rejecting it against an unfocused context or an empty
     /// surrounding-text model. The engine's own checks (origin window,
     /// pause, policy) still decide once the context is back.
+    /// Whether the open form's result has arrived (see
+    /// [`ExpansionEngine::form_result_ready`]).
+    pub(crate) fn form_result_ready(&self) -> bool {
+        self.engine.form_result_ready()
+    }
+
     pub(crate) fn form_waiting_for_surrounding_text(&self) -> bool {
         self.engine.is_form_open()
             && self.capability_block.is_none()

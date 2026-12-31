@@ -1116,7 +1116,14 @@ fn dispatch_completion_after_form_wait(
     // trigger check below remains authoritative. If text never arrives, the
     // timeout path drains and safely refuses the result.
     if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
-        return CompletionDispatch::AwaitingFormContext;
+        // Only the form's own result starts its bounded wait; another
+        // completion while the user is still filling the form in waits
+        // without using that time up (it is drained with the form's).
+        return if adapter.form_result_ready() {
+            CompletionDispatch::AwaitingFormContext
+        } else {
+            CompletionDispatch::Deferred
+        };
     }
     // The authorization point (WX-1230-04): a pause that changed after
     // `apply` makes the engine refuse these results here; one changed
