@@ -447,22 +447,26 @@ pub fn pause_agreement(
     }
 }
 
-/// The verdict when no engine serving this route has published its
+/// The verdict when no engine serving this route has published a usable
 /// status: the recorded pause alone. A recorded pause that no engine has
-/// confirmed is only requested.
+/// confirmed is only requested; so is a recorded resume while an engine on
+/// this route runs without confirming it (it may still apply the pause).
 pub fn recorded_pause_agreement() -> PauseAgreement {
     let recorded = wayexpand_core::expansion_pause_path()
         .map_or(ExpansionPauseReading::Absent, |path| {
             wayexpand_core::read_expansion_pause_at(&path)
         });
-    recorded_only(&recorded)
+    // An unlistable process table counts as an engine running.
+    let engine_running = !matches!(engine_processes(), Ok(scan) if scan.this_route.is_empty());
+    recorded_only(&recorded, engine_running)
 }
 
-fn recorded_only(recorded: &ExpansionPauseReading) -> PauseAgreement {
+fn recorded_only(recorded: &ExpansionPauseReading, engine_running: bool) -> PauseAgreement {
     match recorded {
         ExpansionPauseReading::Unknown => PauseAgreement::Unknown,
         ExpansionPauseReading::Absent => PauseAgreement::Running,
         ExpansionPauseReading::State(state) if state.paused => PauseAgreement::PausePending,
+        ExpansionPauseReading::State(_) if engine_running => PauseAgreement::ResumePending,
         ExpansionPauseReading::State(_) => PauseAgreement::Running,
     }
 }
@@ -568,6 +572,7 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
     };
     let daemon = wayexpand_core::DaemonClient::from_environment()
         .and_then(|client| client.execute(operation.clone()));
+    let mut skip_confirmation = false;
     let recorded = match daemon {
         Ok(reply) => daemon_operation(&reply, paused, what)?,
         // A live daemon that is busy or failed keeps its own pause state;
@@ -592,10 +597,16 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             // rather than record a pause a service started later would
             // silently obey. An engine following another socket does not
             // read this route's pause, so it does not count.
-            // A resume is still recorded past another socket's engine:
-            // it can only clear a pause, and is the only way to.
-            if let Ok(engines) = engine_processes() {
-                if engines.this_route.is_empty() && (paused || engines.other_routes.is_empty()) {
+            // A resume is always recorded: it can only clear a pause, and
+            // without the daemon it is the only way to.
+            let scan = engine_processes();
+            // A resume with no engine on this route needs no confirmation:
+            // none applies the pause, and one started later reads the
+            // record (another socket's engine never does).
+            skip_confirmation =
+                !paused && matches!(&scan, Ok(engines) if engines.this_route.is_empty());
+            if let Ok(engines) = scan {
+                if engines.this_route.is_empty() && paused {
                     return Err(match engines.ambiguity() {
                         Some(reason) => {
                             format!("{daemon_error}; the {what} was not recorded: {reason}")
@@ -618,6 +629,9 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             )?
         }
     };
+    if skip_confirmation {
+        return describe(paused, EnginePause::Absent);
+    }
     describe(paused, await_engine_pause(&recorded, ENGINE_PAUSE_TIMEOUT))
 }
 
@@ -668,15 +682,29 @@ mod tests {
     /// never `Unsupported` (which says the engine predates the pause).
     #[test]
     fn without_engine_status_the_record_alone_decides() {
-        assert_eq!(recorded_only(&state(1, true)), PauseAgreement::PausePending);
-        assert_eq!(recorded_only(&state(1, false)), PauseAgreement::Running);
+        for engine in [false, true] {
+            assert_eq!(
+                recorded_only(&state(1, true), engine),
+                PauseAgreement::PausePending
+            );
+            assert_eq!(
+                recorded_only(&ExpansionPauseReading::Absent, engine),
+                PauseAgreement::Running
+            );
+            assert_eq!(
+                recorded_only(&ExpansionPauseReading::Unknown, engine),
+                PauseAgreement::Unknown
+            );
+        }
+        // A resume no engine confirmed is done only when none could still
+        // apply the pause.
         assert_eq!(
-            recorded_only(&ExpansionPauseReading::Absent),
+            recorded_only(&state(1, false), false),
             PauseAgreement::Running
         );
         assert_eq!(
-            recorded_only(&ExpansionPauseReading::Unknown),
-            PauseAgreement::Unknown
+            recorded_only(&state(1, false), true),
+            PauseAgreement::ResumePending
         );
     }
 
