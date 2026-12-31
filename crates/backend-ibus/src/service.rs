@@ -1029,6 +1029,9 @@ fn run_completion_pump(
                 // (FORM_SURROUNDING_WAIT) that later busy periods also
                 // count against (WX-1230F-10).
                 CompletionDispatch::Deferred => deferred.push(path),
+                // Parked: retried on the next wakeup for this path, never
+                // polled while the user fills the form in.
+                CompletionDispatch::AwaitingFormResult => {}
                 CompletionDispatch::Done => {
                     deferred_since.remove(&path);
                 }
@@ -1053,6 +1056,10 @@ enum CompletionDispatch {
     /// Deferred because a form result waits for its context to return
     /// with fresh surrounding text; only this starts the form wait.
     AwaitingFormContext,
+    /// A form is still being filled in: park the path without polling.
+    /// The form worker's completion notifier wakes it when the result
+    /// arrives (as does any later completion on the path).
+    AwaitingFormResult,
 }
 
 #[cfg(test)]
@@ -1117,12 +1124,12 @@ fn dispatch_completion_after_form_wait(
     // timeout path drains and safely refuses the result.
     if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
         // Only the form's own result starts its bounded wait; another
-        // completion while the user is still filling the form in waits
+        // completion while the user is still filling the form in is parked
         // without using that time up (it is drained with the form's).
         return if adapter.form_result_ready() {
             CompletionDispatch::AwaitingFormContext
         } else {
-            CompletionDispatch::Deferred
+            CompletionDispatch::AwaitingFormResult
         };
     }
     // The authorization point (WX-1230-04): a pause that changed after
@@ -2166,6 +2173,39 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
 
         drop(unrelated_guard);
+    }
+
+    /// While a form is still being filled in, another completion on its
+    /// context is parked (no polling, no form wait started); the wait
+    /// starts only once the form's own result is ready.
+    #[test]
+    fn a_completion_during_an_open_form_is_parked_not_polled() {
+        let config = Config::parse("[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\n").unwrap();
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let path = engine_path(1);
+        let instances: Instances = Arc::new(Mutex::new(HashMap::from([(
+            path.clone(),
+            EngineInstance {
+                adapter: Arc::clone(&adapter),
+                config_generation: AtomicU64::new(1),
+                profiles: ProfileRouting::default(),
+                gnome_focus: Arc::new(Mutex::new(None)),
+                owner: None,
+            },
+        )])));
+        let connection = Arc::new(Mutex::new(None));
+        adapter
+            .lock()
+            .unwrap()
+            .engine
+            .set_form_open_for_diagnostics(true);
+        assert!(adapter.lock().unwrap().form_waiting_for_surrounding_text());
+        assert_eq!(
+            dispatch_completion_after_form_wait(&path, &instances, &connection, true),
+            CompletionDispatch::AwaitingFormResult
+        );
     }
 
     #[test]
