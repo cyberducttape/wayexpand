@@ -489,8 +489,10 @@ impl ProfileAssignments {
 /// refused rather than read or written through. Hard links are not
 /// refused: they cannot point outside the file system's own permissions.
 /// `O_NONBLOCK` keeps a FIFO from blocking. Loaders compare the identity
-/// before and after reading, so a file swapped for a link in between is
-/// refused rather than read through.
+/// before and after reading, so a file replaced by another file or a link
+/// in between is refused. The read itself reopens the path by name, so a
+/// link swapped in and the original moved back between the two checks is
+/// not caught; that needs a writer in the private profiles directory.
 pub fn profile_member_identity(path: &Path) -> Result<(u64, u64), crate::ConfigError> {
     use std::os::unix::fs::MetadataExt;
     let descriptor = rustix::fs::open(
