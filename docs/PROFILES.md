@@ -21,13 +21,13 @@ change: if the primary library is still the old one the switch is undone, if
 it is already the new one the switch is finished. If the library was edited
 after the interruption, which profile those edits belong to cannot be told;
 nothing is written until you say so with `wayexpand profile recover <name>`
-(one of the two profiles of that switch, or `--no-active` for no profile),
+(one of the two sides of that switch, `--no-active` standing for no profile),
 which changes only the marker. While the library still holds one side's
-content unchanged, `recover` accepts only that profile. When a profile of
-the switch is gone or no longer a regular file, the library may be its only
-copy, so only `--no-active` is accepted; it warns you to save the library with
-`wayexpand profile create <name>` before switching. An activation that reports an error is treated
-the same way unless the library is verifiably the old one. The record names
+content unchanged, `recover` accepts only that profile. When a profile that
+may own the library is gone, the library may be its only copy: `recover` then
+accepts only that profile and saves the library as it, never replacing
+anything at its path (move a link or other file there aside first). An
+activation that reports an error is treated the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
 command for that library settles it. An unreadable record is discarded only
 with `wayexpand profile recover <name> --discard-unreadable-record`. `profile
