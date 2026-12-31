@@ -24,9 +24,9 @@ nothing is written until you say so with `wayexpand profile recover <name>`
 (one of the two sides of that switch, `--no-active` standing for no profile),
 which changes only the marker. While the library still holds one side's
 content unchanged, `recover` accepts only that profile. When a profile that
-may own the library is gone, the library may be its only copy: `recover` then
-accepts only that profile and saves the library as it, never replacing
-anything at its path (move a link or other file there aside first). An
+may own the library is gone, the library may be its only copy: naming that
+profile saves the library as it, never replacing anything at its path (move a
+link or other file there aside first), and `--no-active` is refused. An
 activation that reports an error is treated the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
 command for that library settles it. An unreadable record is discarded only
