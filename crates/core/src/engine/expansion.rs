@@ -305,6 +305,22 @@ impl ExpansionEngine {
             .store(self.input_generation, std::sync::atomic::Ordering::Release);
     }
 
+    /// Retire every snippet form opened so far (WX-1230E-01): call it when
+    /// the user's pause is applied (also a pause already followed by a
+    /// resume). Taken under the start gate, so a form action either started
+    /// before the pause was applied or observes the new epoch and is
+    /// refused. Internal pauses (profile routing, a profile switch) do not
+    /// call it: a form's own focus excursion can cause those, and a revoked
+    /// form never becomes valid again.
+    pub fn revoke_open_forms(&mut self) {
+        let _start_gate = self
+            .command_start_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.form_authorization
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// A pending undo is valid only immediately after the expansion it would
     /// revert, with no other event in between. Undo survives only if the key
     /// event is the undo chord itself; any other key (navigation, text,

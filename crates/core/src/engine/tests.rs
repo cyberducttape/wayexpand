@@ -6863,6 +6863,195 @@ fn a_form_result_is_dropped_when_focus_moves_to_another_window_of_the_same_app()
     assert!(wait_for_completion(&mut engine).is_empty());
 }
 
+/// A form helper that blocks until the test creates `release`, so a test
+/// can change engine state while the form is provably still open.
+fn barrier_form_helper(name: &str, output: &str) -> (FakeFormHelper, std::path::PathBuf) {
+    let release = crate::short_temp_dir().join(format!(
+        "wayexpand-form-release-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&release);
+    let helper = FakeFormHelper::new(
+        name,
+        &format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; \
+             printf '%s' '{output}'",
+            release.display()
+        ),
+    );
+    (helper, release)
+}
+
+const FORM_VALUES: &str = r#"{"field:name":"Ada","field:id":"x","choice:Open|Resolved":"Open"}"#;
+
+fn mail_window(instance: &str) -> Option<crate::WindowContext> {
+    Some(crate::WindowContext {
+        app_id: Some("org.example.Mail".into()),
+        title: Some("Inbox".into()),
+        instance_id: Some(instance.into()),
+    })
+}
+
+#[test]
+fn a_form_survives_its_own_focus_excursion_and_returns_to_its_window() {
+    let (_helper, release) = barrier_form_helper("excursion", FORM_VALUES);
+    let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    queue_form(&mut engine);
+    engine.process(InputEvent::WindowChanged(Some(crate::WindowContext {
+        app_id: Some("io.github.wayexpand.Form".into()),
+        title: Some(":tk".into()),
+        instance_id: Some("form-window".into()),
+    })));
+    engine.process(InputEvent::WindowChanged(mail_window("toplevel-mail-1")));
+    std::fs::write(&release, b"").unwrap();
+    let results = wait_for_completion(&mut engine);
+    let _ = std::fs::remove_file(&release);
+    assert_eq!(
+        results.len(),
+        1,
+        "the expected form excursion must still insert"
+    );
+}
+
+/// An internal pause (profile routing during the form's own focus
+/// excursion) does not revoke the form; only the user's pause does.
+#[test]
+fn a_routing_pause_during_a_form_excursion_keeps_the_form() {
+    let (_helper, release) = barrier_form_helper("routing-pause", FORM_VALUES);
+    let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    queue_form(&mut engine);
+    engine.process(InputEvent::WindowChanged(Some(crate::WindowContext {
+        app_id: None,
+        title: None,
+        instance_id: Some("form-window".into()),
+    })));
+    engine.process(InputEvent::PauseChanged(true));
+    engine.process(InputEvent::PauseChanged(false));
+    engine.process(InputEvent::WindowChanged(mail_window("toplevel-mail-1")));
+    std::fs::write(&release, b"").unwrap();
+    let results = wait_for_completion(&mut engine);
+    let _ = std::fs::remove_file(&release);
+    assert_eq!(results.len(), 1, "a routing pause revoked the form");
+}
+
+#[test]
+fn a_pause_and_resume_while_a_form_is_open_revokes_it() {
+    // WX-1230E-01: resuming, returning to the exact window and then
+    // submitting must not make a form opened before the pause valid again.
+    for pause_between_window_events in [false, true] {
+        let (_helper, release) = barrier_form_helper("pause-resume", FORM_VALUES);
+        let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+        assert!(engine.enable_async_commands());
+        queue_form(&mut engine);
+        if pause_between_window_events {
+            engine.process(InputEvent::WindowChanged(Some(crate::WindowContext {
+                app_id: Some("io.github.wayexpand.Form".into()),
+                title: None,
+                instance_id: Some("form-window".into()),
+            })));
+        }
+        engine.revoke_open_forms();
+        engine.process(InputEvent::PauseChanged(true));
+        engine.process(InputEvent::PauseChanged(false));
+        engine.process(InputEvent::WindowChanged(mail_window("toplevel-mail-1")));
+        assert!(engine.is_form_open(), "the form itself is still open");
+        std::fs::write(&release, b"").unwrap();
+        let results = wait_for_completion(&mut engine);
+        let _ = std::fs::remove_file(&release);
+        assert!(
+            results.is_empty(),
+            "a revoked form inserted (pause between window events: {pause_between_window_events})"
+        );
+        assert!(!engine.is_form_open());
+        // The matcher recovers: a new form opens and completes normally.
+        let (_helper, release) = {
+            drop(_helper);
+            barrier_form_helper("after-revoke", FORM_VALUES)
+        };
+        queue_form(&mut engine);
+        std::fs::write(&release, b"").unwrap();
+        let results = wait_for_completion(&mut engine);
+        let _ = std::fs::remove_file(&release);
+        assert_eq!(results.len(), 1, "a form opened after resuming inserts");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_revoked_form_never_sends_its_broker_action() {
+    // WX-1230E-01: a pause (with or without a resume) while the form is open
+    // stops the named action before the broker is contacted.
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    for resume in [false, true] {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = crate::short_temp_dir().join(format!(
+            "wayexpand-form-revoked-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.join("broker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let release = directory.join("release");
+        let environment = FakeFormActionEnvironment::new(directory.clone(), &socket);
+        write_test_executable(
+            &directory.join("form-helper"),
+            &format!(
+                "#!/bin/sh\ni=0; while [ ! -e '{}' ] && [ $i -lt 500 ]; do sleep 0.01; \
+                 i=$((i + 1)); done\nprintf '%s' \
+                 '{{\"choice:environment\":\"staging\",\"field:namespace\":\"default\"}}'\n",
+                release.display()
+            ),
+            0o700,
+        );
+        let config = Config::parse(
+            r#"
+            [[expansion]]
+            trigger = ":pods"
+            replacement = "{{choice:environment=staging|production;required}} {{field:namespace=default|required|max=63}}"
+            [expansion.command]
+            action = "list-pods"
+            timeout_ms = 3000
+            "#,
+        )
+        .unwrap();
+        let mut engine = ExpansionEngine::new(config).unwrap();
+        assert!(engine.enable_async_commands());
+        engine.set_form_replacement_guarantee(crate::ReplacementGuarantee::VerifiedSurroundingText);
+        engine.set_current_window(Some(WindowContext {
+            app_id: Some("org.example.Terminal".into()),
+            title: Some("shell".into()),
+            instance_id: Some("terminal-window-1".into()),
+        }));
+        let pending = engine.process_deferred(InputEvent::Text(":pods".into()));
+        assert_eq!(
+            engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0),
+            Ok(PendingExpansionDispatch::Queued)
+        );
+        engine.revoke_open_forms();
+        engine.process(InputEvent::PauseChanged(true));
+        if resume {
+            engine.process(InputEvent::PauseChanged(false));
+        }
+        std::fs::write(&release, b"").unwrap();
+        assert!(wait_for_completion(&mut engine).is_empty());
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a revoked form contacted the broker (resumed: {resume})"
+        );
+        drop(environment);
+    }
+}
+
 #[test]
 fn a_form_is_not_opened_when_the_backend_cannot_identify_the_exact_window() {
     let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
@@ -10037,4 +10226,83 @@ raw_capture_fallback_enabled = true
     assert!(!engine.terminal_app_owns_focus());
     focus(&mut engine, Some("org.kde.konsole"));
     assert!(engine.terminal_app_owns_focus());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broker_that_stops_reading_cannot_hold_the_form_gate() {
+    // WX-1230F-08: the form's request is written under the start gate,
+    // which pause and input also take. A broker that accepts but never
+    // reads, sent a request larger than the socket buffer, holds that gate
+    // for at most the admission budget, not the command's timeout; the
+    // action fails, and a pause taken meanwhile is applied promptly.
+    use super::command_runtime::{run_broker_action, FormAuthorization, FORM_ADMISSION_BUDGET};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = crate::short_temp_dir().join(format!(
+        "wayexpand-form-wedged-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.join("broker.sock");
+    // Accepted by the kernel backlog, never read.
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let environment = FakeFormActionEnvironment::new(directory.clone(), &socket);
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":pods"
+        replacement = "x"
+        [expansion.command]
+        action = "list-pods"
+        timeout_ms = 5000
+        "#,
+    )
+    .unwrap();
+    let command = config.expansion[0].command.clone().unwrap();
+    let parameters = [("field:notes".to_owned(), "x".repeat(900 * 1024))]
+        .into_iter()
+        .collect();
+    let current = AtomicU64::new(7);
+    let gate = std::sync::Mutex::new(());
+    let started = Instant::now();
+    let (result, pause_wait) = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            run_broker_action(
+                "list-pods",
+                &command,
+                &parameters,
+                None,
+                false,
+                Some(&FormAuthorization {
+                    current: &current,
+                    expected: 7,
+                    gate: &gate,
+                }),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // A pause: take the gate and bump the epoch.
+        let waiting = Instant::now();
+        let guard = gate.lock().unwrap();
+        let pause_wait = waiting.elapsed();
+        current.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(guard);
+        (sender.join().unwrap(), pause_wait)
+    });
+    assert!(
+        pause_wait < FORM_ADMISSION_BUDGET + Duration::from_millis(500),
+        "the pause waited {pause_wait:?} for the form gate"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(result.is_err(), "a request the broker never read succeeded");
+    drop(environment);
 }

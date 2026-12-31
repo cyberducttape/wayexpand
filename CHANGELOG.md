@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a broker request cut short right after its JSON body (the client's
+  deadline passed before the terminator) could still be run by a broker
+  from an earlier release, which runs a complete body at end of input,
+  while the client reported that the action did not start. The body's
+  closing brace now goes out with the terminator in one write, so a
+  request cut short is never valid JSON for any broker. The size limit is
+  checked before the request is buffered (WX-1231G-08).
+- Fix: a snippet form opened before a pause could still insert after a
+  resume once focus returned to its window, and, while paused, could still
+  send its named action to the broker once the form was submitted. Form
+  work now carries a form authorization that a pause revokes, separate from
+  the keyboard generation that a form's own window legitimately changes; the
+  action is refused at the moment it would start and the result before any
+  output. An action that had already started before the pause is not undone;
+  only its output is discarded (WX-1230E-01). The admission point is the
+  broker request written while the form gate is held, which pause and input
+  also take; that write is now bounded to 250 ms instead of the command's
+  timeout, so a broker that stops reading delays a pause by at most that and
+  the action fails (WX-1230F-08). A pause does not close a form dialog that
+  is already open; submitting it afterwards is refused.
 - Fix: the IBus engine could join another ibus-daemon of the session than
   the one that launched it (an inherited `IBUS_ADDRESS` or the address file
   naming a second daemon), where it looked ready but received no keys. It

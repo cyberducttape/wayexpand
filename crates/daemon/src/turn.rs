@@ -81,6 +81,11 @@ impl Daemon {
             self.paused,
         );
         if let Some(requested_pause) = transition.pause_changed() {
+            if requested_pause {
+                // The user's pause retires open snippet forms (WX-1230E-01);
+                // internal routing pauses do not.
+                self.config.engine.revoke_open_forms();
+            }
             let effective_pause =
                 compute_effective_pause(requested_pause, self.profile_switch_pending);
             process_event(
@@ -101,6 +106,7 @@ impl Daemon {
                 // A pause and a resume both arrived since the last turn:
                 // still pass through the pause, which drops a partly typed
                 // trigger and retires work started before it.
+                self.config.engine.revoke_open_forms();
                 for pause in [
                     true,
                     compute_effective_pause(false, self.profile_switch_pending),

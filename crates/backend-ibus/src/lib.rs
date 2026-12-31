@@ -444,6 +444,11 @@ impl IbusEngineAdapter {
     /// for any key the engine does not handle. A library choice never
     /// clears it.
     pub(crate) fn set_user_paused(&mut self, paused: bool) {
+        if paused && !self.user_paused {
+            // The user's pause retires open snippet forms (WX-1230E-01);
+            // a profile pause does not.
+            self.engine.revoke_open_forms();
+        }
         self.user_paused = paused;
         self.sync_pause();
     }
@@ -456,6 +461,7 @@ impl IbusEngineAdapter {
     pub(crate) fn set_user_pause(&mut self, epoch: u64, paused: bool) {
         if epoch != self.user_pause_epoch {
             self.user_pause_epoch = epoch;
+            self.engine.revoke_open_forms();
             if !self.engine.is_user_paused() {
                 self.engine.process(InputEvent::PauseChanged(true));
             }
