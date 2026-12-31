@@ -179,6 +179,16 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             for (app_id, profile) in &assignments.applications {
                 println!("  {app_id} -> {profile}");
             }
+            // `valid` above means a switch would accept the profile, which
+            // lets through a failure the current library already has. Such
+            // a failure (a clashing or broken layer, or one that changed
+            // while read) is said once here, for all profiles alike.
+            if let Some(Err(error)) = &layers.current {
+                println!(
+                    "note: the served library does not load with the other snippet layers ({}); a profile switch does not change that",
+                    error.safe_summary()
+                );
+            }
         }
         "create" => {
             let name = name.as_deref().unwrap();
@@ -803,9 +813,6 @@ fn switch_candidate(
 
 /// How `list` labels a profile: `valid` only when a switch would accept
 /// it; `unknown` when that cannot be judged (WX-1230F-06).
-const LAYERS_DO_NOT_LOAD_WITH_IT: &str =
-    "invalid: the served library does not load with the other snippet layers";
-
 /// The active profile in `list`: its live copy is the primary library, so
 /// that is judged, by the same steps a switch applies to a candidate except
 /// the carried settings (it is their source).
@@ -850,10 +857,12 @@ fn active_state(
             current.source(),
         )
     });
-    match current_library {
-        Ok(_) => "valid".into(),
-        Err(_) => LAYERS_DO_NOT_LOAD_WITH_IT.into(),
-    }
+    // A switch to the active profile would write the same library, so the
+    // layer check (a failure the current library already has passes) holds
+    // by definition. Whether that library loads is reported once, for every
+    // profile alike, after the list.
+    let _ = current_library;
+    "valid".into()
 }
 
 fn list_state(
@@ -877,26 +886,6 @@ fn list_state(
         }
     };
     match switch_candidate(config_path, current, target, layers) {
-        // A switch also lets through a profile that fails exactly as the
-        // current library already does (a broken or clashing layer): that
-        // one would not load either, which is said.
-        Ok(selected) if matches!(layers.current, Some(Err(_))) => {
-            let loads = layers.policy().is_ok_and(|policy| {
-                wayexpand_core::EffectiveLibrary::with_primary(
-                    config_path,
-                    &policy,
-                    selected.config.clone(),
-                    selected.source(),
-                )
-                .is_ok()
-            });
-            if loads {
-                "valid".into()
-            } else {
-                "valid, but the snippet layers do not load (the current library fails the same way)"
-                    .into()
-            }
-        }
         Ok(_) => "valid".into(),
         Err(SwitchRefusal::Missing | SwitchRefusal::Invalid(_)) => "invalid".into(),
         Err(SwitchRefusal::LayerConflict(_)) => {

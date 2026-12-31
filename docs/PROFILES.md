@@ -22,8 +22,11 @@ also defines is listed as `[invalid: conflicts with the other snippet
 layers]`. When the primary library (or the organization policy) cannot
 be read, a profile is listed as `[unknown: …]` with the reason, never as
 valid. The active profile is judged by the primary library, which is its live
-copy; its file in `profiles/` is only the last checkpoint. `list` never
-writes anything.
+copy; its file in `profiles/` is only the last checkpoint. A switch lets
+through a failure the current library already has (a clashing or broken
+layer), so such a failure is not counted against any one profile: `list`
+reports it once, in a `note:` line, if the served library does not load.
+`list` never writes anything.
 
 A switch writes two files: the primary library, then `profiles/active`. It
 records its intent in `profiles/switch-journal` first, so a switch cut short

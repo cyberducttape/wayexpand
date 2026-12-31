@@ -136,8 +136,8 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         "{}",
         String::from_utf8_lossy(&switched.stderr)
     );
-    // The active profile is judged as the others: its live copy (the
-    // primary) conflicting with the pack is not valid.
+    // The active profile is judged as the others, by what a switch would
+    // accept; a served library that does not load is noted once.
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert!(listed.contains("* fine [valid]"), "{listed}");
@@ -147,14 +147,12 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     );
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listed.contains("* fine [valid]"), "{listed}");
     assert!(
-        listed.contains(
-            "* fine [invalid: the served library does not load with the other snippet layers]"
-        ),
+        listed.contains("note: the served library does not load with the other snippet layers"),
         "{listed}"
     );
-    // Two packs defining one trigger fail without any profile: no profile
-    // is listed as plainly valid then.
+    // Two packs defining one trigger: every profile alike, with the note.
     private_file(
         &primary,
         "[[expansion]]\ntrigger = \";fine\"\nreplacement = \"Fine\"\n",
@@ -176,16 +174,11 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     );
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(listed.contains("* fine [valid]"), "{listed}");
     assert!(
-        listed.contains(
-            "* fine [invalid: the served library does not load with the other snippet layers]"
-        ),
+        listed.contains("note: the served library does not load with the other snippet layers"),
         "{listed}"
     );
-    assert!(
-        listed.contains("  other [valid, but the snippet layers do not load"),
-        "{listed}"
-    );
-    assert!(!listed.contains("[valid]"), "{listed}");
+    assert!(listed.contains("  other [valid]"), "{listed}");
     fs::remove_dir_all(&home).unwrap();
 }
