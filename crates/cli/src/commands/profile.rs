@@ -13,7 +13,7 @@ pub(crate) fn profile_command(args: Args) -> Result<()> {
 }
 
 fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record|--adopt-moved-record] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
+    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record [--even-if-unreachable]|--adopt-moved-record] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
         let mut assume_yes = false;
@@ -52,16 +52,21 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let mut discard_unreadable_record = false;
     let mut adopt_moved_record = false;
+    let mut even_if_unreachable = false;
     let mut rest: Vec<String> = args.collect();
     if action == "recover" {
         rest.retain(|argument| {
             let discard = argument == "--discard-unreadable-record";
             let adopt = argument == "--adopt-moved-record";
+            let unreachable = argument == "--even-if-unreachable";
             discard_unreadable_record |= discard;
             adopt_moved_record |= adopt;
-            !discard && !adopt
+            even_if_unreachable |= unreachable;
+            !discard && !adopt && !unreachable
         });
-        if discard_unreadable_record && adopt_moved_record {
+        if (discard_unreadable_record && adopt_moved_record)
+            || (even_if_unreachable && !discard_unreadable_record)
+        {
             usage_bail!("{USAGE}");
         }
     }
@@ -113,6 +118,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             RecordChoice {
                 discard_unreadable_record,
                 adopt_moved_record,
+                even_if_unreachable,
             },
         );
     }
@@ -909,11 +915,12 @@ fn recorded_library(journal: &SwitchJournal) -> RecordedLibrary {
             RecordedLibrary::AtPath
         }
         Ok(_) => RecordedLibrary::Missing,
+        // A link loop leads nowhere: the library is not at that path.
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
+            ) || error.raw_os_error() == Some(libc::ELOOP) =>
         {
             RecordedLibrary::Missing
         }
@@ -941,13 +948,12 @@ fn journal_library_elsewhere(journal: &SwitchJournal) -> bool {
 /// The refusal for a record whose library is not at its recorded path:
 /// only the user can say whether this library is that one, moved, or that
 /// one is gone for good.
-fn missing_library_refusal(journal: &SwitchJournal, root: &Path) -> anyhow::Error {
+fn missing_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
     if let RecordedLibrary::Unreachable(error) = recorded_library(journal) {
         // It may still be there: no choice here may drop its record.
         return config_error(format!(
-            "an interrupted profile switch of the library {} is pending in this profiles directory, and that path cannot be checked right now ({error}); the library may still be there. Restore access to it (permissions, a mount) and run the command again. Only if it is gone for good and cannot be restored, remove {} by hand. Nothing was changed",
-            journal.primary,
-            root.join(SWITCH_JOURNAL_FILE).display()
+            "an interrupted profile switch of the library {} is pending in this profiles directory, and that path cannot be checked right now ({error}); the library may still be there. Restore access to it (permissions, a mount) and run the command again. Only if it is gone for good, run `wayexpand profile recover <name> --discard-unreadable-record --even-if-unreachable` (or `--no-active`). Nothing was changed",
+            journal.primary
         ));
     }
     config_error(format!(
@@ -966,6 +972,9 @@ struct RecordChoice {
     /// The record of a library whose path is missing belongs to this
     /// library (it was moved): it is recovered with the usual checks.
     adopt_moved_record: bool,
+    /// The discard also applies to a record whose library cannot be
+    /// checked: the user says it is gone for good.
+    even_if_unreachable: bool,
 }
 
 /// A profile a marker may name after recovery: a regular file of this
@@ -1159,7 +1168,7 @@ fn settle_interrupted_switch(
     };
     if !journal_is_for(&journal, config_path) {
         if journal_library_elsewhere(&journal) {
-            return Err(missing_library_refusal(&journal, root));
+            return Err(missing_library_refusal(&journal));
         }
         bail!(
             "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
@@ -1246,8 +1255,9 @@ fn recover_switch_command(
         // deleted: discarded as an unreadable record is, by choice.
         Ok(Some(journal))
             if !journal_is_for(&journal, config_path)
-                && journal_library_missing(&journal)
-                && discard_unreadable_record =>
+                && discard_unreadable_record
+                && (journal_library_missing(&journal)
+                    || (choice.even_if_unreachable && journal_library_elsewhere(&journal))) =>
         {
             // A library holding one side's content unchanged (the moved
             // library, or a copy) may be marked only as that side: marking
@@ -1284,7 +1294,7 @@ fn recover_switch_command(
             }
             if !adopted && !journal_is_for(&journal, config_path) {
                 if journal_library_elsewhere(&journal) {
-                    return Err(missing_library_refusal(&journal, root));
+                    return Err(missing_library_refusal(&journal));
                 }
                 bail!(
                     "the pending profile switch belongs to another library ({}); run `wayexpand profile recover` with that library. Nothing was changed",
@@ -2108,9 +2118,8 @@ mod profile_tests {
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
 
-        // Unreachable: a path that cannot be resolved (here a link loop)
-        // may still hold the library; the refusal says so, and no choice
-        // drops its record.
+        // A link loop leads nowhere: it counts as missing, so the usual
+        // choices apply.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         let other = dir.join("other.toml");
@@ -2119,18 +2128,78 @@ mod profile_tests {
         std::fs::remove_file(&other).unwrap();
         std::os::unix::fs::symlink(&other, &other).unwrap();
         let error = run_profile(&config, &["switch", "work"]).unwrap_err();
-        let text = format!("{error:#}");
-        assert!(text.contains("cannot be checked right now"), "{text}");
-        assert!(text.contains(SWITCH_JOURNAL_FILE), "{text}");
-        // It may still be there: neither choice drops its record.
-        let error =
-            run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap_err();
         assert!(
-            format!("{error:#}").contains("cannot be checked right now"),
+            format!("{error:#}").contains("missing or now leads elsewhere"),
             "{error:#}"
         );
-        assert!(run_profile(&config, &["recover", "home", "--adopt-moved-record"]).is_err());
-        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Unreachable (a directory that cannot be searched): the library
+        // may still be there, so a plain discard or adoption is refused;
+        // only `--even-if-unreachable` discards, with the usual checks.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        private_write(&locked.join("lib.toml"), &snippet(";locked"));
+        let primary = std::fs::canonicalize(locked.join("lib.toml"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        write_switch_journal(
+            &root,
+            &SwitchJournal {
+                primary,
+                from: Some("home".into()),
+                to: "work".into(),
+                before: "a".repeat(64),
+                after: "b".repeat(64),
+            },
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can search any directory; check only where access is denied.
+        if std::fs::metadata(locked.join("lib.toml")).is_err() {
+            let error = run_profile(&config, &["switch", "work"]).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("cannot be checked right now"), "{text}");
+            assert!(text.contains("--even-if-unreachable"), "{text}");
+            assert!(
+                run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).is_err()
+            );
+            assert!(run_profile(&config, &["recover", "home", "--adopt-moved-record"]).is_err());
+            assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+            run_profile(
+                &config,
+                &[
+                    "recover",
+                    "home",
+                    "--discard-unreadable-record",
+                    "--even-if-unreachable",
+                ],
+            )
+            .unwrap();
+            assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // `--even-if-unreachable` only qualifies a discard.
+        let (dir, config) = two_profiles();
+        assert!(run_profile(&config, &["recover", "home", "--even-if-unreachable"]).is_err());
+        assert!(run_profile(
+            &config,
+            &[
+                "recover",
+                "home",
+                "--adopt-moved-record",
+                "--even-if-unreachable"
+            ]
+        )
+        .is_err());
         std::fs::remove_dir_all(dir).unwrap();
 
         // Deleted: an unrelated library settles nothing by itself;
