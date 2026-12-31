@@ -122,12 +122,13 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     // `list` only reports another owner.
     let foreign_owner = if action == "list" {
         if root_present {
-            owner_problem(&active_path, &config_path)
+            owner_problem(&config_path)
         } else {
             None
         }
     } else {
-        ensure_profile_owner(&active_path, &config_path)?;
+        // Recovery rewrites a marker it cannot read.
+        ensure_profile_owner(&active_path, &config_path, action == "recover")?;
         None
     };
     if action == "recover" {
@@ -449,7 +450,7 @@ fn update_app_profile_assignment(
     // WX-1229C-03: the profile must still exist when the assignment is
     // committed; `profile remove` takes the same hold.
     let _profiles_lock = lock_profiles(&root)?;
-    ensure_profile_owner(&root.join("active"), config_path)?;
+    ensure_profile_owner(&root.join("active"), config_path, false)?;
     let assignments_path = root.join("applications.toml");
     let normalized_app = wayexpand_core::ProfileAssignments::normalize_application_id(app_id)
         .map_err(|error| config_error(error.to_string()))?;
@@ -555,6 +556,13 @@ fn assignment_error(path: &Path, error: &wayexpand_core::ProfileAssignmentsError
 fn reset_assignments(config_path: &Path, assume_yes: bool) -> Result<()> {
     use wayexpand_core::AssignmentRecovery;
     let path = wayexpand_core::profile_assignments_path(config_path);
+    // Another library's assignments are not this library's to move aside
+    // (WX-1231G-01).
+    if path.parent().is_some_and(Path::exists) {
+        if let Some(problem) = owner_problem(config_path) {
+            bail!("{problem}. Nothing was changed");
+        }
+    }
     // An earlier, interrupted recovery may have moved the file aside but
     // left the marker naming the reserved profile (WX-1229D-03).
     let repair_marker = || -> Result<bool> {
@@ -823,11 +831,14 @@ fn prepare_profile_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write the marker bound to `config_path`'s canonical library
+/// Write the marker bound to `config_path`'s library by its file name
 /// (WX-1231G-01); no active profile keeps the owner.
 fn write_profile_active(path: &Path, config_path: &Path, name: Option<&str>) -> Result<()> {
+    let owner = wayexpand_core::profile_owner_name(config_path).ok_or_else(|| {
+        config_error("the library's file name cannot be recorded in the profile state".to_owned())
+    })?;
     let marker = wayexpand_core::ProfileMarker {
-        owner: Some(journal_primary(config_path)?),
+        owner: Some(owner),
         profile: name.map(str::to_owned),
     };
     let text = marker.encode().ok_or_else(|| {
@@ -1610,84 +1621,63 @@ fn classify_marker(profile: Option<String>) -> Result<ActiveMarker> {
     Ok(ActiveMarker::Profile(name))
 }
 
-/// Whether a legacy marker (a name only, owner unknown) may be taken as
-/// `config_path`'s: the directory's default library, or the only library
-/// file beside the profiles directory. Any other library claims it
-/// explicitly, so an old marker is never silently given to a different
-/// library sharing the directory.
-fn legacy_marker_is_ours(config_path: &Path) -> bool {
-    if config_path.file_name().and_then(|name| name.to_str()) == Some("expansions.toml") {
-        return true;
-    }
-    let Some(directory) = config_path.parent() else {
-        return false;
-    };
-    let ours = std::fs::canonicalize(config_path).ok();
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return false;
-    };
-    entries.flatten().all(|entry| {
-        let path = entry.path();
-        path.extension().and_then(|extension| extension.to_str()) != Some("toml")
-            || !entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_file() || kind.is_symlink())
-            || std::fs::canonicalize(&path).ok() == ours
-    })
-}
-
 /// Why `config_path` may not change this profiles directory, if it may
-/// not: the directory belongs to another library, or holds a legacy
-/// marker this library cannot be assumed to own.
-fn owner_problem(active_path: &Path, config_path: &Path) -> Option<String> {
-    let marker = match read_marker(active_path) {
-        Ok(marker) => marker?,
-        Err(error) => return Some(format!("{error:#}")),
-    };
-    let ours = journal_primary(config_path).ok();
-    match marker.owner {
-        Some(owner) if Some(&owner) == ours.as_ref() => None,
-        Some(owner) => Some(format!(
-            "these profiles belong to another library ({owner}), not to {}. Profiles are kept per library directory: use that library, or keep this library in its own directory. If that library was moved here, or is gone for good, run `wayexpand profile claim` with this library",
-            config_path.display()
+/// not (WX-1231G-01, the rule of `wayexpand_core::profile_ownership`).
+fn owner_problem(config_path: &Path) -> Option<String> {
+    let name = config_path.display();
+    match wayexpand_core::profile_ownership(config_path) {
+        Ok(wayexpand_core::ProfileOwnership::Ours) => None,
+        Ok(wayexpand_core::ProfileOwnership::Other(owner)) => Some(format!(
+            "these profiles belong to another library ({owner}) beside {name}, not to it. Profiles are kept per library directory: use that library, or keep this library in its own directory. If that library was renamed to this one, or is gone for good, run `wayexpand profile claim` with this library"
         )),
-        None if legacy_marker_is_ours(config_path) => None,
-        None => Some(format!(
-            "these profiles were set up by an older release, which did not record which library they belong to, and {} is not this directory's default library. If they are this library's, run `wayexpand profile claim` with it",
-            config_path.display()
+        Ok(wayexpand_core::ProfileOwnership::Unattributed(other)) => Some(format!(
+            "which library these profiles belong to is not recorded (an older release, or none yet), and another library ({other}) is beside {name}. Run `wayexpand profile claim` with the library they belong to"
         )),
+        Err(error) => Some(error),
     }
 }
 
-/// Refuse a change by a library that does not own the directory; a legacy
-/// marker this library may take is bound to it (WX-1231G-01). Called
-/// under the profiles lock.
-fn ensure_profile_owner(active_path: &Path, config_path: &Path) -> Result<()> {
-    if let Some(problem) = owner_problem(active_path, config_path) {
+/// Refuse a change by a library that does not own the directory, and bind
+/// an unbound directory to this library, keeping a legacy marker's
+/// profile (WX-1231G-01). With `tolerate_unreadable`, a marker that cannot
+/// be read does not stop the caller (recovery rewrites it). Called under
+/// the profiles lock.
+fn ensure_profile_owner(
+    active_path: &Path,
+    config_path: &Path,
+    tolerate_unreadable: bool,
+) -> Result<()> {
+    let marker = match read_marker(active_path) {
+        Ok(marker) => marker,
+        Err(_) if tolerate_unreadable => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Some(problem) = owner_problem(config_path) {
         return Err(config_error(format!("{problem}. Nothing was changed")));
     }
-    if let Some(marker) = read_marker(active_path)? {
-        if marker.owner.is_none() {
-            // Bind the legacy marker now, keeping its profile.
-            let profile = match classify_marker(marker.profile)? {
-                ActiveMarker::Profile(name) => Some(name),
-                ActiveMarker::None | ActiveMarker::Reserved(_) => None,
-            };
-            write_profile_active(active_path, config_path, profile.as_deref())?;
-        }
+    match marker {
+        Some(wayexpand_core::ProfileMarker { owner: Some(_), .. }) => Ok(()),
+        // Unbound and ours: bind it now, keeping a legacy marker's name
+        // (a reserved one is repaired afterwards, owner kept).
+        Some(wayexpand_core::ProfileMarker {
+            owner: None,
+            profile,
+        }) => write_profile_active(active_path, config_path, profile.as_deref()),
+        None => write_profile_active(active_path, config_path, None),
     }
-    Ok(())
 }
 
 /// `wayexpand profile claim`: make `config_path` the owner of its
-/// profiles directory (WX-1231G-01). Allowed when the directory has no
-/// owner, a legacy marker, or an owner whose path is missing (moved or
-/// deleted); an owner that cannot be checked needs
-/// `--even-if-unreachable`; a live owner is refused. The active profile
-/// is kept (the library is that one, moved) and a pending switch record is
-/// rebound to this library and settled by content as usual; with
-/// `--no-active` no profile is active and a pending record is discarded,
-/// so nothing is ever checkpointed over a profile by name.
+/// profiles directory (WX-1231G-01), only when no other library may own
+/// it: the bound owner's file is gone (renamed or deleted), or the
+/// directory is unbound and no other snippet library is beside it. An
+/// owner whose path cannot be checked needs `--even-if-unreachable`; a
+/// present owner is refused. The active profile is kept only when this
+/// library holds exactly that profile's saved content (otherwise none is
+/// active, and the next switch saves the library first). A pending switch
+/// record of a library that is gone is rebound to this one and settled by
+/// content as usual, or with `--no-active` discarded; `--no-active` also
+/// replaces a marker that cannot be read.
 fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool) -> Result<()> {
     let root = config_path
         .parent()
@@ -1696,15 +1686,26 @@ fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool
     prepare_profile_root(&root)?;
     let _profiles_lock = lock_profiles(&root)?;
     let active_path = root.join("active");
-    let ours = journal_primary(config_path)?;
-    read_primary_snapshot(config_path)
+    let library = read_primary_snapshot(config_path)
         .map_err(|error| error.context("so it cannot claim the profiles. Nothing was changed"))?;
-    let marker = read_marker(&active_path)?;
-    if let Some(owner) = marker.as_ref().and_then(|marker| marker.owner.as_ref()) {
-        if *owner != ours {
-            match recorded_library_at(owner) {
+    let ours = wayexpand_core::profile_owner_name(config_path).ok_or_else(|| {
+        config_error("the library's file name cannot be recorded in the profile state".to_owned())
+    })?;
+    let directory = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let marker = match read_marker(&active_path) {
+        Ok(marker) => marker,
+        Err(_) if no_active => None,
+        Err(error) => {
+            return Err(error.context(
+                "run `wayexpand profile claim --no-active` to replace it. Nothing was changed",
+            ))
+        }
+    };
+    match marker.as_ref().and_then(|marker| marker.owner.as_ref()) {
+        Some(owner) if *owner != ours => {
+            match recorded_library_at_name(directory, owner) {
                 RecordedLibrary::AtPath => bail!(
-                    "these profiles belong to the library {owner}, which is still there; use that library. Nothing was changed"
+                    "these profiles belong to the library {owner} beside this one, which is still there; use that library. Nothing was changed"
                 ),
                 RecordedLibrary::Unreachable(error) if !even_if_unreachable => bail!(
                     "these profiles belong to the library {owner}, which cannot be checked right now ({error}); it may still be there. Restore access and use it, or, only if it is gone for good, run `wayexpand profile claim --even-if-unreachable`. Nothing was changed"
@@ -1712,26 +1713,44 @@ fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool
                 _ => {}
             }
         }
-    }
-    let profile = if no_active {
-        None
-    } else {
-        match classify_marker(marker.and_then(|marker| marker.profile))? {
-            ActiveMarker::Profile(name) => Some(name),
-            ActiveMarker::None | ActiveMarker::Reserved(_) => None,
-        }
-    };
-    // A pending switch record goes with the directory: rebound to this
-    // library (settled by content at the next profile command), or with
-    // `--no-active` discarded. A record of a third library that is still
-    // there is that library's to settle.
-    match read_switch_journal(&root)? {
-        Some(journal) if journal.primary != ours => {
-            if let RecordedLibrary::AtPath = recorded_library_at(&journal.primary) {
+        Some(_) => {}
+        None => {
+            if let Some(other) = wayexpand_core::other_snippet_library_beside(config_path) {
                 bail!(
+                    "which library these profiles belong to is not recorded, and another library ({other}) is beside this one; run `wayexpand profile claim` with the library they belong to (move the other aside if it is not that one). Nothing was changed"
+                );
+            }
+        }
+    }
+    // The active profile stays only with evidence that this library is
+    // its live copy: exactly its saved bytes.
+    let profile = match classify_marker(marker.and_then(|marker| marker.profile))? {
+        ActiveMarker::Profile(name)
+            if !no_active
+                && std::fs::read(root.join(format!("{name}.toml")))
+                    .is_ok_and(|saved| saved == library) =>
+        {
+            Some(name)
+        }
+        _ => None,
+    };
+    // A pending switch record goes with the directory: one of a library
+    // that is gone is rebound to this library (settled by content at the
+    // next profile command), or with `--no-active` discarded. A record of
+    // a library that is still there, or may be, is that library's.
+    let ours_canonical = journal_primary(config_path)?;
+    match read_switch_journal(&root)? {
+        Some(journal) if journal.primary != ours_canonical => {
+            match recorded_library(&journal) {
+                RecordedLibrary::AtPath => bail!(
                     "an interrupted profile switch of the library {}, which is still there, is pending; run a profile command with that library first. Nothing was changed",
                     journal.primary
-                );
+                ),
+                RecordedLibrary::Unreachable(error) if !even_if_unreachable => bail!(
+                    "an interrupted profile switch of the library {} is pending, and it cannot be checked right now ({error}); it may still be there. Restore access and use it, or, only if it is gone for good, add `--even-if-unreachable`. Nothing was changed",
+                    journal.primary
+                ),
+                _ => {}
             }
             if no_active {
                 remove_switch_journal(&root)?;
@@ -1739,7 +1758,7 @@ fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool
                 write_switch_journal(
                     &root,
                     &SwitchJournal {
-                        primary: ours.clone(),
+                        primary: ours_canonical.clone(),
                         ..journal
                     },
                 )?;
@@ -1749,17 +1768,43 @@ fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool
         _ => {}
     }
     write_profile_active(&active_path, config_path, profile.as_deref())?;
-    match profile {
+    match &profile {
         Some(name) => println!(
             "{} now owns these profiles; profile {name} stays active",
             config_path.display()
         ),
         None => println!(
-            "{} now owns these profiles; no profile is active",
+            "{} now owns these profiles; no profile is active (the next switch saves the library as a profile first)",
             config_path.display()
         ),
     }
+    request_reload_if_default(config_path, "the profiles are claimed");
     Ok(())
+}
+
+/// Ask the running service to reload when `config_path` is the library it
+/// serves; a warning when it did not confirm.
+fn request_reload_if_default(config_path: &Path, done: &str) {
+    let same_as_default = std::fs::canonicalize(config_path)
+        .ok()
+        .zip(std::fs::canonicalize(default_config_path()).ok())
+        .is_some_and(|(selected, default)| selected == default);
+    if same_as_default {
+        if let Err(error) = wayexpand_core::DaemonClient::from_environment()
+            .and_then(|client| client.execute(wayexpand_core::DaemonOperation::Reload))
+        {
+            eprintln!("warning: {done}, but the daemon did not confirm a reload: {error}");
+        }
+    }
+}
+
+/// Where the library named `name` beside the profiles directory stands.
+fn recorded_library_at_name(directory: &Path, name: &str) -> RecordedLibrary {
+    match std::fs::symlink_metadata(directory.join(name)) {
+        Ok(_) => RecordedLibrary::AtPath,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RecordedLibrary::Missing,
+        Err(error) => RecordedLibrary::Unreachable(error),
+    }
 }
 
 /// The active profile; a reserved name counts as none.
@@ -1770,15 +1815,31 @@ fn read_profile_active(path: &Path) -> Result<Option<String>> {
     })
 }
 
-/// Remove a marker that names a reserved profile. The caller holds the
+/// Clear a marker that names a reserved profile. The caller holds the
 /// profiles directory lock. The primary library, which that profile
-/// served, is left as it is, so nothing is lost; the marker is removed only
-/// if it still names the reserved profile.
+/// served, is left as it is, so nothing is lost. An owner-bound marker
+/// keeps its owner with no profile active (WX-1231G-01); a legacy marker,
+/// which records no owner, is removed.
 fn repair_reserved_active_marker(path: &Path) -> Result<Option<String>> {
-    let ActiveMarker::Reserved(name) = read_active_marker(path)? else {
+    let Some(marker) = read_marker(path)? else {
         return Ok(None);
     };
-    match std::fs::remove_file(path) {
+    let ActiveMarker::Reserved(name) = classify_marker(marker.profile.clone())? else {
+        return Ok(None);
+    };
+    let repaired = match marker.owner {
+        Some(owner) => {
+            let text = wayexpand_core::ProfileMarker {
+                owner: Some(owner),
+                profile: None,
+            }
+            .encode()
+            .ok_or_else(|| config_error("profile state cannot be rewritten".to_owned()))?;
+            return write_private_file(path, text.as_bytes(), "profile state").map(|()| Some(name));
+        }
+        None => std::fs::remove_file(path),
+    };
+    match repaired {
         Ok(()) => Ok(Some(name)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(config_error(format!(
@@ -2377,8 +2438,8 @@ mod profile_tests {
         let a = dir.join("expansions.toml");
         let b = dir.join("b.toml");
         private_write(&a, &snippet(";a-home"));
-        private_write(&b, &snippet(";b-only"));
         run_profile(&a, &["create", "home"]).unwrap();
+        private_write(&b, &snippet(";b-only"));
         private_write(&a, &snippet(";a-home-edited"));
         run_profile(&a, &["create", "spare"]).unwrap();
         run_profile(&a, &["switch", "home"]).unwrap();
@@ -2573,40 +2634,113 @@ mod profile_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// WX-1231G-01: a legacy marker (a name only) is bound to the
-    /// directory's default library at its first change, and never to
-    /// another library beside it, which must claim it.
+    /// WX-1231G-01: an unbound directory (a legacy name-only marker, or
+    /// none) is bound by the first change of a library alone in its
+    /// directory, whatever its name; beside another snippet library no one
+    /// takes it implicitly, and `claim` binds it only once the other
+    /// library is out of the way. A marker naming a reserved profile keeps
+    /// its owner when repaired.
     #[test]
-    fn a_legacy_marker_is_bound_only_to_the_default_library() {
+    fn an_unbound_directory_is_bound_only_without_another_library_beside() {
         let dir = temp_dir();
         let a = dir.join("expansions.toml");
         let b = dir.join("b.toml");
         private_write(&a, &snippet(";a"));
-        private_write(&b, &snippet(";b"));
         run_profile(&a, &["create", "home"]).unwrap();
         let root = dir.join("profiles");
+        private_write(&b, &snippet(";b"));
+        for legacy in [Some("home"), None] {
+            match legacy {
+                Some(name) => private_write(&root.join("active"), name),
+                None => std::fs::remove_file(root.join("active")).unwrap(),
+            }
+            let before = std::fs::read(root.join("home.toml")).unwrap();
+            for library in [&a, &b] {
+                let error = run_profile(library, &["create", "work"]).unwrap_err();
+                assert!(format!("{error:#}").contains("not recorded"), "{error:#}");
+                let error = run_profile(library, &["claim"]).unwrap_err();
+                assert!(format!("{error:#}").contains("is beside"), "{error:#}");
+                assert!(run_profile(library, &["reset-assignments", "--yes"]).is_err());
+            }
+            assert_eq!(std::fs::read(root.join("home.toml")).unwrap(), before);
+            match legacy {
+                Some(name) => {
+                    assert_eq!(std::fs::read_to_string(root.join("active")).unwrap(), name)
+                }
+                None => assert!(!root.join("active").exists()),
+            }
+            // The running service pauses rather than guess.
+            assert!(matches!(
+                wayexpand_core::ProfileAssignments::load_for_primary(&a),
+                Err(wayexpand_core::ProfileAssignmentsError::Owner(_))
+            ));
+        }
+        // With the other library moved out, `a` claims it.
+        let aside = temp_dir();
+        std::fs::rename(&b, aside.join("b.toml")).unwrap();
         private_write(&root.join("active"), "home");
-        assert!(run_profile(&b, &["create", "work"]).is_err());
-        // Still the untouched legacy marker.
-        assert_eq!(
-            std::fs::read_to_string(root.join("active")).unwrap(),
-            "home"
-        );
-        run_profile(&a, &["create", "work"]).unwrap();
+        run_profile(&a, &["claim"]).unwrap();
         let marker = wayexpand_core::read_profile_marker(&root.join("active"))
             .unwrap()
             .unwrap();
-        assert_eq!(marker.owner, wayexpand_core::canonical_primary(&a));
-        assert_eq!(marker.profile.as_deref(), Some("work"));
-        // A custom-named library alone in its directory may take it too.
+        assert_eq!(marker.owner.as_deref(), Some("expansions.toml"));
+        // `a` is exactly `home`'s saved content, so `home` stays active.
+        assert_eq!(marker.profile.as_deref(), Some("home"));
+        // A custom-named library alone in its directory binds a legacy
+        // marker at its first change, keeping the active profile.
         let solo = temp_dir();
         let library = solo.join("mine.toml");
         private_write(&library, &snippet(";mine"));
         run_profile(&library, &["create", "home"]).unwrap();
         private_write(&solo.join("profiles/active"), "home");
         run_profile(&library, &["create", "work"]).unwrap();
+        let marker = wayexpand_core::read_profile_marker(&solo.join("profiles/active"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.owner.as_deref(), Some("mine.toml"));
+        // A reserved name is repaired with the owner kept.
+        private_write(
+            &solo.join("profiles/active"),
+            "wayexpand-profile-active 1\nowner=mine.toml\nprofile=applications\n",
+        );
+        run_profile(&library, &["list"]).unwrap();
+        run_profile(&library, &["create", "third"]).unwrap();
+        let marker = wayexpand_core::read_profile_marker(&solo.join("profiles/active"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.owner.as_deref(), Some("mine.toml"));
         std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(aside).unwrap();
         std::fs::remove_dir_all(solo).unwrap();
+    }
+
+    /// WX-1231G-01: the owner is the library's name, not a link's target:
+    /// a symlinked library replaced by a regular file (an editor's save)
+    /// still owns its profiles. A marker that cannot be read does not
+    /// stop recovery, which rewrites it.
+    #[test]
+    fn a_library_keeps_its_profiles_by_name() {
+        let dir = temp_dir();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("snippets.toml");
+        private_write(&target, &snippet(";home"));
+        let config = dir.join("expansions.toml");
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        run_profile(&config, &["create", "home"]).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        private_write(&config, &snippet(";home-saved-by-editor"));
+        run_profile(&config, &["create", "work"]).unwrap();
+        run_profile(&config, &["switch", "home"]).unwrap();
+        // An unreadable marker during an interrupted switch.
+        interrupt_switch(&config, "work", "after-primary");
+        let root = dir.join("profiles");
+        private_write(&root.join("active"), "wayexpand-profile-active 1\ngarbled");
+        assert!(run_profile(&config, &["switch", "home"]).is_err());
+        run_profile(&config, &["recover", "work"]).unwrap();
+        assert_eq!(active_of(&root), "work");
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WX-1231G-01: `profile claim` hands a directory to a library only
@@ -2660,18 +2794,57 @@ mod profile_tests {
         assert_eq!(std::fs::read(root.join("work.toml")).unwrap(), work);
         std::fs::remove_dir_all(dir).unwrap();
 
-        // Unreachable owner (a link loop at its path): only with the flag.
+        // An owner whose name is still taken (even by a link loop) is
+        // still there.
         let (dir, config) = two_profiles();
         std::fs::remove_file(&config).unwrap();
         std::os::unix::fs::symlink(&config, &config).unwrap();
         let other = dir.join("other.toml");
         private_write(&other, &snippet(";other"));
         let error = run_profile(&other, &["claim"]).unwrap_err();
+        assert!(format!("{error:#}").contains("still there"), "{error:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A pending record whose library cannot be checked (its link
+        // target is a loop) is dropped or rebound only with the flag.
+        let dir = temp_dir();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("snippets.toml");
+        private_write(&target, &snippet(";home"));
+        let config = dir.join("expansions.toml");
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        run_profile(&config, &["create", "home"]).unwrap();
+        private_write(&dir.join("profiles/work.toml"), &snippet(";work"));
+        interrupt_switch(&config, "work", "after-primary");
+        std::fs::remove_file(&config).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &target).unwrap();
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        let error = run_profile(&other, &["claim", "--no-active"]).unwrap_err();
         assert!(
             format!("{error:#}").contains("--even-if-unreachable"),
             "{error:#}"
         );
+        assert!(dir.join("profiles").join(SWITCH_JOURNAL_FILE).exists());
         run_profile(&other, &["claim", "--no-active", "--even-if-unreachable"]).unwrap();
+        assert!(!dir.join("profiles").join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A claimer whose content is not the active profile's saved copy
+        // does not keep it active, so its next switch saves it first and
+        // never overwrites that profile.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        std::fs::remove_file(&config).unwrap();
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        let home = std::fs::read(root.join("home.toml")).unwrap();
+        run_profile(&other, &["claim"]).unwrap();
+        assert_eq!(active_of(&root), "");
+        run_profile(&other, &["switch", "work"]).unwrap();
+        assert_eq!(std::fs::read(root.join("home.toml")).unwrap(), home);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

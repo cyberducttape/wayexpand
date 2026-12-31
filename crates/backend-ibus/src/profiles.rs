@@ -601,8 +601,15 @@ fn read_sources(
     let assignments_stamp = stamp(&assignments_path);
     // Like the daemon, a rejected assignment file keeps the last valid
     // assignments; with none, every context pauses rather than guessing.
-    let (assignments, assignments_error) = match ProfileAssignments::load_for_primary(primary_path)
-    {
+    let loaded = match ProfileAssignments::load_for_primary(primary_path) {
+        // Another library's profiles (WX-1231G-01): none for this one,
+        // which is served alone.
+        Err(wayexpand_core::ProfileAssignmentsError::ForeignOwner { .. }) => {
+            Ok(ProfileAssignments::default())
+        }
+        other => other,
+    };
+    let (assignments, assignments_error) = match loaded {
         Ok(assignments) => {
             *last_valid = Some(assignments.clone());
             (Some(assignments), None)
@@ -1118,6 +1125,61 @@ mod tests {
     }
 
     /// The loader builds assigned profiles from their files, rebuilds one
+    /// WX-1231G-01: profiles bound to another library are never served
+    /// for this one, which is served alone (its own snippets, no pause);
+    /// an unbound directory with another snippet library beside it pauses.
+    #[test]
+    fn another_librarys_profiles_are_never_served() {
+        let root = private_temp_root("wayexpand-ibus-profile-owner");
+        private_dir(&root);
+        let primary_path = root.join("b.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        private_file(
+            &profiles.join("applications.toml"),
+            "[applications]\n\"org.example.work\" = \"work\"\n",
+        );
+        private_file(
+            &profiles.join("work.toml"),
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Work\"\n",
+        );
+        let primary = validated("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Home\"\n");
+        let policy = OrganizationPolicy::default();
+        let telemetry = IbusTelemetry::new();
+        let choose = |marker: &str| {
+            private_file(&profiles.join("active"), marker);
+            let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+            let (mut last, mut built) = (None, None);
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let libraries = Arc::clone(&slot.lock().unwrap());
+            libraries.choose(Some("org.example.work"), &primary)
+        };
+        let owned = "wayexpand-profile-active 1\nowner=b.toml\nprofile=\n";
+        assert_eq!(replacement(choose(owned)).as_deref(), Some("Work"));
+        let foreign = "wayexpand-profile-active 1\nowner=expansions.toml\nprofile=\n";
+        assert_eq!(replacement(choose(foreign)).as_deref(), Some("Home"));
+        // Unbound (legacy marker) beside another snippet library: paused.
+        private_file(
+            &root.join("expansions.toml"),
+            "[[expansion]]\ntrigger = \";x\"\nreplacement = \"X\"\n",
+        );
+        assert!(matches!(
+            choose("work"),
+            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// when it changes, pauses an application whose profile cannot load,
     /// and keeps the last valid assignments when the file is rejected.
     #[test]
@@ -1211,7 +1273,10 @@ mod tests {
         // WX-1230F-07: a profile replaced by a link to a valid library is
         // refused and its applications pause (fail closed); the link's
         // target is never served. Replacing it with a real file serves it.
-        let target = root.join("work-target.toml");
+        // The target is kept out of the library's directory, where another
+        // snippet library would leave the profiles' owner unattributed.
+        std::fs::create_dir(root.join("elsewhere")).unwrap();
+        let target = root.join("elsewhere/work-target.toml");
         private_file(
             &target,
             "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Linked v1\"\n",
