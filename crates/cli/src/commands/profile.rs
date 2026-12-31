@@ -181,11 +181,31 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             // `valid` above means a switch would accept the profile, which
             // lets through a failure the current library already has. Such
-            // a failure (a clashing or broken layer, or one that changed
-            // while read) is said once here, for all profiles alike.
+            // a failure (from the primary, a clashing or broken layer, or a
+            // layer that changed while read) is said once here, computed
+            // directly, with the profiles whose switch would load.
+            if layers.layered && layers.current.is_none() {
+                if let (Ok(current), Ok(policy)) = (&current, layers.policy()) {
+                    layers.current = Some(wayexpand_core::EffectiveLibrary::with_primary(
+                        &config_path,
+                        &policy,
+                        current.config.clone(),
+                        current.source(),
+                    ));
+                }
+            }
             if let Some(Err(error)) = &layers.current {
+                let remedy = if layers.would_load.is_empty() {
+                    "no profile listed as valid would load with them either".to_owned()
+                } else {
+                    layers.would_load.sort();
+                    format!(
+                        "of the profiles listed as valid, a switch to {} would load",
+                        layers.would_load.join(", ")
+                    )
+                };
                 println!(
-                    "note: the served library does not load with the other snippet layers ({}); a profile switch does not change that",
+                    "note: the served library does not load with the other snippet layers ({}); {remedy}",
                     error.safe_summary()
                 );
             }
@@ -704,6 +724,9 @@ enum SwitchRefusal {
 /// The organization policy and the current library's effective library,
 /// computed once per `list` rather than once per profile.
 struct LayerContext {
+    /// Profiles a switch would accept whose library would load with the
+    /// layers, recorded only while the current library does not.
+    would_load: Vec<String>,
     layered: bool,
     policy: Option<Result<wayexpand_core::OrganizationPolicy, String>>,
     current:
@@ -713,6 +736,7 @@ struct LayerContext {
 impl LayerContext {
     fn new(config_path: &Path) -> Self {
         Self {
+            would_load: Vec::new(),
             layered: wayexpand_core::serves_standard_layers(config_path),
             policy: None,
             current: None,
@@ -886,7 +910,27 @@ fn list_state(
         }
     };
     match switch_candidate(config_path, current, target, layers) {
-        Ok(_) => "valid".into(),
+        Ok(selected) => {
+            // A switch lets through a failure the current library already
+            // has; whether this one would load is kept for the note.
+            if matches!(layers.current, Some(Err(_))) {
+                let loads = layers.policy().is_ok_and(|policy| {
+                    wayexpand_core::EffectiveLibrary::with_primary(
+                        config_path,
+                        &policy,
+                        selected.config.clone(),
+                        selected.source(),
+                    )
+                    .is_ok()
+                });
+                if loads {
+                    if let Some(name) = target.file_stem().and_then(|name| name.to_str()) {
+                        layers.would_load.push(name.to_owned());
+                    }
+                }
+            }
+            "valid".into()
+        }
         Err(SwitchRefusal::Missing | SwitchRefusal::Invalid(_)) => "invalid".into(),
         Err(SwitchRefusal::LayerConflict(_)) => {
             "invalid: conflicts with the other snippet layers".into()

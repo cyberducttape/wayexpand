@@ -145,11 +145,21 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         &primary,
         "[[expansion]]\ntrigger = \";;team\"\nreplacement = \"mine\"\n",
     );
+    private_file(
+        &profiles.join("calm.toml"),
+        "[[expansion]]\ntrigger = \";calm\"\nreplacement = \"Calm\"\n",
+    );
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert!(listed.contains("* fine [valid]"), "{listed}");
+    // The primary's own clash: the note names the way out, not `clash`
+    // (accepted by a switch, but failing the same way).
     assert!(
         listed.contains("note: the served library does not load with the other snippet layers"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("of the profiles listed as valid, a switch to calm would load"),
         "{listed}"
     );
     // Two packs defining one trigger: every profile alike, with the note.
@@ -177,6 +187,10 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     assert!(listed.contains("* fine [valid]"), "{listed}");
     assert!(
         listed.contains("note: the served library does not load with the other snippet layers"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("no profile listed as valid would load with them either"),
         "{listed}"
     );
     assert!(listed.contains("  other [valid]"), "{listed}");

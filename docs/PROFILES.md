@@ -23,9 +23,10 @@ layers]`. When the primary library (or the organization policy) cannot
 be read, a profile is listed as `[unknown: …]` with the reason, never as
 valid. The active profile is judged by the primary library, which is its live
 copy; its file in `profiles/` is only the last checkpoint. A switch lets
-through a failure the current library already has (a clashing or broken
-layer), so such a failure is not counted against any one profile: `list`
-reports it once, in a `note:` line, if the served library does not load.
+through a failure the current library already has, so such a failure is not
+counted against any one profile: if the served library does not load, `list`
+says so once, in a `note:` line, naming the profiles listed as valid whose
+switch would load (or that none would).
 `list` never writes anything.
 
 A switch writes two files: the primary library, then `profiles/active`. It
