@@ -87,6 +87,34 @@ struct EngineScan {
     other_routes: Vec<u32>,
 }
 
+impl EngineScan {
+    /// Why one engine's status cannot speak for every engine that may
+    /// expand in this session (WX-1230F-01): several engines on this route,
+    /// or any engine of this session that follows another socket's pause.
+    /// The one rule used by pause confirmation, status and the GUI/TUI.
+    fn ambiguity(&self) -> Option<String> {
+        let pids = |pids: &[u32]| {
+            pids.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !self.other_routes.is_empty() {
+            return Some(format!(
+                "a WayExpand IBus engine for another WayExpand socket is running in this session (process {}) and does not follow this pause; pause it through its own socket (WAYEXPAND_SOCKET), or end that process if it is left over",
+                pids(&self.other_routes)
+            ));
+        }
+        (self.this_route.len() > 1).then(|| {
+            format!(
+                "{} WayExpand IBus engines are running (processes {}); run `wayexpand ibus restart` so that one remains",
+                self.this_route.len(),
+                pids(&self.this_route)
+            )
+        })
+    }
+}
+
 /// `path` with `.`, repeated and trailing separators removed, and the
 /// existing part resolved (links, `..`), so equivalent spellings agree.
 fn canonical_route_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -230,34 +258,14 @@ fn observe(
             )))
         }
     };
+    if let Some(reason) = engines.ambiguity() {
+        // One status file cannot confirm them all.
+        return Observation::Final(EnginePause::Unconfirmed(reason));
+    }
     let pid = match engines.this_route.as_slice() {
-        [] if engines.other_routes.is_empty() => return Observation::Final(EnginePause::Absent),
-        [] => {
-            // It shares this session but follows another socket's pause:
-            // this operation does not reach it, and it keeps expanding.
-            return Observation::Final(EnginePause::Unconfirmed(format!(
-                "a WayExpand IBus engine for another WayExpand socket is running (process {}) and does not follow this pause; run `wayexpand ibus restart` from the session that should control it",
-                engines
-                    .other_routes
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+        [] => return Observation::Final(EnginePause::Absent),
         [pid] => *pid,
-        several => {
-            // Their status shares one file, so it cannot speak for all.
-            return Observation::Final(EnginePause::Unconfirmed(format!(
-                "{} WayExpand IBus engines are running (processes {}); run `wayexpand ibus restart` so that one remains",
-                several.len(),
-                several
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+        _ => unreachable!("several engines are an ambiguity"),
     };
     let Some(reading) = status else {
         // A starting engine publishes shortly; keep waiting.
@@ -314,8 +322,8 @@ pub fn await_engine_pause(operation: &ExpansionPauseState, timeout: Duration) ->
 pub fn engine_paused() -> Option<bool> {
     let reading = crate::telemetry::read_status()?;
     let single = matches!(
-        engine_processes().as_ref().map(|scan| scan.this_route.as_slice()),
-        Ok([pid]) if *pid == reading.status.pid
+        engine_processes(),
+        Ok(scan) if scan.ambiguity().is_none() && scan.this_route.as_slice() == [reading.status.pid]
     );
     if !(reading.live && single) {
         return None;
@@ -356,24 +364,8 @@ pub fn route_engine_pause() -> RouteEnginePause {
             ))
         }
     };
-    let pids = |pids: &[u32]| {
-        pids.iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if scan.this_route.len() > 1 {
-        return RouteEnginePause::Ambiguous(format!(
-            "{} WayExpand IBus engines are running (processes {}); run `wayexpand ibus restart` so that one remains",
-            scan.this_route.len(),
-            pids(&scan.this_route)
-        ));
-    }
-    if !scan.other_routes.is_empty() {
-        return RouteEnginePause::Ambiguous(format!(
-            "a WayExpand IBus engine for another WayExpand socket is running (process {}) and does not follow this route's pause",
-            pids(&scan.other_routes)
-        ));
+    if let Some(reason) = scan.ambiguity() {
+        return RouteEnginePause::Ambiguous(reason);
     }
     match crate::telemetry::read_status().filter(|reading| reading.live) {
         Some(reading) if scan.this_route.as_slice() == [reading.status.pid] => {
@@ -993,6 +985,52 @@ mod tests {
             This
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WX-1230F-01: an engine on this route that applied the operation does
+    /// not make the pause done while another socket's engine in this
+    /// session keeps expanding; for a pause and for a resume alike.
+    #[test]
+    fn a_matching_engine_does_not_hide_another_sockets_engine() {
+        for paused in [true, false] {
+            let operation = operation(5, paused);
+            let scan = EngineScan {
+                this_route: vec![42],
+                other_routes: vec![77],
+            };
+            let observed = observe(
+                &operation,
+                &state(5, paused),
+                &Ok(scan.clone()),
+                Some(&status(42, true, Some((5, paused)))),
+            );
+            assert!(
+                matches!(&observed, Observation::Final(EnginePause::Unconfirmed(reason))
+                    if reason.contains("77") && !reason.contains("ibus restart")),
+                "{observed:?}"
+            );
+            // Missing status: still the ambiguity, not a wait for 42.
+            assert!(matches!(
+                observe(&operation, &state(5, paused), &Ok(scan.clone()), None),
+                Observation::Final(EnginePause::Unconfirmed(_))
+            ));
+            assert!(scan.ambiguity().is_some());
+        }
+        // Only this route's engine: confirmed as before.
+        let single = EngineScan {
+            this_route: vec![42],
+            other_routes: Vec::new(),
+        };
+        assert_eq!(single.ambiguity(), None);
+        assert_eq!(
+            observe(
+                &operation(5, true),
+                &state(5, true),
+                &Ok(single),
+                Some(&status(42, true, Some((5, true))))
+            ),
+            Observation::Final(EnginePause::Applied)
+        );
     }
 
     /// WX-1230E-02: with no engine on this route but one for another socket
