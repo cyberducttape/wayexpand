@@ -286,7 +286,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &mut LayerContext::new(&config_path),
             ) {
                 Ok(selected) => selected,
-                Err(SwitchRefusal::Missing) => bail!("profile {name} does not exist"),
+                Err(SwitchRefusal::Missing) => {
+                    return Err(config_error(format!("profile {name} does not exist")))
+                }
                 Err(
                     SwitchRefusal::Invalid(error)
                     | SwitchRefusal::LayerConflict(error)
@@ -459,7 +461,9 @@ fn update_app_profile_assignment(
             &mut LayerContext::new(config_path),
         ) {
             Ok(_) => {}
-            Err(SwitchRefusal::Missing) => bail!("profile {name} does not exist"),
+            Err(SwitchRefusal::Missing) => {
+                return Err(config_error(format!("profile {name} does not exist")))
+            }
             Err(
                 SwitchRefusal::Invalid(error)
                 | SwitchRefusal::LayerConflict(error)
