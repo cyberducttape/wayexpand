@@ -44,8 +44,9 @@ accepts only that profile and saves the library as it, never replacing
 anything at its path (move a link or other file there aside first). An
 activation that reports an error is treated the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
-command for that library settles it. An unreadable record is discarded only
-with `wayexpand profile recover <name> --discard-unreadable-record`. `profile
+command for that library settles it. An unreadable record, or one whose
+library was deleted or moved, is discarded only with
+`wayexpand profile recover <name> --discard-unreadable-record`. `profile
 list` reports an interrupted switch and changes nothing.
 
 Each profile must be a regular file owned by you in the `profiles` directory.
