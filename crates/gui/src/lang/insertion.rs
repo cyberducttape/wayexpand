@@ -370,4 +370,22 @@ impl Strings {
             }
         }
     }
+
+    pub fn ibus_preedit_without_surrounding_label(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Use IBus preedit for literal expansions in normal fields",
+            Language::German => {
+                "IBus-Preedit für literale Erweiterungen in normalen Feldern verwenden"
+            }
+            Language::Indonesian => "Gunakan preedit IBus untuk ekspansi literal di kolom biasa",
+        }
+    }
+
+    pub fn ibus_preedit_without_surrounding_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Off by default. In normal IBus fields, possible literal triggers are held as preedit until they match or stop matching, then the replacement or original text is committed. This does not capture raw keyboard input. Password/PIN fields and known selections are excluded. Possible trigger prefixes may briefly appear as preedit, and can be temporarily hidden in clients that do not display preedit.",
+            Language::German => "Standardmäßig aus. In normalen IBus-Feldern bleiben mögliche literale Auslöser als Preedit, bis sie passen oder nicht mehr passen; danach wird der Ersatz oder der ursprüngliche Text übernommen. Es wird keine rohe Tastatureingabe erfasst. Passwort-/PIN-Felder und bekannte Markierungen sind ausgeschlossen. Mögliche Auslöser können kurz als Preedit erscheinen und in Anwendungen ohne Preedit-Anzeige vorübergehend unsichtbar sein.",
+            Language::Indonesian => "Nonaktif secara default. Di kolom IBus biasa, kemungkinan pemicu literal ditahan sebagai preedit sampai cocok atau tidak lagi cocok, lalu pengganti atau teks asli dimasukkan. Ini tidak menangkap input keyboard mentah. Kolom kata sandi/PIN dan seleksi yang diketahui dikecualikan. Awalan pemicu dapat muncul sebentar sebagai preedit dan dapat tersembunyi sementara di aplikasi yang tidak menampilkan preedit.",
+        }
+    }
 }

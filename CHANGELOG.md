@@ -24,6 +24,15 @@ All notable changes to WayExpand are documented here.
   timeout, so a broker that stops reading delays a pause by at most that and
   the action fails (WX-1230F-08). A pause does not close a form dialog that
   is already open; submitting it afterwards is refused.
+- Fix: the IBus engine could join another ibus-daemon of the session than
+  the one that launched it (an inherited `IBUS_ADDRESS` or the address file
+  naming a second daemon), where it looked ready but received no keys. It
+  now connects to its launcher's own bus, escaping the address as D-Bus
+  requires, and refuses to serve a bus that is known to belong to another
+  process than its launcher, with a message saying to run `wayexpand ibus
+  restart` (WX-1230-06, WX-1230E-04, WX-1230F-09). An engine started by
+  hand, or whose bus process cannot be identified, connects as before.
+
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
@@ -111,6 +120,23 @@ All notable changes to WayExpand are documented here.
   snippets and library settings. Previously, assigning Konsole to a profile
   written before IBus terminal support was set up turned that support off
   for Konsole. See docs/PROFILES.md.
+- New opt-in setting `ibus_preedit_without_surrounding` (off by default): the
+  IBus engine holds a possible trigger as preedit in ordinary, non-sensitive
+  fields whose surrounding text is missing or unreliable, such as some
+  browser fields, and deletes no client text. A trigger typed over a known
+  selection is committed unchanged, never replaced (WX-1230E-05). A
+  replacement with line breaks or tabs needs
+  `terminal_paste_allow_multiline_typing` in this mode too, because a
+  terminal that is not recognised as one looks like an ordinary field. A snippet
+  form whose helper returns before its field has focus again now waits for
+  that field and its text instead of being dropped, and only that wait (not
+  a busy or reloading context) uses up the form's two seconds (WX-1230E-06).
+- IBus readiness counts a terminal using IBus terminal preedit as a
+  replacement context, though terminals share no surrounding text, so
+  `wayexpand ibus status` no longer fails such a terminal; a terminal whose
+  latest preedit replacement was refused still does not pass, matching
+  `wayexpand why`, and browsers stay fail-closed. Actual insertion remains
+  unverified.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,

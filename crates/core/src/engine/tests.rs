@@ -6717,6 +6717,30 @@ fn a_submitted_form_renders_its_values_and_suspends_capture_meanwhile() {
     assert!(!engine.is_form_open());
 }
 
+/// The host's bounded wait for a form's window starts only once the
+/// form's own result arrived: while the user is still filling it in, the
+/// form is open but its result is not ready.
+#[test]
+fn a_forms_result_is_ready_only_after_it_arrives() {
+    let _helper = FakeFormHelper::new(
+        "result-ready",
+        r#"sleep 0.4; printf '{"field:name":"Ada","field:id":"OPS-7","choice:Open|Resolved":"Resolved"}'"#,
+    );
+    let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    queue_form(&mut engine);
+    assert!(engine.is_form_open());
+    assert!(!engine.form_result_ready(), "still being filled in");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !engine.form_result_ready() {
+        assert!(Instant::now() < deadline, "form result never arrived");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(engine.is_form_open(), "not drained yet");
+    assert_eq!(wait_for_completion(&mut engine).len(), 1);
+    assert!(!engine.form_result_ready(), "drained");
+}
+
 #[test]
 fn a_cancelled_form_leaves_the_trigger_alone() {
     let _helper = FakeFormHelper::new("cancel", "exit 1");

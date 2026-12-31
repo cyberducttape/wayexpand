@@ -837,10 +837,12 @@ impl ExpansionEngine {
             return Vec::new();
         };
         let completions: Vec<_> = runtime.receiver.try_iter().collect();
+        let form_result_ready = Arc::clone(&runtime.form_result_ready);
         let mut results = Vec::new();
         for completion in completions {
             if let Some(origin) = &completion.form {
                 self.form_active = false;
+                form_result_ready.store(false, Ordering::Release);
                 let output = match completion.output {
                     Ok(output) => output,
                     Err(error) => {

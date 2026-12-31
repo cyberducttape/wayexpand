@@ -469,6 +469,11 @@
           "minimum": 1,
           "type": "integer"
         },
+        "ibus_preedit_without_surrounding": {
+          "default": false,
+          "description": "Let the IBus engine hold a possible trigger as preedit in ordinary, non-sensitive fields whose surrounding text is missing or unreliable, such as some browser fields. No client text is deleted.",
+          "type": "boolean"
+        },
         "ibus_terminal_preedit": {
           "default": false,
           "description": "Experimental: let the IBus engine expand in terminals by holding a possible trigger as preedit. Held characters show even at password prompts.",
