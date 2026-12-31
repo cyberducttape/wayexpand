@@ -1994,13 +1994,22 @@ fn ensure_profile_owner(
     let marker = match read_marker(active_path) {
         Ok(marker) => marker,
         // Whose the directory is cannot be read: recovery may rewrite it
-        // only when no other library beside this one may own it.
+        // when this library wrote the pending switch record (only the
+        // owner switches), or no other library is beside it.
         Err(error) if tolerate_unreadable => {
+            let root = active_path.parent().unwrap_or_else(|| Path::new("."));
+            let switched_here = read_switch_journal(root)
+                .ok()
+                .flatten()
+                .is_some_and(|journal| {
+                    journal_primary(config_path).is_ok_and(|ours| ours == journal.primary)
+                });
             return match wayexpand_core::other_snippet_library_beside(config_path) {
-                None => Ok(()),
-                Some(other) => Err(error.context(format!(
-                    "and another library ({other}) is beside this one, so whose these profiles are cannot be told; run `wayexpand profile claim --no-active` with the library they belong to. Nothing was changed"
+                Some(other) if !switched_here => Err(error.context(format!(
+                    "and another library ({other}) is beside this one, so whose these profiles are cannot be told. Repair or remove {} by hand. Nothing was changed",
+                    active_path.display()
                 ))),
+                _ => Ok(()),
             };
         }
         Err(error) => return Err(error),
@@ -2048,12 +2057,22 @@ fn claim_profiles(config_path: &Path, no_active: bool) -> Result<()> {
     let directory = config_path.parent().unwrap_or_else(|| Path::new("."));
     let marker = match read_marker(&active_path) {
         Ok(marker) => marker,
-        Err(_) if no_active => None,
-        Err(error) => {
-            return Err(error.context(
-                "run `wayexpand profile claim --no-active` to replace it. Nothing was changed",
-            ))
-        }
+        // An unreadable marker may hide a live owner: replaced only when
+        // no other library beside this one could be it.
+        Err(error) => match wayexpand_core::other_snippet_library_beside(config_path) {
+            None if no_active => None,
+            None => {
+                return Err(error.context(
+                    "run `wayexpand profile claim --no-active` to replace it. Nothing was changed",
+                ))
+            }
+            Some(other) => {
+                return Err(error.context(format!(
+                    "and another library ({other}) is beside this one, which may own these profiles. Repair or remove {} by hand. Nothing was changed",
+                    active_path.display()
+                )))
+            }
+        },
     };
     match marker.as_ref().and_then(|marker| marker.owner.as_ref()) {
         Some(owner) if *owner == ours && !no_active => {
@@ -2089,10 +2108,13 @@ fn claim_profiles(config_path: &Path, no_active: bool) -> Result<()> {
             _ => None,
         }
     };
-    // The record goes with the directory: rebound to this library and
-    // settled by content at its next profile command, or dropped.
+    // The record goes with the directory: rebound to this library when
+    // this library holds one side of that switch (then settled by content
+    // at its next profile command), otherwise dropped, so recovery can
+    // never name a profile this library's content is not.
     if let Some(journal) = read_switch_journal(&root)? {
-        if no_active {
+        let digest = library_digest(&library);
+        if no_active || (digest != journal.before && digest != journal.after) {
             remove_switch_journal(&root)?;
         } else {
             write_switch_journal(
@@ -2996,19 +3018,16 @@ mod profile_tests {
                 }
                 None => assert!(!root.join("active").exists()),
             }
-            // The running service pauses rather than guess.
-            assert!(matches!(
-                wayexpand_core::ProfileAssignments::load_for_primary(&a),
-                Err(wayexpand_core::ProfileAssignmentsError::Owner(_))
-            ));
+            // The running service serves it as an older release did,
+            // never pausing everything.
+            assert!(wayexpand_core::ProfileAssignments::load_for_primary(&a).is_ok());
         }
         // An unreadable marker beside another library: recovery refuses.
         private_write(&root.join("active"), "wayexpand-profile-active 1\ngarbled");
         let error = run_profile(&a, &["recover", "home"]).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("claim --no-active"),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains("by hand"), "{error:#}");
+        let error = run_profile(&b, &["claim", "--no-active"]).unwrap_err();
+        assert!(format!("{error:#}").contains("by hand"), "{error:#}");
         // `claim` is the user's word: `a` takes the unbound directory with
         // `b` beside it, after which `b` is refused.
         private_write(&root.join("active"), "home");
@@ -3054,6 +3073,40 @@ mod profile_tests {
         assert_eq!(marker.owner.as_deref(), Some("mine.toml"));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(solo).unwrap();
+    }
+
+    /// WX-1231G-01: a first profile command beside another library binds
+    /// the new directory (it holds nothing to mix up), and `claim` takes a
+    /// pending switch record only when the claimer holds one side of it.
+    #[test]
+    fn a_new_directory_is_ours_and_claim_takes_only_records_it_matches() {
+        let dir = temp_dir();
+        let a = dir.join("expansions.toml");
+        private_write(&a, &snippet(";a"));
+        private_write(&dir.join("old.toml"), &snippet(";old"));
+        run_profile(&a, &["create", "home"]).unwrap();
+        let root = dir.join("profiles");
+        let marker = wayexpand_core::read_profile_marker(&root.join("active"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.owner.as_deref(), Some("expansions.toml"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // The owner is gone mid-switch; a library holding neither side of
+        // that switch claims: the record is dropped, not rebound.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        std::fs::remove_file(&config).unwrap();
+        let other = dir.join("other.toml");
+        private_write(&other, &snippet(";other"));
+        let work = std::fs::read(root.join("work.toml")).unwrap();
+        run_profile(&other, &["claim"]).unwrap();
+        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert_eq!(active_of(&root), "");
+        run_profile(&other, &["switch", "home"]).unwrap();
+        assert_eq!(std::fs::read(root.join("work.toml")).unwrap(), work);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WX-1231G-01: the owner is the library's name, not a link's target:

@@ -49,8 +49,8 @@ All notable changes to WayExpand are documented here.
   library never changes those profiles, the active profile or the
   assignments, and the service serves it alone, without profiles. An
   unbound directory (an older release's name-only marker) is bound only by
-  a library alone in its directory; beside another snippet library it is
-  refused and the service pauses matching in assigned applications until
+  a library alone in its directory; beside another snippet library profile
+  changes are refused (the service serves it as before) until
   `wayexpand profile claim` says whose it is. `claim` never displaces a
   live owner, and keeps the active profile only when the library holds
   exactly its saved content (WX-1231G-01).

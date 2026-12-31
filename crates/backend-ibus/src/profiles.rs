@@ -1127,7 +1127,8 @@ mod tests {
     /// The loader builds assigned profiles from their files, rebuilds one
     /// WX-1231G-01: profiles bound to another library are never served
     /// for this one, which is served alone (its own snippets, no pause);
-    /// an unbound directory with another snippet library beside it pauses.
+    /// an unbound directory with another snippet library beside it is
+    /// served as before.
     #[test]
     fn another_librarys_profiles_are_never_served() {
         let root = private_temp_root("wayexpand-ibus-profile-owner");
@@ -1168,15 +1169,13 @@ mod tests {
         assert_eq!(replacement(choose(owned)).as_deref(), Some("Work"));
         let foreign = "wayexpand-profile-active 1\nowner=expansions.toml\nprofile=\n";
         assert_eq!(replacement(choose(foreign)).as_deref(), Some("Home"));
-        // Unbound (legacy marker) beside another snippet library: paused.
+        // Unbound (legacy marker) beside another snippet library: served
+        // as an older release served it, never paused everywhere.
         private_file(
             &root.join("expansions.toml"),
             "[[expansion]]\ntrigger = \";x\"\nreplacement = \"X\"\n",
         );
-        assert!(matches!(
-            choose("work"),
-            ProfileChoice::Pause(ProfilePause::ProfileUnavailable)
-        ));
+        assert_eq!(replacement(choose("work")).as_deref(), Some("Work"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

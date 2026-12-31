@@ -27,11 +27,11 @@ serves that library alone, without profiles; `profile list` with it says
 whose they are. Keep each library in its own directory if you use more than
 one. A directory that records no owner (set up by an older release, which
 records only a profile name) is bound by the next profile change of a library
-alone in its directory. If another file beside it may be a snippet library
-(any other `.toml` file except the GUI's and broker's own settings files),
-whose the profiles are cannot be told: profile changes are refused, the
-service pauses matching in assigned applications, and you say which library
-they belong to with `wayexpand profile claim` run with it.
+alone in its directory. If another snippet library (a `.toml` file with
+snippets or hotkeys) is beside it, whose the profiles are cannot be told:
+profile changes are refused until you say which library they belong to with
+`wayexpand profile claim` run with it, and the service meanwhile serves them as
+the older release did.
 
 `wayexpand profile claim` gives the profiles to the library it runs with: one
 that records no owner, or one whose owner's file is gone (you renamed or
