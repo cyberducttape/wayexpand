@@ -52,28 +52,125 @@ enum Observation {
     Pending(EnginePause),
 }
 
-/// Environment variables that choose an engine's status file and pause
-/// state: an engine with other values serves another route and neither
-/// reads this operation nor publishes where it is confirmed.
-const ROUTE_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "WAYEXPAND_SOCKET"];
+/// Which pause state an engine follows and where it publishes its status,
+/// resolved the way the engine resolves them (WX-1230E-02). Two processes
+/// serve the same route when these agree, however their environments spell
+/// them: an engine started with only `XDG_RUNTIME_DIR` and a client given
+/// the default socket in `WAYEXPAND_SOCKET` read the same state file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouteIdentity {
+    /// The pause state file of the daemon socket the environment reaches.
+    pause_state: std::path::PathBuf,
+    /// The runtime directory the engine publishes its status in.
+    status_directory: Option<std::path::PathBuf>,
+}
 
-/// The user's processes whose command is `wayexpand-ibus` and that serve
-/// this route (WX-1230B-03). Only a process that is gone (exited during
-/// the scan) is skipped; any other failure to inspect one is an error,
-/// never taken for absence. A process whose environment cannot be read is
-/// counted as serving this route.
-fn engine_processes() -> std::io::Result<Vec<u32>> {
+/// How one engine process relates to this route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineRoute {
+    /// It follows this route's pause state (or cannot be told apart from
+    /// one that does: it counts, so a pause is never confirmed past it).
+    This,
+    /// It follows another socket's pause state but publishes into this
+    /// route's status directory: same session, different scope.
+    OtherInThisSession,
+    /// Another session, or an engine that follows no pause state at all.
+    Unrelated,
+}
+
+/// The engines found among the user's processes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EngineScan {
+    /// Engines serving this route.
+    this_route: Vec<u32>,
+    /// Engines in this session that follow another socket's pause.
+    other_routes: Vec<u32>,
+}
+
+/// `path` with `.`, repeated and trailing separators removed, and the
+/// existing part resolved (links, `..`), so equivalent spellings agree.
+fn canonical_route_path(path: &std::path::Path) -> std::path::PathBuf {
+    let lexical: std::path::PathBuf = path.components().collect();
+    if let Ok(resolved) = std::fs::canonicalize(&lexical) {
+        return resolved;
+    }
+    match (lexical.parent(), lexical.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            std::fs::canonicalize(parent).map_or(lexical.clone(), |parent| parent.join(name))
+        }
+        _ => lexical,
+    }
+}
+
+/// The route an environment selects; `None` when it selects no pause
+/// state (neither variable set) or one relative to an unknown directory.
+fn route_identity(
+    mut var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Option<RouteIdentity> {
+    let socket = wayexpand_core::daemon_socket_path_from(&mut var)?;
+    if !socket.is_absolute() {
+        return None;
+    }
+    let status_directory = var("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| canonical_route_path(&directory));
+    Some(RouteIdentity {
+        pause_state: canonical_route_path(&wayexpand_core::expansion_pause_path_for(&socket)),
+        status_directory,
+    })
+}
+
+/// One variable of a process environment (`/proc/<pid>/environ`).
+fn environ_var(environ: &[u8], name: &str) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    let prefix = format!("{name}=");
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+        .map(|value| std::ffi::OsStr::from_bytes(value).to_os_string())
+}
+
+/// How an engine with environment `environ` relates to `ours`.
+fn engine_route(environ: &[u8], ours: Option<&RouteIdentity>) -> EngineRoute {
+    let selects_a_route = ["WAYEXPAND_SOCKET", "XDG_RUNTIME_DIR"]
+        .iter()
+        .any(|name| environ_var(environ, name).is_some_and(|value| !value.is_empty()));
+    let Some(theirs) = route_identity(|name| environ_var(environ, name)) else {
+        // A relative socket cannot be resolved from here: it may be ours.
+        return if selects_a_route {
+            EngineRoute::This
+        } else {
+            EngineRoute::Unrelated
+        };
+    };
+    match ours {
+        Some(ours) if theirs.pause_state == ours.pause_state => EngineRoute::This,
+        Some(ours)
+            if theirs.status_directory.is_some()
+                && theirs.status_directory == ours.status_directory =>
+        {
+            EngineRoute::OtherInThisSession
+        }
+        _ => EngineRoute::Unrelated,
+    }
+}
+
+/// The user's processes whose command is `wayexpand-ibus`, by how they
+/// relate to this route (WX-1230B-03, WX-1230E-02). Only a process that is
+/// gone (exited during the scan) is skipped; any other failure to inspect
+/// one is an error, never taken for absence. A process whose environment
+/// cannot be read is counted as serving this route.
+fn engine_processes() -> std::io::Result<EngineScan> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let gone = |error: &std::io::Error| {
         error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
     };
-    let ours: Vec<Option<std::ffi::OsString>> = ROUTE_VARIABLES
-        .iter()
-        .map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
-        .collect();
-    let mut pids = Vec::new();
+    let ours = route_identity(|name| std::env::var_os(name));
+    let mut scan = EngineScan::default();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry
@@ -97,32 +194,19 @@ fn engine_processes() -> std::io::Result<Vec<u32>> {
             Err(error) if gone(&error) => continue,
             Err(error) => return Err(error),
         }
-        let serves_this_route = match std::fs::read(entry.path().join("environ")) {
-            Ok(environ) => same_route(&environ, &ours),
+        let route = match std::fs::read(entry.path().join("environ")) {
+            Ok(environ) => engine_route(&environ, ours.as_ref()),
             Err(error) if gone(&error) => continue,
             // Unreadable but running: it may serve this route.
-            Err(_) => true,
+            Err(_) => EngineRoute::This,
         };
-        if serves_this_route {
-            pids.push(pid);
+        match route {
+            EngineRoute::This => scan.this_route.push(pid),
+            EngineRoute::OtherInThisSession => scan.other_routes.push(pid),
+            EngineRoute::Unrelated => {}
         }
     }
-    Ok(pids)
-}
-
-/// Whether a process environment (`/proc/<pid>/environ`) has the same
-/// [`ROUTE_VARIABLES`] as `ours` (an empty value counts as unset).
-fn same_route(environ: &[u8], ours: &[Option<std::ffi::OsString>]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    ROUTE_VARIABLES.iter().zip(ours).all(|(name, ours)| {
-        let prefix = format!("{name}=");
-        let theirs = environ
-            .split(|byte| *byte == 0)
-            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-            .filter(|value| !value.is_empty())
-            .map(|value| std::ffi::OsStr::from_bytes(value).to_os_string());
-        theirs == *ours
-    })
+    Ok(scan)
 }
 
 /// Judge one look. `operation` is what was requested, `current` the shared
@@ -131,7 +215,7 @@ fn same_route(environ: &[u8], ours: &[Option<std::ffi::OsString>]) -> bool {
 fn observe(
     operation: &ExpansionPauseState,
     current: &ExpansionPauseReading,
-    engines: &std::io::Result<Vec<u32>>,
+    engines: &std::io::Result<EngineScan>,
     status: Option<&IbusStatusReading>,
 ) -> Observation {
     if current.token().as_deref() != Some(operation.token().as_str()) {
@@ -146,8 +230,21 @@ fn observe(
             )))
         }
     };
-    let pid = match engines.as_slice() {
-        [] => return Observation::Final(EnginePause::Absent),
+    let pid = match engines.this_route.as_slice() {
+        [] if engines.other_routes.is_empty() => return Observation::Final(EnginePause::Absent),
+        [] => {
+            // It shares this session but follows another socket's pause:
+            // this operation does not reach it, and it keeps expanding.
+            return Observation::Final(EnginePause::Unconfirmed(format!(
+                "a WayExpand IBus engine for another WayExpand socket is running (process {}) and does not follow this pause; run `wayexpand ibus restart` from the session that should control it",
+                engines
+                    .other_routes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         [pid] => *pid,
         several => {
             // Their status shares one file, so it cannot speak for all.
@@ -216,7 +313,10 @@ pub fn await_engine_pause(operation: &ExpansionPauseState, timeout: Duration) ->
 /// a pending pause or resume is unknown, never shown as done (WX-1230B-08).
 pub fn engine_paused() -> Option<bool> {
     let reading = crate::telemetry::read_status()?;
-    let single = matches!(engine_processes().as_deref(), Ok([pid]) if *pid == reading.status.pid);
+    let single = matches!(
+        engine_processes().as_ref().map(|scan| scan.this_route.as_slice()),
+        Ok([pid]) if *pid == reading.status.pid
+    );
     if !(reading.live && single) {
         return None;
     }
@@ -227,6 +327,62 @@ pub fn engine_paused() -> Option<bool> {
         PauseAgreement::Paused => Some(true),
         PauseAgreement::Running => Some(false),
         _ => None,
+    }
+}
+
+/// The pause in effect through the IBus engine serving this route, for
+/// status and health (WX-1230E-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteEnginePause {
+    /// The one engine serving this route published this verdict itself.
+    Engine(PauseAgreement),
+    /// No live status from the engine serving this route (none runs, it
+    /// has not published yet, or the status is another process's).
+    NoStatus,
+    /// Several engines could follow this route, or one for another socket
+    /// shares the session: one status file cannot speak for them. The
+    /// reason is for the user.
+    Ambiguous(String),
+}
+
+/// [`RouteEnginePause`] now. Never taken from an unrelated engine's status.
+pub fn route_engine_pause() -> RouteEnginePause {
+    let scan = match engine_processes() {
+        Ok(scan) => scan,
+        Err(error) => {
+            return RouteEnginePause::Ambiguous(format!(
+                "the running processes could not be listed ({})",
+                error.kind()
+            ))
+        }
+    };
+    let pids = |pids: &[u32]| {
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if scan.this_route.len() > 1 {
+        return RouteEnginePause::Ambiguous(format!(
+            "{} WayExpand IBus engines are running (processes {}); run `wayexpand ibus restart` so that one remains",
+            scan.this_route.len(),
+            pids(&scan.this_route)
+        ));
+    }
+    if !scan.other_routes.is_empty() {
+        return RouteEnginePause::Ambiguous(format!(
+            "a WayExpand IBus engine for another WayExpand socket is running (process {}) and does not follow this route's pause",
+            pids(&scan.other_routes)
+        ));
+    }
+    match crate::telemetry::read_status().filter(|reading| reading.live) {
+        Some(reading) if scan.this_route.as_slice() == [reading.status.pid] => {
+            RouteEnginePause::Engine(current_pause_agreement(
+                reading.status.expansion_paused,
+                reading.status.expansion_pause_operation.as_deref(),
+            ))
+        }
+        _ => RouteEnginePause::NoStatus,
     }
 }
 
@@ -414,7 +570,8 @@ pub fn set_expansion_paused(paused: bool) -> Result<String, String> {
             // With neither the daemon nor an IBus engine running there is
             // nothing to pause: report the daemon's error rather than
             // record a pause a service started later would silently obey.
-            if matches!(engine_processes(), Ok(engines) if engines.is_empty()) {
+            if matches!(engine_processes(), Ok(engines) if engines.this_route.is_empty() && engines.other_routes.is_empty())
+            {
                 return Err(daemon_error.to_string());
             }
             // No daemon: a running IBus engine still obeys the state, and
@@ -494,7 +651,11 @@ mod tests {
         engines: Vec<u32>,
         reading: Option<IbusStatusReading>,
     ) -> Observation {
-        observe(requested, current, &Ok(engines), reading.as_ref())
+        let scan = EngineScan {
+            this_route: engines,
+            other_routes: Vec::new(),
+        };
+        observe(requested, current, &Ok(scan), reading.as_ref())
     }
 
     #[test]
@@ -727,33 +888,127 @@ mod tests {
         assert_eq!(pause_agreement(&paused, None, None), A::Unsupported);
     }
 
-    /// WX-1230B-03: only an engine with this route's runtime directory and
-    /// socket (an empty value is unset) can read this operation, so only
-    /// such engines count; another session's route does not block it.
+    /// WX-1230B-03 / WX-1230E-02: an engine counts when it follows the same
+    /// pause state, however its environment spells the route; an engine of
+    /// another session does not block a pause, and one for another socket
+    /// in this session is reported, never silently left out.
     #[test]
-    fn only_engines_of_this_route_count() {
-        let ours = |runtime: Option<&str>, socket: Option<&str>| {
-            vec![runtime.map(Into::into), socket.map(Into::into)]
+    fn engines_count_by_the_route_they_resolve_not_its_spelling() {
+        use EngineRoute::{OtherInThisSession, This, Unrelated};
+        let root = wayexpand_core::short_temp_dir()
+            .join(format!("wayexpand-pause-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime = root.join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        let other_session = root.join("other");
+        let r = runtime.display().to_string();
+        let ours = |vars: &[(&str, String)]| {
+            route_identity(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
         };
-        let plain = b"HOME=/home/u\0XDG_RUNTIME_DIR=/run/user/1\0LANG=C\0";
-        assert!(same_route(plain, &ours(Some("/run/user/1"), None)));
-        assert!(!same_route(plain, &ours(Some("/run/user/2"), None)));
-        assert!(!same_route(
-            plain,
-            &ours(Some("/run/user/1"), Some("/tmp/wx.sock"))
+        let environ = |vars: &[(&str, String)]| {
+            vars.iter()
+                .flat_map(|(key, value)| format!("{key}={value}\0").into_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let default_route = ours(&[("XDG_RUNTIME_DIR", r.clone())]);
+        let explicit_default = [
+            ("XDG_RUNTIME_DIR", r.clone()),
+            ("WAYEXPAND_SOCKET", format!("{r}/wayexpand.sock")),
+        ];
+        // Engine with only XDG_RUNTIME_DIR, client with the default socket
+        // spelled out: one route (the audit's failing case).
+        assert_eq!(
+            engine_route(
+                &environ(&[("XDG_RUNTIME_DIR", r.clone())]),
+                ours(&explicit_default).as_ref()
+            ),
+            This
+        );
+        // Equivalent spellings: trailing slash, `.`, doubled separators, a
+        // link to the directory, and an empty variable.
+        for spelling in [
+            vec![("XDG_RUNTIME_DIR", format!("{r}/"))],
+            vec![("XDG_RUNTIME_DIR", format!("{r}/./"))],
+            vec![("XDG_RUNTIME_DIR", r.replace('/', "//"))],
+            vec![("XDG_RUNTIME_DIR", link.display().to_string())],
+            vec![
+                ("XDG_RUNTIME_DIR", r.clone()),
+                ("WAYEXPAND_SOCKET", String::new()),
+            ],
+            vec![
+                ("XDG_RUNTIME_DIR", r.clone()),
+                ("WAYEXPAND_SOCKET", format!("{r}//wayexpand.sock")),
+            ],
+        ] {
+            assert_eq!(
+                engine_route(&environ(&spelling), default_route.as_ref()),
+                This,
+                "{spelling:?}"
+            );
+        }
+        // A different socket in this session follows another pause state.
+        assert_eq!(
+            engine_route(
+                &environ(&[
+                    ("XDG_RUNTIME_DIR", r.clone()),
+                    ("WAYEXPAND_SOCKET", format!("{r}/custom.sock")),
+                ]),
+                default_route.as_ref()
+            ),
+            OtherInThisSession
+        );
+        // Another session's runtime directory does not count.
+        assert_eq!(
+            engine_route(
+                &environ(&[("XDG_RUNTIME_DIR", other_session.display().to_string())]),
+                default_route.as_ref()
+            ),
+            Unrelated
+        );
+        // No route variables at all: it reads no pause state.
+        assert_eq!(
+            engine_route(b"HOME=/home/u\0", default_route.as_ref()),
+            Unrelated
+        );
+        // A look-alike name is not the variable.
+        assert_eq!(
+            engine_route(
+                &environ(&[("XDG_RUNTIME_DIR_OLD", r.clone())]),
+                default_route.as_ref()
+            ),
+            Unrelated
+        );
+        // A relative socket cannot be resolved from here: it may be ours.
+        assert_eq!(
+            engine_route(
+                &environ(&[("WAYEXPAND_SOCKET", "wx.sock".into())]),
+                default_route.as_ref()
+            ),
+            This
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WX-1230E-02: with no engine on this route but one for another socket
+    /// in this session, a pause is not reported as done.
+    #[test]
+    fn another_sockets_engine_in_this_session_is_not_absence() {
+        let pause = operation(5, true);
+        let scan = EngineScan {
+            this_route: Vec::new(),
+            other_routes: vec![77],
+        };
+        assert!(matches!(
+            observe(&pause, &state(5, true), &Ok(scan), None),
+            Observation::Final(EnginePause::Unconfirmed(reason))
+                if reason.contains("another WayExpand socket") && reason.contains("77")
         ));
-        let custom = b"XDG_RUNTIME_DIR=/run/user/1\0WAYEXPAND_SOCKET=/tmp/wx.sock\0";
-        assert!(same_route(
-            custom,
-            &ours(Some("/run/user/1"), Some("/tmp/wx.sock"))
-        ));
-        assert!(!same_route(custom, &ours(Some("/run/user/1"), None)));
-        let empty = b"XDG_RUNTIME_DIR=/run/user/1\0WAYEXPAND_SOCKET=\0";
-        assert!(same_route(empty, &ours(Some("/run/user/1"), None)));
-        // A variable name that only starts the same does not count.
-        let lookalike = b"XDG_RUNTIME_DIR_OLD=/run/user/1\0";
-        assert!(!same_route(lookalike, &ours(Some("/run/user/1"), None)));
-        assert!(same_route(lookalike, &ours(None, None)));
     }
 
     /// WX-1230B-02: a daemon that started between the refused connection

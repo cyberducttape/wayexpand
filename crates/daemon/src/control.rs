@@ -1761,10 +1761,7 @@ fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
 }
 
 pub fn socket_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("WAYEXPAND_SOCKET") {
-        return Some(PathBuf::from(path));
-    }
-    std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
+    wayexpand_core::daemon_socket_path_from(|name| std::env::var_os(name))
 }
 
 #[cfg(test)]

@@ -455,14 +455,20 @@ fn ibus_route_health() -> Option<IbusRouteHealth> {
         _ => return None,
     }
     let report = wayexpand_backend_ibus::chain::diagnose();
-    let applied = report.activity.as_ref().filter(|reading| reading.live);
+    use wayexpand_backend_ibus::pause::{PauseAgreement, RouteEnginePause};
+    // Only the one engine serving this route speaks for it; several
+    // engines cannot be judged from one status file (WX-1230E-10).
+    let pause = match wayexpand_backend_ibus::pause::route_engine_pause() {
+        RouteEnginePause::Engine(agreement) => agreement,
+        RouteEnginePause::Ambiguous(_) => PauseAgreement::Unknown,
+        RouteEnginePause::NoStatus => {
+            wayexpand_backend_ibus::pause::current_pause_agreement(None, None)
+        }
+    };
     Some(IbusRouteHealth {
         configuration: report.configuration_readiness(),
         operational: report.operational_readiness(),
-        pause: wayexpand_backend_ibus::pause::current_pause_agreement(
-            applied.and_then(|reading| reading.status.expansion_paused),
-            applied.and_then(|reading| reading.status.expansion_pause_operation.as_deref()),
-        ),
+        pause,
     })
 }
 

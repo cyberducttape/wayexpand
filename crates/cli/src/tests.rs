@@ -2434,8 +2434,12 @@ fn doctor_describes_the_control_service_beside_ibus_by_what_each_part_does() {
 /// is actually under, not only that the control service is paused.
 #[test]
 fn the_ibus_route_status_states_the_pause_in_effect() {
-    use crate::commands::daemon::companion_pause_line as line;
+    use crate::commands::daemon::companion_pause_line;
     use wayexpand_backend_ibus::pause::PauseAgreement as A;
+    use wayexpand_backend_ibus::pause::RouteEnginePause as E;
+    let line = |agreement: Option<A>, service_paused: bool| {
+        companion_pause_line(&agreement.map_or(E::NoStatus, E::Engine), service_paused)
+    };
     assert_eq!(line(Some(A::Running), true), None);
     assert!(line(Some(A::Paused), false)
         .unwrap()
@@ -2459,6 +2463,14 @@ fn the_ibus_route_status_states_the_pause_in_effect() {
             .unwrap()
             .contains("this service is paused"));
     }
+    // WX-1230E-10: several engines never read as "paused everywhere".
+    let ambiguous = companion_pause_line(
+        &E::Ambiguous("2 WayExpand IBus engines are running (processes 1, 2)".into()),
+        true,
+    )
+    .unwrap();
+    assert!(ambiguous.contains("not confirmed"), "{ambiguous}");
+    assert!(!ambiguous.contains("paused everywhere"), "{ambiguous}");
 }
 
 #[test]
