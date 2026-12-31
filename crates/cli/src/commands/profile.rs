@@ -845,6 +845,10 @@ fn switch_candidate(
     let current_library = layers.current.get_or_insert_with(|| library(current));
     match wayexpand_core::candidate_regresses(current_library, library(&selected)) {
         None => Ok(selected),
+        // The layers changed while they were read: nothing to judge yet.
+        Some(wayexpand_core::EffectiveLibraryError::Unstable) => Err(SwitchRefusal::Unassessable(
+            config_error("the snippet layers changed while they were read; try again"),
+        )),
         Some(error) => Err(SwitchRefusal::LayerConflict(config_error(format!(
             "the profile would not load with the other snippet layers: {}",
             error.safe_summary()
@@ -952,9 +956,7 @@ fn list_state(
         Err(SwitchRefusal::LayerConflict(_)) => {
             "invalid: conflicts with the other snippet layers".into()
         }
-        Err(SwitchRefusal::Unassessable(_)) => {
-            "unknown: the organization policy could not be read".into()
-        }
+        Err(SwitchRefusal::Unassessable(error)) => format!("unknown: {error}"),
     }
 }
 
