@@ -124,7 +124,24 @@ fn spawn_expansion_pause_watcher(
     pause: Arc<super::profiles::UserPause>,
     telemetry: Arc<IbusTelemetry>,
 ) -> Result<(), IbusServiceError> {
-    let path = wayexpand_core::expansion_pause_path();
+    spawn_expansion_pause_watcher_at(wayexpand_core::expansion_pause_path(), pause, telemetry)
+}
+
+fn spawn_expansion_pause_watcher_at(
+    path: Option<std::path::PathBuf>,
+    pause: Arc<super::profiles::UserPause>,
+    telemetry: Arc<IbusTelemetry>,
+) -> Result<(), IbusServiceError> {
+    if path.is_none() {
+        // Neither WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR: no pause state to
+        // follow, so `wayexpand pause` could never reach this engine, and
+        // no scan could tell which route it serves. It stays paused rather
+        // than expand uncontrolled (WX-1231G-07).
+        tracing::error!("neither WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR is set, so this engine cannot follow `wayexpand pause`; it stays paused. Start ibus-daemon from the desktop session (which sets XDG_RUNTIME_DIR) to expand");
+        pause.set(true);
+        telemetry.set_expansion_paused(true, None);
+        return Ok(());
+    }
     let read = move || {
         path.as_deref().map_or(
             wayexpand_core::ExpansionPauseReading::Absent,
@@ -2184,6 +2201,17 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WX-1231G-07: an engine with no pause state to follow (neither
+    /// WAYEXPAND_SOCKET nor XDG_RUNTIME_DIR) stays paused and says so.
+    #[test]
+    fn an_engine_without_a_pause_path_stays_paused() {
+        let pause = Arc::new(crate::profiles::UserPause::default());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        spawn_expansion_pause_watcher_at(None, Arc::clone(&pause), Arc::clone(&telemetry)).unwrap();
+        assert!(pause.get().1);
+        assert_eq!(telemetry.snapshot().expansion_paused, Some(true));
+    }
 
     /// A broken configuration is reported by location only. The parse error
     /// itself carries the whole file, and the engine's stderr is the journal.

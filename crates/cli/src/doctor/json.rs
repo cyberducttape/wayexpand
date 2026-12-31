@@ -24,11 +24,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     let config_result = crate::doctor::served_config(path);
     let config_ok = config_result.is_ok();
     let broker = broker_diagnostics(config_result.as_ref().ok());
-    let socket_path = std::env::var_os("WAYEXPAND_SOCKET")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
-        });
+    let socket_path = wayexpand_core::daemon_socket_path_from(|name| std::env::var_os(name));
     let socket_exists = socket_path.as_ref().is_some_and(|socket| socket.exists());
     let socket_valid = socket_path
         .as_deref()

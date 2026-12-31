@@ -301,6 +301,24 @@ pub enum DaemonOperation {
     },
 }
 
+/// The daemon control socket an environment reaches: `WAYEXPAND_SOCKET`,
+/// else `$XDG_RUNTIME_DIR/wayexpand.sock`. An empty value counts as unset,
+/// the same everywhere: the daemon, every client, and the IBus engine's
+/// pause route (WX-1230E-02). `var` reads one variable, from this process or
+/// from another process's environment.
+pub fn daemon_socket_path_from(
+    mut var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    var("WAYEXPAND_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            var("XDG_RUNTIME_DIR")
+                .filter(|value| !value.is_empty())
+                .map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
+        })
+}
+
 /// Bounded client for the daemon control socket, shared by all frontends.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -311,12 +329,7 @@ pub struct DaemonClient {
 impl DaemonClient {
     /// Resolve `WAYEXPAND_SOCKET`, falling back to the standard runtime path.
     pub fn from_environment() -> Result<Self, DaemonClientError> {
-        let socket_path = std::env::var_os("WAYEXPAND_SOCKET")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("XDG_RUNTIME_DIR")
-                    .map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
-            })
+        let socket_path = daemon_socket_path_from(|name| std::env::var_os(name))
             .ok_or(DaemonClientError::SocketPathMissing)?;
         Ok(Self::new(socket_path))
     }
@@ -685,6 +698,29 @@ fn validate_text(
 mod tests {
     use super::*;
     use std::{fs, os::unix::net::UnixListener, thread};
+
+    /// WX-1230E-02: an empty variable counts as unset for every process
+    /// that resolves the socket, so the daemon, its clients and the IBus
+    /// engine agree on one pause state file.
+    #[test]
+    fn an_empty_socket_variable_counts_as_unset() {
+        let resolve = |socket: Option<&str>, runtime: Option<&str>| {
+            daemon_socket_path_from(|name| match name {
+                "WAYEXPAND_SOCKET" => socket.map(Into::into),
+                "XDG_RUNTIME_DIR" => runtime.map(Into::into),
+                _ => None,
+            })
+        };
+        let default = Some(PathBuf::from("/run/user/1/wayexpand.sock"));
+        assert_eq!(resolve(None, Some("/run/user/1")), default);
+        assert_eq!(resolve(Some(""), Some("/run/user/1")), default);
+        assert_eq!(
+            resolve(Some("/run/user/1/custom.sock"), Some("/run/user/1")),
+            Some(PathBuf::from("/run/user/1/custom.sock"))
+        );
+        assert_eq!(resolve(Some(""), Some("")), None);
+        assert_eq!(resolve(None, None), None);
+    }
 
     #[test]
     fn focus_response_yields_a_target_only_for_exact_identity() {

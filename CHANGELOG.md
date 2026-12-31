@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: an IBus engine started with neither `WAYEXPAND_SOCKET` nor
+  `XDG_RUNTIME_DIR` had no pause state to follow and expanded through
+  `wayexpand pause`; it now stays paused and logs why. While this route's
+  engine runs without a usable status, a recorded pause is reported as
+  pending (`wayexpand health` no longer says ready). With nothing running,
+  `wayexpand resume` now records the resume, so an earlier pause does not
+  hold the next start paused; `pause` still records nothing then
+  (WX-1231G-07).
+- Fix: `wayexpand pause` could report success without waiting for a running
+  IBus engine that follows the same pause, when the two environments spelled
+  the route differently (for example an engine started with only
+  `XDG_RUNTIME_DIR` and a client given the default socket in
+  `WAYEXPAND_SOCKET`, or a trailing slash). Engines are now matched by the
+  pause state file and status directory they resolve to; an engine for
+  another socket in the same session is reported instead of being taken for
+  "no engine"; and an empty `WAYEXPAND_SOCKET` counts as unset in the daemon
+  and every client alike (WX-1230E-02). `wayexpand status` and `wayexpand
+  health` on the IBus route take the pause only from the one engine serving
+  the route, and say so when several engines run instead of reporting
+  "paused everywhere" from one of them (WX-1230E-10).
 - Fix: a broker request cut short right after its JSON body (the client's
   deadline passed before the terminator) could still be run by a broker
   from an earlier release, which runs a complete body at end of input,
