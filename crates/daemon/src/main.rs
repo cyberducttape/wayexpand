@@ -516,6 +516,12 @@ fn main() -> Result<()> {
     let (profile_assignments, profile_assignments_unavailable) =
         match wayexpand_core::ProfileAssignments::load_for_primary(&path) {
             Ok(assignments) => (assignments, false),
+            // Another library's profiles (WX-1231G-01): this library is
+            // served alone, its own snippets everywhere.
+            Err(error @ wayexpand_core::ProfileAssignmentsError::ForeignOwner { .. }) => {
+                warn!(error = %error.safe_summary(), "this library's profiles directory belongs to another library; serving this library without profiles");
+                (wayexpand_core::ProfileAssignments::default(), false)
+            }
             Err(error) => {
                 warn!(
                     error = %error.safe_summary(),

@@ -274,22 +274,23 @@ fn assignment_stamp(path: &Path) -> Result<AssignmentStamp, ProfileAssignmentsEr
 
 impl ProfileAssignments {
     /// Load the assignments of `primary`'s profiles directory, only if the
-    /// directory belongs to that library (WX-1231G-01). A directory whose
-    /// marker names another library is refused, so its profiles are never
-    /// served for this one; a legacy marker (a name only) or none is
-    /// accepted as before.
+    /// directory belongs to that library (WX-1231G-01, see
+    /// [`profile_ownership`]). Another library's directory is refused with
+    /// `ForeignOwner`, which callers serve as no assignments (the library's
+    /// own base snippets), never as that library's profiles.
     pub fn load_for_primary(primary: &Path) -> Result<Self, ProfileAssignmentsError> {
-        let root = profile_root(primary);
-        match read_profile_marker(&root.join(PROFILE_MARKER_FILE)) {
-            Ok(Some(ProfileMarker {
-                owner: Some(owner), ..
-            })) if canonical_primary(primary).as_deref() != Some(owner.as_str()) => {
-                return Err(ProfileAssignmentsError::ForeignOwner { owner });
+        match profile_ownership(primary) {
+            Ok(ProfileOwnership::Ours) => Self::load(&profile_assignments_path(primary)),
+            Ok(ProfileOwnership::Other(owner)) => {
+                Err(ProfileAssignmentsError::ForeignOwner { owner })
             }
-            Ok(_) => {}
-            Err(error) => return Err(ProfileAssignmentsError::Owner(error)),
+            // Fail closed: assignments that may be another library's are
+            // not served, and this library's own may not be either.
+            Ok(ProfileOwnership::Unattributed(other)) => Err(ProfileAssignmentsError::Owner(
+                format!("which library these profiles belong to is not recorded, and another library ({other}) is beside this one; run `wayexpand profile claim` with the library they belong to"),
+            )),
+            Err(error) => Err(ProfileAssignmentsError::Owner(error)),
         }
-        Self::load(&profile_assignments_path(primary))
     }
 
     /// Load a bounded, private mapping. A missing mapping is an empty mapping;
@@ -577,13 +578,16 @@ const PROFILE_MARKER_HEADER: &str = "wayexpand-profile-active 1";
 /// not a marker.
 pub const MAX_PROFILE_MARKER_BYTES: u64 = 8 * 1024;
 
-/// What a profiles directory's marker records (WX-1231G-01): the
-/// canonical primary library that owns the directory, and its active
-/// profile. The live library's ownership is never inferred from a name
-/// alone, so another library sharing the directory is refused.
+/// What a profiles directory's marker records (WX-1231G-01): the library
+/// that owns the directory, by its file name beside the directory, and its
+/// active profile. The profiles directory is always the configured
+/// library's directory plus `profiles/`, so libraries share one exactly
+/// when they sit in one directory under different names; the name (not
+/// the link target) is what tells them apart, and it survives a symlinked
+/// library being replaced or retargeted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileMarker {
-    /// The owner's canonical path; `None` for a legacy marker (a name
+    /// The owner's file name; `None` for a legacy marker (a profile name
     /// only, written by an older release), whose owner is unknown.
     pub owner: Option<String>,
     /// The active profile, unvalidated (the caller checks the name);
@@ -591,15 +595,19 @@ pub struct ProfileMarker {
     pub profile: Option<String>,
 }
 
+fn marker_field_ok(value: &str) -> bool {
+    !value.contains(['\n', '\r'])
+}
+
 impl ProfileMarker {
     /// The owner-bound form. Only one with an owner is ever written.
     pub fn encode(&self) -> Option<String> {
         let owner = self.owner.as_deref()?;
-        if owner.contains('\n') || owner.contains('\r') {
+        if owner.is_empty() || owner.contains('/') || !marker_field_ok(owner) {
             return None;
         }
         let profile = self.profile.as_deref().unwrap_or("");
-        if profile.contains('\n') || profile.contains('\r') {
+        if !marker_field_ok(profile) {
             return None;
         }
         Some(format!(
@@ -610,44 +618,110 @@ impl ProfileMarker {
     /// Exactly what `encode` writes, or a legacy name-only marker; any
     /// other shape is refused.
     pub fn decode(text: &str) -> Option<Self> {
-        let Some(rest) = text.strip_prefix(PROFILE_MARKER_HEADER) else {
+        if !text.starts_with(PROFILE_MARKER_HEADER) {
             // Legacy: the whole file is one profile name.
-            if text.is_empty() || text.contains(['\n', '\r']) {
+            if text.is_empty() || !marker_field_ok(text) {
                 return None;
             }
             return Some(Self {
                 owner: None,
                 profile: Some(text.to_owned()),
             });
-        };
-        let rest = rest.strip_prefix('\n')?;
-        let rest = rest.strip_suffix('\n')?;
+        }
+        let rest = text
+            .strip_prefix(PROFILE_MARKER_HEADER)?
+            .strip_prefix('\n')?
+            .strip_suffix('\n')?;
         let mut lines = rest.split('\n');
         let owner = lines.next()?.strip_prefix("owner=")?;
         let profile = lines.next()?.strip_prefix("profile=")?;
-        if lines.next().is_some()
-            || owner.is_empty()
-            || !owner.starts_with('/')
-            || owner.contains('\r')
-            || profile.contains('\r')
-        {
+        if lines.next().is_some() {
             return None;
         }
-        Some(Self {
+        let marker = Self {
             owner: Some(owner.to_owned()),
             profile: (!profile.is_empty()).then(|| profile.to_owned()),
-        })
+        };
+        // Exactly what `encode` writes.
+        (marker.encode().as_deref() == Some(text)).then_some(marker)
     }
 }
 
-/// The canonical path a marker binds a primary library to; `None` when it
-/// cannot be resolved or written on one line.
-pub fn canonical_primary(primary: &Path) -> Option<String> {
-    fs::canonicalize(primary)
-        .ok()?
+/// The name a marker binds a library to: its file name beside the
+/// profiles directory. `None` when it has none that can be recorded.
+pub fn profile_owner_name(primary: &Path) -> Option<String> {
+    primary
+        .file_name()?
         .to_str()
-        .filter(|path| !path.contains(['\n', '\r']))
+        .filter(|name| !name.is_empty() && marker_field_ok(name))
         .map(str::to_owned)
+}
+
+/// Whose a profiles directory is, as seen by `primary`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileOwnership {
+    /// `primary`'s: bound to its name, or unbound and taken by it.
+    Ours,
+    /// Bound to another library: the owner's file name.
+    Other(String),
+    /// Unbound (a legacy marker or none) with another snippet library
+    /// beside `primary`, named here: whose it is cannot be told.
+    Unattributed(String),
+}
+
+/// Whose `primary`'s profiles directory is (WX-1231G-01). A marker bound
+/// to a name decides. An unbound directory (a legacy name-only marker, or
+/// none yet) is `primary`'s only when no other file beside it looks like a
+/// snippet library; otherwise which library its profiles belong to cannot
+/// be told, and only an explicit `profile claim` binds it. The CLI and the
+/// running service use this one rule. Err: the marker cannot be read.
+pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
+    let marker = read_profile_marker(&profile_root(primary).join(PROFILE_MARKER_FILE))?;
+    let ours = profile_owner_name(primary);
+    match marker.and_then(|marker| marker.owner) {
+        Some(owner) if Some(&owner) == ours.as_ref() => Ok(ProfileOwnership::Ours),
+        Some(owner) => Ok(ProfileOwnership::Other(owner)),
+        None => Ok(match other_snippet_library_beside(primary) {
+            None => ProfileOwnership::Ours,
+            Some(other) => ProfileOwnership::Unattributed(other),
+        }),
+    }
+}
+
+/// The name of another file beside `primary` that looks like a snippet
+/// library (a `.toml` file with an `[[expansion]]` table), if any. The
+/// GUI's and broker's own settings files do not.
+pub fn other_snippet_library_beside(primary: &Path) -> Option<String> {
+    let directory = primary.parent()?;
+    let ours = primary.file_name()?;
+    fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        (entry.file_name() != ours
+            && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
+            && looks_like_snippet_library(&path))
+        .then(|| entry.file_name().to_string_lossy().into_owned())
+    })
+}
+
+/// Whether `path` is a regular file whose first MiB holds an
+/// `[[expansion]]` table header. Opened without blocking.
+fn looks_like_snippet_library(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    if file.take(1024 * 1024).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    text.lines()
+        .any(|line| line.trim_start().starts_with("[[expansion]]"))
 }
 
 /// Read a profiles directory's marker through one descriptor: opened
@@ -692,6 +766,33 @@ pub fn read_profile_marker(path: &Path) -> Result<Option<ProfileMarker>, String>
     ProfileMarker::decode(&text)
         .map(Some)
         .ok_or_else(|| "active profile state is malformed".to_owned())
+}
+
+/// Run `load` on a profile library only while it is a regular file of
+/// this user that nothing replaced during the read (WX-1230F-07). A
+/// legacy profile's first load migrates its snippet IDs by an atomic
+/// replacement, which changes its identity once; so a changed identity is
+/// read again, and a read whose identity holds is accepted (WX-1231G-05).
+/// A second change is refused as "changed while being read".
+pub fn load_profile_member<T, E>(
+    path: &Path,
+    mut load: impl FnMut() -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<crate::ConfigError>,
+{
+    for _ in 0..2 {
+        let before = profile_member_identity(path)?;
+        let loaded = load()?;
+        if profile_member_identity(path)? == before {
+            return Ok(loaded);
+        }
+    }
+    Err(crate::ConfigError::Read {
+        path: path.display().to_string(),
+        source: std::io::Error::other("profile library changed while being read"),
+    }
+    .into())
 }
 
 /// The private directory holding profiles beside a primary library.
@@ -1482,6 +1583,53 @@ mod tests {
         assert!(path.exists());
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// WX-1231G-05: a legacy profile (snippets without IDs) is migrated by
+    /// an atomic replacement at its first load, which changes its identity
+    /// once; the member load accepts the re-read, and still refuses a file
+    /// that keeps changing.
+    #[test]
+    fn a_legacy_profile_member_loads_despite_its_id_migration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::short_temp_dir().join(format!(
+            "wx-profile-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("work.toml");
+        std::fs::write(
+            &file,
+            "[[expansion]]\ntrigger = \";w\"\nreplacement = \"W\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = profile_member_identity(&file).unwrap();
+        let store = super::load_profile_member(&file, || crate::ConfigStore::load(&file))
+            .expect("a migrated legacy profile loads");
+        assert_ne!(profile_member_identity(&file).unwrap(), before, "migrated");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("id"));
+        assert!(!store.snapshot().config.expansion.is_empty());
+        // A file replaced at every read is refused.
+        let mut round = 0;
+        let error = super::load_profile_member(&file, || {
+            round += 1;
+            let next = dir.join(format!("next-{round}.toml"));
+            std::fs::write(&next, "").unwrap();
+            std::fs::rename(&next, &file).unwrap();
+            Ok::<(), crate::ConfigError>(())
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("changed while being read"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

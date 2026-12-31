@@ -243,7 +243,14 @@ impl Daemon {
     }
 
     pub(crate) fn reload_profile_assignments(&mut self) {
-        match wayexpand_core::ProfileAssignments::load_for_primary(&self.path) {
+        let loaded = match wayexpand_core::ProfileAssignments::load_for_primary(&self.path) {
+            // Another library's profiles (WX-1231G-01): none for this one.
+            Err(wayexpand_core::ProfileAssignmentsError::ForeignOwner { .. }) => {
+                Ok(wayexpand_core::ProfileAssignments::default())
+            }
+            other => other,
+        };
+        match loaded {
             Ok(assignments) => {
                 self.profile_assignments = assignments;
                 if self.profile_assignments_unavailable {

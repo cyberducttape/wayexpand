@@ -18,24 +18,33 @@ named `unsaved-<time>` (unless a profile already holds exactly the same
 content), so its only copy is never replaced.
 
 The profiles directory belongs to one library: the one whose profiles they are.
-`profiles/active` records that library's path along with the active profile.
-Another library beside it (`wayexpand --config other.toml profile ...`) never
-changes these profiles, their assignments or the active profile, and the
-running service never serves them for that library; `profile list` with it
-says whose they are. Keep each library in its own directory if you use more
-than one. A directory set up by an older release records only a profile name;
-it is taken as the directory's default library's (`expansions.toml`, or the
-only library file there) at the next profile change, and any other library
-must claim it.
+`profiles/active` records that library's file name (the name beside
+`profiles/`, not a link's target, so a symlinked library that an editor
+replaces keeps its profiles) along with the active profile. Another library
+beside it (`wayexpand --config other.toml profile ...`) never changes these
+profiles, their assignments or the active profile, and the running service
+serves that library alone, without profiles; `profile list` with it says
+whose they are. Keep each library in its own directory if you use more than
+one. A directory that records no owner (set up by an older release, which
+records only a profile name) is bound by the next profile change of a library
+alone in its directory. If another snippet library (a `.toml` file with
+`[[expansion]]` entries) is beside it, whose the profiles are cannot be told:
+profile changes are refused, the service pauses matching in assigned
+applications, and `profile claim` with the right library binds them once the
+other library is moved aside.
 
 `wayexpand profile claim` gives the profiles to the library it runs with, only
-when their owner is gone: after you move the library (the active profile is
-kept, and an interrupted switch is then settled from the library's content),
-or with `--no-active` after the old library was deleted (no profile is active,
-and an interrupted switch's record is dropped; nothing is written over a
-profile). An owner whose path cannot be checked (permissions, a stale mount)
-may still be there: restore access and use it, and add `--even-if-unreachable`
-only if it is gone for good. A live owner is never displaced.
+when no other library may own them: their owner's name is gone (you renamed
+or deleted that library), or no owner is recorded and no other snippet library
+is beside it. The active profile stays active only if the library holds
+exactly that profile's saved content; otherwise none is active, and the next
+switch saves the library as a profile first. An interrupted switch of a
+library that is gone is rebound and settled from the library's content, or
+dropped with `--no-active` (which also replaces an unreadable
+`profiles/active`); nothing is written over a profile. A record whose library
+cannot be checked (permissions, a stale mount) may still be that library's:
+restore access, and add `--even-if-unreachable` only if it is gone for good. A
+live owner is never displaced.
 
 `profile list` marks a profile `[valid]` only when `switch` would accept it:
 with the installation settings of the primary library and the snippet layers
