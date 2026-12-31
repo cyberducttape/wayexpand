@@ -1173,10 +1173,11 @@ fn recover_switch_command(
                 }
             }
             // A possible owner that is gone or no longer a regular file:
-            // the library may be its only copy. Naming it saves the library
-            // as that profile; no profile at all is refused, as it would
-            // give the library up. With an edited library the user knows
-            // whose it is and may name the present side instead.
+            // the library may be its only copy. Only naming it is accepted,
+            // and that saves the library as that profile, which replaces
+            // nothing. Marking the present side instead would let the next
+            // switch save the library over that profile's own, and no
+            // profile would give the library up.
             let missing: Vec<&String> = owners
                 .iter()
                 .flatten()
@@ -1187,19 +1188,12 @@ fn recover_switch_command(
                     validate_profile_name(name)?;
                     restore = Some(name);
                 }
-                Some(_) => {
-                    for name in &missing {
-                        eprintln!(
-                            "warning: profile {name} of the interrupted switch is missing; if the current library was really its content, save a copy now with `wayexpand profile create <new name>`"
-                        );
-                    }
-                }
-                None if !missing.is_empty() => bail!(
-                    "profile {} of the interrupted switch ({switch}) is missing or not a regular file, and the current library may be its only copy: run `wayexpand profile recover {}` to save the library as that profile. Nothing was changed",
+                _ if !missing.is_empty() => bail!(
+                    "profile {} of the interrupted switch ({switch}) is missing or not a regular file, and the current library may be its only copy, so it is never given up or saved over another profile: run `wayexpand profile recover {}` to save the library as that profile. If the edits were really another profile's, you can then copy that file over it. Nothing was changed",
                     missing[0],
                     missing[0]
                 ),
-                None => {}
+                _ => {}
             }
         }
         Ok(None) => {
@@ -1940,24 +1934,14 @@ mod profile_tests {
         run_profile(&config, &["recover", "home"]).unwrap();
         assert!(!root.join("work.toml").exists());
         private_write(&root.join("work.toml"), &snippet(";w"));
-        // Edited since, one possible owner gone: no profile is refused; the
-        // present side may be named (the user knows whose edits they are).
+        // Edited since, one possible owner gone: only it is accepted, saved
+        // from the library, and the other profile keeps its own library.
         interrupt_switch(&config, "work", "after-primary");
         private_write(&config, &snippet(";edited"));
         std::fs::remove_file(root.join("home.toml")).unwrap();
-        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
-        run_profile(&config, &["recover", "work"]).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("active")).unwrap(),
-            "work"
-        );
-        private_write(&root.join("home.toml"), &snippet(";h"));
-        // ... or the missing side, which is saved from the library while
-        // the other keeps its own.
-        interrupt_switch(&config, "home", "after-primary");
-        private_write(&config, &snippet(";edited-again"));
-        std::fs::remove_file(root.join("home.toml")).unwrap();
         let work_library = std::fs::read(root.join("work.toml")).unwrap();
+        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
+        assert!(run_profile(&config, &["recover", "work"]).is_err());
         run_profile(&config, &["recover", "home"]).unwrap();
         assert_eq!(std::fs::read(root.join("work.toml")).unwrap(), work_library);
         assert_eq!(
