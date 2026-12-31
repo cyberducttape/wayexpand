@@ -1192,13 +1192,6 @@ impl ExpansionEngine {
         self.form_replacement_guarantee
     }
 
-    /// Whether a form was opened and its asynchronous completion has not yet
-    /// been drained. Hosts use this to wait briefly for a refocused IBus
-    /// client to resend surrounding text before safely replacing the trigger.
-    pub fn form_is_active(&self) -> bool {
-        self.form_active
-    }
-
     fn form_target_verifiable(&self) -> bool {
         self.form_replacement_guarantee >= crate::ReplacementGuarantee::VerifiedSurroundingText
     }

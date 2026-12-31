@@ -269,6 +269,11 @@ pub struct IbusEngineAdapter {
     /// Set while processing a key when terminal preedit already decided
     /// what happens to `held`.
     held_settled: bool,
+    /// The client reported a noncollapsed selection when the text now held
+    /// started (or while it is held): an ordinary field then never gets a
+    /// replacement for it (WX-1230E-05). The surrounding model itself does
+    /// not survive the preedit updates, so this is remembered here.
+    held_over_selection: bool,
     /// The validated library this context's matcher was built from, when
     /// the service supplied one; identity decides whether a profile choice
     /// needs a rebuild.
@@ -521,6 +526,7 @@ impl IbusEngineAdapter {
             evdev_fallback_ready: None,
             held: String::new(),
             held_settled: false,
+            held_over_selection: false,
             served: None,
             active_profile: None,
             profile_generation: 0,
@@ -642,6 +648,8 @@ impl IbusEngineAdapter {
         } else {
             None
         };
+        // A selection reported while text is held still counts for it.
+        self.held_over_selection |= self.known_selection();
     }
 
     /// Text kept before the cursor: enough to confirm any match the engine
@@ -1047,11 +1055,24 @@ impl IbusEngineAdapter {
         ]
     }
 
+    fn known_selection(&self) -> bool {
+        self.surrounding
+            .as_ref()
+            .is_some_and(text::SurroundingText::is_selection)
+    }
+
     /// Whether a terminal-preedit replacement may be emitted: the part of
     /// the trigger already typed must be exactly the end of what is held
     /// (nothing reached the terminal), and the text must be plain.
     fn held_confirms(&self, delivered: &str, result: &ExpansionResult) -> bool {
         if !self.held.ends_with(delivered) {
+            return false;
+        }
+        // A known noncollapsed selection is excluded in ordinary fields
+        // (docs/BACKENDS.md, WX-1230E-05): committing the replacement would
+        // replace the selected text too, which the user did not ask for.
+        // The held trigger is committed unchanged instead.
+        if !self.is_terminal_field() && (self.held_over_selection || self.known_selection()) {
             return false;
         }
         // Only terminal preedit needs the explicit multiline-typing consent:
@@ -1146,15 +1167,17 @@ impl IbusEngineAdapter {
         self.key_output_in_flight
     }
 
-    /// A form completion can arrive as its dialog closes, before the client
-    /// has answered `RequireSurroundingText` for the restored input context.
-    /// Let the service completion pump retry briefly instead of consuming
-    /// the result and rejecting it against an empty surrounding-text model.
+    /// A form completion can arrive as its dialog closes: before this
+    /// context has regained focus (WX-1230E-06), or before the client has
+    /// answered `RequireSurroundingText` for the restored context. Let the
+    /// service completion pump retry briefly instead of consuming the
+    /// result and rejecting it against an unfocused context or an empty
+    /// surrounding-text model. The engine's own checks (origin window,
+    /// pause, policy) still decide once the context is back.
     pub(crate) fn form_waiting_for_surrounding_text(&self) -> bool {
-        self.engine.form_is_active()
-            && self.enabled
+        self.engine.is_form_open()
             && self.capability_block.is_none()
-            && self.surrounding.is_none()
+            && (!self.enabled || self.surrounding.is_none())
     }
 
     pub fn output_failed_after(&mut self, duration_us: Option<u64>) {
@@ -1238,6 +1261,9 @@ impl IbusEngineAdapter {
                 && !self.engine.is_sensitive_focus()
                 && !self.engine.is_user_paused();
             self.note(|telemetry, field| telemetry.key(field, captured));
+        }
+        if self.held.is_empty() {
+            self.held_over_selection = self.known_selection();
         }
         let result = self.process_key_event_inner(keyval, keycode, state);
         if state & IBUS_RELEASE_MASK == 0 {
@@ -3769,13 +3795,23 @@ replacement = "Thanks for reaching out."
     }
 
     #[test]
-    fn contextless_preedit_replaces_a_selected_range_without_surrounding_deletion() {
+    fn contextless_preedit_refuses_a_known_selection() {
+        // WX-1230E-05: a known noncollapsed selection is excluded; the
+        // trigger is committed exactly as typed, never the replacement.
+        for (cursor, anchor) in [(13, 0), (0, 13)] {
+            let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+            adapter.set_surrounding_text("selected text", cursor, anchor);
+            let mut client = Terminal::default();
+            client.type_text(&mut adapter, ";chat");
+            assert_eq!(client.sent, ";chat");
+            assert!(client.preedit.is_empty());
+        }
+        // A collapsed cursor still expands.
         let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
-        adapter.set_surrounding_text("selected text", 13, 0);
+        adapter.set_surrounding_text("text", 4, 4);
         let mut client = Terminal::default();
         client.type_text(&mut adapter, ";chat");
         assert_eq!(client.sent, "Thanks for reaching out.");
-        assert!(client.preedit.is_empty());
     }
 
     #[test]

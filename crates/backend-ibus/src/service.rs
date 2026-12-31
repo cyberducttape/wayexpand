@@ -1011,19 +1011,24 @@ fn run_completion_pump(
             let form_wait_expired = deferred_since
                 .get(&path)
                 .is_some_and(|started| started.elapsed() >= FORM_SURROUNDING_WAIT);
-            if dispatch_completion_after_form_wait(
+            match dispatch_completion_after_form_wait(
                 &path,
                 &instances,
                 &connection,
                 !form_wait_expired,
-            ) == CompletionDispatch::Deferred
-            {
-                deferred_since
-                    .entry(path.clone())
-                    .or_insert_with(Instant::now);
-                deferred.push(path);
-            } else {
-                deferred_since.remove(&path);
+            ) {
+                CompletionDispatch::AwaitingFormContext => {
+                    deferred_since
+                        .entry(path.clone())
+                        .or_insert_with(Instant::now);
+                    deferred.push(path);
+                }
+                // A busy slot, a profile publication or a key's output in
+                // flight never uses up a form's wait (WX-1230E-06).
+                CompletionDispatch::Deferred => deferred.push(path),
+                CompletionDispatch::Done => {
+                    deferred_since.remove(&path);
+                }
             }
         }
         // Maintenance runs on its own cadence after any queued completion
@@ -1042,6 +1047,9 @@ fn run_completion_pump(
 enum CompletionDispatch {
     Done,
     Deferred,
+    /// Deferred because a form result waits for its context to return
+    /// with fresh surrounding text; only this starts the form wait.
+    AwaitingFormContext,
 }
 
 #[cfg(test)]
@@ -1105,7 +1113,7 @@ fn dispatch_completion_after_form_wait(
     // trigger check below remains authoritative. If text never arrives, the
     // timeout path drains and safely refuses the result.
     if defer_form_without_surrounding && adapter.form_waiting_for_surrounding_text() {
-        return CompletionDispatch::Deferred;
+        return CompletionDispatch::AwaitingFormContext;
     }
     // The authorization point (WX-1230-04): a pause that changed after
     // `apply` makes the engine refuse these results here; one changed
@@ -3447,6 +3455,20 @@ replacement = "signature"
     #[cfg(unix)]
     #[test]
     fn form_completion_pump_delivers_after_the_origin_context_refocuses() {
+        form_completion_pump_delivers_after_refocus(false);
+    }
+
+    /// WX-1230E-06: the helper can return while the original context is
+    /// still unfocused; the result must wait for FocusIn and fresh text,
+    /// not be drained (and refused) against the unfocused context.
+    #[cfg(unix)]
+    #[test]
+    fn form_completion_pump_waits_when_the_form_returns_before_focus_in() {
+        form_completion_pump_delivers_after_refocus(true);
+    }
+
+    #[cfg(unix)]
+    fn form_completion_pump_delivers_after_refocus(return_before_focus_in: bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let _env_lock = crate::FORM_HELPER_ENV_LOCK.lock().unwrap();
@@ -3507,8 +3529,18 @@ replacement = "signature"
         // Hold the helper open while its IBus context loses and regains focus.
         // This exercises the real completion pump, not just adapter polling.
         harness.call("FocusOut", &());
-        harness.focus_text_field();
-        std::fs::write(&release, "ready").unwrap();
+        if return_before_focus_in {
+            std::fs::write(&release, "ready").unwrap();
+            let unfocused = harness.commits(Duration::from_millis(150));
+            assert!(
+                !unfocused.iter().any(|text| text == "Incident node-a"),
+                "nothing may be emitted while the origin is unfocused: {unfocused:?}"
+            );
+            harness.focus_text_field();
+        } else {
+            harness.focus_text_field();
+            std::fs::write(&release, "ready").unwrap();
+        }
 
         // Some clients answer RequireSurroundingText after the form helper
         // exits, not as part of FocusIn. The completion must stay queued until
