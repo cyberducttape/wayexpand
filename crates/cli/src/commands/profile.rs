@@ -921,27 +921,37 @@ fn recorded_library(journal: &SwitchJournal) -> RecordedLibrary {
     }
 }
 
-/// Whether the library a record names is not at its recorded path, so no
-/// command for it can settle the record. It may be gone for good or only
-/// for a moment (an unmounted drive, an editor between unlink and create,
-/// lost permissions), so this never settles anything by itself: it only
-/// lets the user's explicit choices apply, and the refusal name them.
+/// Whether the library a record names is missing from its recorded path
+/// (or that path now leads elsewhere). It may be gone for good or only
+/// for a moment (an unmounted drive, an editor between unlink and
+/// create), so this never settles anything by itself: it only lets the
+/// user's explicit choices apply. A library that cannot be checked is not
+/// missing: it may still be there, and dropping its record would lose the
+/// protection the record gives it.
 fn journal_library_missing(journal: &SwitchJournal) -> bool {
+    matches!(recorded_library(journal), RecordedLibrary::Missing)
+}
+
+/// Whether no command can settle the record by itself: its library is
+/// missing or cannot be checked.
+fn journal_library_elsewhere(journal: &SwitchJournal) -> bool {
     !matches!(recorded_library(journal), RecordedLibrary::AtPath)
 }
 
 /// The refusal for a record whose library is not at its recorded path:
 /// only the user can say whether this library is that one, moved, or that
 /// one is gone for good.
-fn missing_library_refusal(journal: &SwitchJournal) -> anyhow::Error {
-    let state = match recorded_library(journal) {
-        RecordedLibrary::Unreachable(error) => format!(
-            "that path cannot be checked right now ({error}). Restore access to it (permissions, a mount) and run the command again"
-        ),
-        _ => "that path is missing or now leads elsewhere. If it is only unavailable for now (an unmounted drive), run the command again once it is back".to_owned(),
-    };
+fn missing_library_refusal(journal: &SwitchJournal, root: &Path) -> anyhow::Error {
+    if let RecordedLibrary::Unreachable(error) = recorded_library(journal) {
+        // It may still be there: no choice here may drop its record.
+        return config_error(format!(
+            "an interrupted profile switch of the library {} is pending in this profiles directory, and that path cannot be checked right now ({error}); the library may still be there. Restore access to it (permissions, a mount) and run the command again. Only if it is gone for good and cannot be restored, remove {} by hand. Nothing was changed",
+            journal.primary,
+            root.join(SWITCH_JOURNAL_FILE).display()
+        ));
+    }
     config_error(format!(
-        "an interrupted profile switch of the library {} is pending in this profiles directory, and {state}. If this library is that one, moved, run `wayexpand profile recover <name> --adopt-moved-record` with this library; if that library is gone for good, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
+        "an interrupted profile switch of the library {} is pending in this profiles directory, and that path is missing or now leads elsewhere. If it is only unavailable for now (an unmounted drive), run the command again once it is back. If this library is that one, moved, run `wayexpand profile recover <name> --adopt-moved-record` with this library; if that library is gone for good, run `wayexpand profile recover <name> --discard-unreadable-record` (or `--no-active`). Nothing was changed",
         journal.primary
     ))
 }
@@ -1148,8 +1158,8 @@ fn settle_interrupted_switch(
         return Ok(None);
     };
     if !journal_is_for(&journal, config_path) {
-        if journal_library_missing(&journal) {
-            return Err(missing_library_refusal(&journal));
+        if journal_library_elsewhere(&journal) {
+            return Err(missing_library_refusal(&journal, root));
         }
         bail!(
             "an interrupted profile switch of another library ({}) is pending in this profiles directory; run the profile command with that library to settle it first. Nothing was changed",
@@ -1273,8 +1283,8 @@ fn recover_switch_command(
                 )));
             }
             if !adopted && !journal_is_for(&journal, config_path) {
-                if journal_library_missing(&journal) {
-                    return Err(missing_library_refusal(&journal));
+                if journal_library_elsewhere(&journal) {
+                    return Err(missing_library_refusal(&journal, root));
                 }
                 bail!(
                     "the pending profile switch belongs to another library ({}); run `wayexpand profile recover` with that library. Nothing was changed",
@@ -2099,8 +2109,8 @@ mod profile_tests {
         std::fs::remove_dir_all(dir).unwrap();
 
         // Unreachable: a path that cannot be resolved (here a link loop)
-        // leaves the library unknown; the refusal says so and the explicit
-        // choices still apply.
+        // may still hold the library; the refusal says so, and no choice
+        // drops its record.
         let (dir, config) = two_profiles();
         let root = dir.join("profiles");
         let other = dir.join("other.toml");
@@ -2111,9 +2121,16 @@ mod profile_tests {
         let error = run_profile(&config, &["switch", "work"]).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("cannot be checked right now"), "{text}");
-        assert!(text.contains("--discard-unreadable-record"), "{text}");
-        run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap();
-        assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        assert!(text.contains(SWITCH_JOURNAL_FILE), "{text}");
+        // It may still be there: neither choice drops its record.
+        let error =
+            run_profile(&config, &["recover", "home", "--discard-unreadable-record"]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be checked right now"),
+            "{error:#}"
+        );
+        assert!(run_profile(&config, &["recover", "home", "--adopt-moved-record"]).is_err());
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
 
         // Deleted: an unrelated library settles nothing by itself;
