@@ -151,6 +151,13 @@ pub(super) fn read_bounded_line<R: BufRead>(
 #[doc(hidden)]
 pub fn decode_request_frame<R: BufRead>(reader: &mut R) -> Result<ActionRequest, IpcError> {
     let line = read_bounded_line(reader, MAX_MESSAGE_BYTES)?;
+    // A request counts only once its terminator arrives. A client that
+    // gives up mid-send (a deadline) closes after a complete JSON body but
+    // before the newline; running that request would perform an action the
+    // client has already reported as failed (WX-1230F-08).
+    if !line.ends_with('\n') {
+        return Err(IpcError::InvalidFormat);
+    }
     let request: ActionRequest = serde_json::from_str(line.trim()).map_err(IpcError::Json)?;
     if request.action_id.is_empty() || request.action_id.len() > MAX_ACTION_ID_BYTES {
         return Err(IpcError::InvalidFormat);

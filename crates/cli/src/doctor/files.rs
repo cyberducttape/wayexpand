@@ -135,12 +135,7 @@ pub(crate) fn print_config_parent_diagnostics(path: &Path) {
 }
 
 pub(crate) fn print_control_socket_diagnostics() -> bool {
-    let Some(path) = std::env::var_os("WAYEXPAND_SOCKET")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
-        })
-    else {
+    let Some(path) = wayexpand_core::daemon_socket_path_from(|name| std::env::var_os(name)) else {
         println!("Control socket: disabled (XDG_RUNTIME_DIR unavailable)");
         return true;
     };

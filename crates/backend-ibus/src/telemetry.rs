@@ -49,6 +49,13 @@ pub enum IbusRefusal {
     SurroundingTextMismatch,
     /// Organization policy or the compatibility setting refused the edit.
     Policy,
+    /// The replacement has line breaks or tabs and
+    /// `terminal_paste_allow_multiline_typing` is off (WX-1230F-10).
+    MultilineConsent,
+    /// IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`)
+    /// cannot apply this kind of snippet: command output and form values
+    /// arrive after the key.
+    PreeditUnsupported,
 }
 
 /// Counters for one refusal reason each, so the JSON stays flat.
@@ -59,6 +66,10 @@ pub struct IbusRefusalCounts {
     pub surrounding_text_empty: u64,
     pub surrounding_text_mismatch: u64,
     pub policy: u64,
+    #[serde(default)]
+    pub multiline_consent: u64,
+    #[serde(default)]
+    pub preedit_unsupported: u64,
 }
 
 impl IbusRefusalCounts {
@@ -69,6 +80,8 @@ impl IbusRefusalCounts {
             IbusRefusal::SurroundingTextEmpty => &mut self.surrounding_text_empty,
             IbusRefusal::SurroundingTextMismatch => &mut self.surrounding_text_mismatch,
             IbusRefusal::Policy => &mut self.policy,
+            IbusRefusal::MultilineConsent => &mut self.multiline_consent,
+            IbusRefusal::PreeditUnsupported => &mut self.preedit_unsupported,
         };
         *counter = counter.saturating_add(1);
     }
@@ -79,6 +92,8 @@ impl IbusRefusalCounts {
             .saturating_add(self.surrounding_text_empty)
             .saturating_add(self.surrounding_text_mismatch)
             .saturating_add(self.policy)
+            .saturating_add(self.multiline_consent)
+            .saturating_add(self.preedit_unsupported)
     }
 }
 
@@ -108,6 +123,11 @@ pub struct IbusFieldActivity {
     /// already be on.
     #[serde(default)]
     pub terminal_preedit_active: Option<bool>,
+    /// Whether the configured normal-field preedit fallback was active for
+    /// this field. This records the decision only; it never records text or
+    /// application identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preedit_without_surrounding_active: Option<bool>,
     pub surrounding_capability: bool,
     pub surrounding_reports: u64,
     pub surrounding_nonempty: bool,
@@ -684,6 +704,20 @@ impl IbusTelemetry {
         });
     }
 
+    /// Record whether normal-field preedit was actually enabled for the
+    /// current field, separate from the persisted setting value.
+    pub fn preedit_without_surrounding(&self, field: Option<u64>, active: bool) {
+        self.update_field(field, |field| {
+            let active = Some(active);
+            if field.preedit_without_surrounding_active != active {
+                field.latest_match = IbusLatestMatch::Unknown;
+                field.latest_match_cleared = true;
+                field.last_refusal = None;
+            }
+            field.preedit_without_surrounding_active = active;
+        });
+    }
+
     pub fn surrounding_text(&self, field: Option<u64>, nonempty: bool) {
         self.update_field(field, |field| {
             field.surrounding_reports = field.surrounding_reports.saturating_add(1);
@@ -921,6 +955,11 @@ pub enum IbusFieldVerdict {
     Mismatch,
     /// A trigger matched but policy or the compatibility setting refused.
     Policy,
+    /// A multiline replacement waits for the explicit multiline consent.
+    MultilineConsent,
+    /// The snippet is a kind IBus preedit cannot apply (a command or a
+    /// form).
+    PreeditUnsupported,
     /// The engine saw no keys in this field.
     Idle,
     /// Every key went to the app-scoped evdev route, which owns this app.
@@ -1041,6 +1080,8 @@ impl IbusFieldVerdict {
         };
         match latest_refusal {
             Some(IbusRefusal::Policy) => return Self::Policy,
+            Some(IbusRefusal::MultilineConsent) => return Self::MultilineConsent,
+            Some(IbusRefusal::PreeditUnsupported) => return Self::PreeditUnsupported,
             Some(IbusRefusal::SurroundingTextMismatch) if field.surrounding_nonempty => {
                 return Self::Mismatch
             }
@@ -1068,6 +1109,8 @@ impl IbusFieldVerdict {
             Self::NoSurroundingText => "no-surrounding-text",
             Self::Mismatch => "text-mismatch",
             Self::Policy => "refused-by-policy",
+            Self::MultilineConsent => "multiline-consent-required",
+            Self::PreeditUnsupported => "snippet-unsupported-in-preedit",
             Self::Idle => "idle",
             Self::EvdevRoute => "handled-by-evdev-route",
         }
@@ -1089,6 +1132,12 @@ impl IbusFieldVerdict {
             }
             Self::Policy => {
                 "organization policy, compatibility consent, or `ibus_commit_max_chars` refused the replacement; see `wayexpand doctor --security`"
+            }
+            Self::MultilineConsent => {
+                "the replacement contains line breaks or tabs, which IBus preedit commits only with `terminal_paste_allow_multiline_typing = true` (a newline in a terminal can run a command; in this mode a terminal that is not in `terminal_apps` cannot be told from an ordinary field)"
+            }
+            Self::PreeditUnsupported => {
+                "IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`) cannot apply this snippet: command-backed snippets and forms finish after the key. Use a plain-text snippet here, or Quick Picker (regex triggers do not match in preedit at all)"
             }
             Self::Idle => "no keys were seen in this field",
             Self::EvdevRoute => "this app is assigned to the app-scoped evdev route (settings.terminal_apps or raw_capture_apps), which expands here instead of IBus",

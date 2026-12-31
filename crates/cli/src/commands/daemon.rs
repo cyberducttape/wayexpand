@@ -78,10 +78,21 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
 /// pause both recorded and applied, or (with no live engine status) what
 /// this service holds. `None` when nothing is paused or pending.
 pub(crate) fn companion_pause_line(
-    agreement: Option<wayexpand_backend_ibus::pause::PauseAgreement>,
+    engine: &wayexpand_backend_ibus::pause::RouteEnginePause,
     service_paused: bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     use wayexpand_backend_ibus::pause::PauseAgreement as A;
+    use wayexpand_backend_ibus::pause::RouteEnginePause as E;
+    let agreement = match engine {
+        E::Engine(agreement) => Some(*agreement),
+        E::NoStatus => None,
+        // Never "paused everywhere" on one engine's word (WX-1230E-10).
+        E::Ambiguous(reason) => {
+            return Some(format!(
+                "  Engines: more than one WayExpand IBus engine may be expanding, so a pause cannot be confirmed for all of them: {reason}.\n"
+            ))
+        }
+    };
     Some(match agreement {
         Some(A::Running) => return None,
         Some(A::Paused) => "  Paused: expansion is paused everywhere. `wayexpand resume` resumes.\n",
@@ -91,7 +102,7 @@ pub(crate) fn companion_pause_line(
         Some(A::Unsupported) => "  Pause: this IBus engine predates the shared pause; `wayexpand ibus restart` loads the installed one.\n",
         None if service_paused => "  Paused: expansion is paused; the IBus engine reports no status yet, so `wayexpand ibus status` shows whether it applied the pause. `wayexpand resume` resumes.\n",
         None => return None,
-    })
+    }.to_owned())
 }
 
 /// A few lines a person can read: is it running, is it expanding (and if
@@ -107,16 +118,10 @@ pub(crate) fn human_status(status: &serde_json::Value) -> String {
         out.push_str("  This service: Quick Picker and hotkey output.\n");
         // The engine, not this service, matches: state the pause it is
         // actually under, recorded and applied together (WX-1230B-08).
-        let engine =
-            wayexpand_backend_ibus::telemetry::read_status().filter(|reading| reading.live);
-        let agreement = engine.as_ref().map(|reading| {
-            wayexpand_backend_ibus::pause::current_pause_agreement(
-                reading.status.expansion_paused,
-                reading.status.expansion_pause_operation.as_deref(),
-            )
-        });
-        if let Some(line) = companion_pause_line(agreement, flag("paused") == Some(true)) {
-            out.push_str(line);
+        // Only the one engine serving this route speaks for it (WX-1230E-10).
+        let engine = wayexpand_backend_ibus::pause::route_engine_pause();
+        if let Some(line) = companion_pause_line(&engine, flag("paused") == Some(true)) {
+            out.push_str(&line);
         }
     } else {
         out.push_str(&format!(

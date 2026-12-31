@@ -697,6 +697,14 @@ fn recent_field_guidance(field: &IbusFieldActivity) -> Option<InputMethodGuidanc
             "replacement_blocked_by_policy",
             "Policy blocked replacement in the most recently observed IBus field.",
         )),
+        IbusFieldVerdict::PreeditUnsupported => Some((
+            "snippet_unsupported_in_preedit",
+            "The matched snippet runs a command or opens a form, which IBus preedit (terminal preedit or `ibus_preedit_without_surrounding`) cannot apply in the most recently observed field.",
+        )),
+        IbusFieldVerdict::MultilineConsent => Some((
+            "multiline_consent_required",
+            "The matched snippet has line breaks or tabs, and multiline typing through IBus preedit is not allowed (`terminal_paste_allow_multiline_typing`).",
+        )),
         IbusFieldVerdict::NoContentType | IbusFieldVerdict::Idle => Some((
             "field_input_not_observed",
             "The most recently observed IBus field has not supplied enough normal-field input to diagnose expansion.",
@@ -1596,6 +1604,12 @@ fn ibus_field_action(
         V::Policy => {
             "Run `wayexpand policy check --json` and `wayexpand doctor --security`; ask the policy administrator before changing a restriction."
         }
+        V::PreeditUnsupported => {
+            "Use a literal trigger with a plain-text replacement in this field, or Quick Picker (`wayexpand-gui --picker --copy-only`); command and form snippets work only where the client reports its surrounding text, and regex triggers do not match in preedit."
+        }
+        V::MultilineConsent => {
+            "Set `terminal_paste_allow_multiline_typing = true` only if a newline may be typed into every field this mode serves, terminals included (add them to `terminal_apps`); otherwise keep the snippet on one line."
+        }
         V::Idle => {
             "Focus this field, run `wayexpand ibus watch --seconds 30`, and type harmless text to check input delivery."
         }
@@ -1700,6 +1714,8 @@ fn input_method_stage_status(
             | "output_submitted_unverified"
             | "surrounding_text_mismatch"
             | "replacement_blocked_by_policy"
+            | "multiline_consent_required"
+            | "snippet_unsupported_in_preedit"
             | "replacement_not_allowed"
             | "replacement_consent_unknown"
             | "field_input_not_observed"
