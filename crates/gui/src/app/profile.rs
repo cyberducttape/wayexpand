@@ -124,16 +124,19 @@ impl GuiApp {
                 self.active_profile = Some(name.clone());
                 self.profile_error = None;
                 self.profile_notice = notices.clone();
-                self.perform_reload();
-                // After the reload request, so its "reload running" does not
-                // replace the result; the notice above outlasts later ones.
-                // A reload that could not be requested (an error or a full
-                // queue) stays visible: the switch worked, the reload did
-                // not start.
                 let result = match &notices {
                     Some(notices) => Status::warning(format!("Active profile: {name}. {notices}")),
                     None => Status::success(format!("Active profile: {name}")),
                 };
+                // Only a status this reload request sets is its outcome; an
+                // older one (or a reload already pending, which leaves the
+                // status alone) never is.
+                self.status = Status::info(String::new());
+                self.perform_reload();
+                // The result replaces "reload running"; the notice above
+                // outlasts later statuses. A reload that could not be
+                // requested (an error or a full queue) stays visible: the
+                // switch worked, the reload did not start.
                 self.status = if self.status.is_error() {
                     Status::error(format!("{}. {}", result.text(), self.status.text()))
                 } else if self.status.is_warning() {
@@ -283,6 +286,20 @@ mod tests {
         app.profile_receiver = None;
         assert!(app.status.is_error(), "{}", app.status.text());
         assert!(app.status.text().starts_with("Active profile: work. "));
+        // An older status, with a reload already pending, is never taken
+        // for this switch's reload outcome.
+        app.status = crate::Status::error("an earlier save failed".to_owned());
+        app.pending_reload_revision = Some(app.config_revision.clone());
+        app.finish_profile_operation(
+            ProfileOperation::Switch("home".into()),
+            Ok(ProfileOutput {
+                stdout: String::new(),
+                notices: Vec::new(),
+            }),
+        );
+        app.profile_receiver = None;
+        assert!(app.status.is_success(), "{}", app.status.text());
+        assert_eq!(app.status.text(), "Active profile: home");
         let _ = std::fs::remove_file(path);
     }
 
