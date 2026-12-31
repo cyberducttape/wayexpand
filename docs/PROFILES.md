@@ -33,7 +33,8 @@ it is already the new one the switch is finished. If the library was edited
 after the interruption, which profile those edits belong to cannot be told;
 nothing is written until you say so with `wayexpand profile recover <name>`
 (one of the two profiles of that switch, or `--no-active` for no profile),
-which changes only the marker. An activation that reports an error is treated
+which changes only the marker. While the library still holds one side's
+content unchanged, `recover` accepts only that profile. An activation that reports an error is treated
 the same way unless the library is verifiably the old one. The record names
 the library it belongs to: with several libraries in one directory, only a
 command for that library settles it. An unreadable record is discarded only

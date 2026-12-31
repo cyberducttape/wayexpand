@@ -1225,7 +1225,19 @@ fn recover_switch_command(
                     journal.primary
                 );
             }
-            Some(vec![journal.from, Some(journal.to)])
+            // The library on disk tells which side it is when it still
+            // holds exactly one side's content: naming the other would mark
+            // this library as that profile's, and the next switch would
+            // save it over that profile. Only a library edited since (it
+            // matches neither) leaves the choice to the user.
+            let digest = primary_digest(config_path);
+            let is_before = digest.as_deref() == Some(journal.before.as_str());
+            let is_after = digest.as_deref() == Some(journal.after.as_str());
+            Some(match (is_before, is_after) {
+                (true, false) => vec![journal.from],
+                (false, true) => vec![Some(journal.to)],
+                _ => vec![journal.from, Some(journal.to)],
+            })
         }
         Ok(None) => {
             println!("no interrupted profile switch to recover");
@@ -1251,11 +1263,21 @@ fn recover_switch_command(
             .iter()
             .any(|candidate| candidate.as_deref() == chosen)
         {
-            bail!(
-                "the interrupted switch was between {} and {}; name one of them (`--no-active` for no profile)",
-                candidates[0].as_deref().unwrap_or("--no-active"),
-                candidates[1].as_deref().unwrap_or("--no-active")
-            );
+            let shown = |candidate: &Option<String>| {
+                candidate.as_deref().unwrap_or("--no-active").to_owned()
+            };
+            match candidates.as_slice() {
+                [only] => bail!(
+                    "the current library still holds the content of {} unchanged, so it belongs to that one: run `wayexpand profile recover {}`. Nothing was changed",
+                    shown(only),
+                    shown(only)
+                ),
+                _ => bail!(
+                    "the interrupted switch was between {} and {}; name one of them (`--no-active` for no profile)",
+                    shown(&candidates[0]),
+                    shown(&candidates[1])
+                ),
+            }
         }
     }
     set_profile_marker(active_path, chosen)?;
@@ -2004,6 +2026,24 @@ mod profile_tests {
         assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
         run_profile(&config, &["recover", "home"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // An unedited library names its own side: after the primary was
+        // replaced it is work's, before it, home's.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        interrupt_switch(&config, "work", "after-primary");
+        let error = run_profile(&config, &["recover", "home"]).unwrap_err();
+        assert!(format!("{error:#}").contains("recover work"), "{error:#}");
+        assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        run_profile(&config, &["recover", "work"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("active")).unwrap(),
+            "work"
+        );
+        interrupt_switch(&config, "home", "after-journal");
+        assert!(run_profile(&config, &["recover", "home"]).is_err());
+        run_profile(&config, &["recover", "work"]).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
 
         // A profile called `none` is an ordinary profile.
