@@ -100,6 +100,43 @@ pub(super) fn run_command_with_parameters(
     run_command_with_parameters_and_generation(command, parameters, shutdown, None, None)
 }
 
+/// The authorization a snippet form was opened under (WX-1230E-01).
+pub(super) struct FormAuthorization<'a> {
+    pub(super) current: &'a AtomicU64,
+    pub(super) expected: u64,
+    pub(super) gate: &'a std::sync::Mutex<()>,
+}
+
+/// Run a snippet form's action only while the form's authorization stands.
+/// The check is linearized with the irreversible start: the process spawn,
+/// or sending the broker request. A pause applied after that point cannot
+/// undo the action; its output is still refused by the engine. A direct
+/// command is also stopped if the authorization is revoked while it runs.
+pub(super) fn run_form_command(
+    command: &CommandConfig,
+    parameters: &std::collections::HashMap<String, String>,
+    shutdown: &AtomicBool,
+    authorization: FormAuthorization<'_>,
+) -> Result<String, CommandError> {
+    if let Some(action_id) = &command.action {
+        return run_broker_action(
+            action_id,
+            command,
+            parameters,
+            Some(shutdown),
+            true,
+            Some(&authorization),
+        );
+    }
+    run_command_with_parameters_and_generation(
+        command,
+        parameters,
+        Some(shutdown),
+        Some((authorization.current, authorization.expected)),
+        Some(authorization.gate),
+    )
+}
+
 /// Execute an expansion command only while both the daemon runtime and the
 /// input context that requested it remain current. The result is still
 /// postflight-checked by the engine; this additional check stops a long-running
@@ -135,7 +172,7 @@ fn run_command_with_parameters_and_generation(
     command_start_gate: Option<&std::sync::Mutex<()>>,
 ) -> Result<String, CommandError> {
     if let Some(action_id) = &command.action {
-        return run_broker_action(action_id, command, parameters, shutdown, true);
+        return run_broker_action(action_id, command, parameters, shutdown, true, None);
     }
     if !parameters.is_empty() {
         return Err(CommandError::PolicyBlocked);
@@ -237,6 +274,7 @@ pub(super) fn run_broker_hotkey(
         &std::collections::HashMap::new(),
         shutdown,
         false,
+        None,
     )
     .map(|_| ())
 }
@@ -247,9 +285,15 @@ fn run_broker_action(
     parameters: &std::collections::HashMap<String, String>,
     shutdown: Option<&AtomicBool>,
     capture_stdout: bool,
+    authorization: Option<&FormAuthorization<'_>>,
 ) -> Result<String, CommandError> {
     let deadline = Instant::now() + Duration::from_millis(command.timeout_ms);
-    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    let revoked = || {
+        authorization.is_some_and(|authorization| {
+            authorization.current.load(Ordering::Acquire) != authorization.expected
+        })
+    };
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) || revoked() {
         return Err(CommandError::StaleInput);
     }
     let socket = std::env::var_os("WAYEXPAND_ACTION_BROKER_SOCKET")
@@ -297,7 +341,17 @@ fn run_broker_action(
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
-    let sent = client.send_request(&request);
+    let sent = {
+        let _admission = authorization
+            .map(|authorization| authorization.gate.lock().unwrap_or_else(|p| p.into_inner()));
+        if revoked() || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            for value in request.parameters.values_mut() {
+                value.zeroize();
+            }
+            return Err(CommandError::StaleInput);
+        }
+        client.send_request(&request)
+    };
     // Parameters are form values the user typed; wipe this copy too.
     for value in request.parameters.values_mut() {
         value.zeroize();

@@ -272,6 +272,13 @@ pub struct ExpansionEngine {
     /// input transition is applied, or observes the new generation and is
     /// refused; it cannot pass the generation check and spawn across it.
     command_start_gate: Arc<Mutex<()>>,
+    /// Authorization epoch for snippet forms, separate from the input
+    /// generation (WX-1230E-01). A form survives the focus excursion to its
+    /// own window, so it cannot follow the input generation; a pause revokes
+    /// it instead. A form job remembers the epoch it was opened under and is
+    /// refused, before starting its action and before any output, once the
+    /// epoch moved on. Resuming never makes an older form valid again.
+    form_authorization: Arc<AtomicU64>,
     async_commands: Option<AsyncCommandRuntime>,
     /// Called by expansion workers after each completion is queued, so a host
     /// without its own event loop can drain results on wakeup instead of
@@ -515,6 +522,7 @@ impl ExpansionEngine {
             input_generation: 0,
             shared_input_generation: Arc::new(AtomicU64::new(0)),
             command_start_gate: Arc::new(Mutex::new(())),
+            form_authorization: Arc::new(AtomicU64::new(0)),
             async_commands: None,
             completion_notifier: Arc::new(RwLock::new(None)),
             expansion_metrics: Arc::new(CommandMetricsState::new()),
@@ -790,6 +798,7 @@ impl ExpansionEngine {
         let Some(runtime) = AsyncCommandRuntime::start(
             Arc::clone(&self.shared_input_generation),
             Arc::clone(&self.command_start_gate),
+            Arc::clone(&self.form_authorization),
             Arc::clone(&self.completion_notifier),
             Arc::clone(&self.expansion_metrics),
             Arc::clone(&self.hotkey_metrics),
@@ -853,7 +862,9 @@ impl ExpansionEngine {
                 let exceeds_limit = (limit > 0 && output.len() > limit)
                     || (completion.additional_max_size > 0
                         && output.len() > completion.additional_max_size);
-                let failure_kind = if self.sensitive_focus || self.user_paused {
+                let revoked =
+                    origin.authorization != self.form_authorization.load(Ordering::Acquire);
+                let failure_kind = if self.sensitive_focus || self.user_paused || revoked {
                     Some(CommandErrorKind::UnsafeContext)
                 } else if !returned_to_origin || !target_verifiable {
                     Some(CommandErrorKind::WindowIdentity)
@@ -1122,12 +1133,14 @@ impl ExpansionEngine {
             self.restore_deferred_match(&matched_text);
             return Err(CommandError::StaleInput);
         }
+        let authorization = self.form_authorization.load(Ordering::Acquire);
         let origin = self.normalized_window.as_ref().and_then(|window| {
             let instance_id = window.instance_id.as_ref()?;
             (!instance_id.is_empty() && instance_id.len() <= MAX_WINDOW_INSTANCE_ID_BYTES).then(
                 || FormOrigin {
                     app_id: window.app_id.clone(),
                     instance_id: instance_id.clone(),
+                    authorization,
                 },
             )
         });

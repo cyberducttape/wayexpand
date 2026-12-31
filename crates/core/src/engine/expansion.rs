@@ -305,6 +305,18 @@ impl ExpansionEngine {
             .store(self.input_generation, std::sync::atomic::Ordering::Release);
     }
 
+    /// Retire every snippet form opened so far (WX-1230E-01). Taken under
+    /// the start gate, so a form action either started before the pause was
+    /// applied or observes the new epoch and is refused.
+    fn revoke_forms(&mut self) {
+        let _start_gate = self
+            .command_start_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.form_authorization
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// A pending undo is valid only immediately after the expansion it would
     /// revert, with no other event in between. Undo survives only if the key
     /// event is the undo chord itself; any other key (navigation, text,
@@ -428,6 +440,9 @@ impl ExpansionEngine {
     }
 
     fn on_pause_changed(&mut self, paused: bool) {
+        if paused {
+            self.revoke_forms();
+        }
         self.bump_generation();
         self.user_paused = paused;
         self.clear_buffer();

@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a snippet form opened before a pause could still insert after a
+  resume once focus returned to its window, and, while paused, could still
+  send its named action to the broker once the form was submitted. Form
+  work now carries a form authorization that a pause revokes, separate from
+  the keyboard generation that a form's own window legitimately changes; the
+  action is refused at the moment it would start and the result before any
+  output. An action that had already started before the pause is not undone;
+  only its output is discarded (WX-1230E-01).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
