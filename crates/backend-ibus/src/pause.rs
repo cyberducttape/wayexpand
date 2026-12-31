@@ -266,6 +266,13 @@ fn observe(
             )))
         }
     };
+    // A resume with no engine on this route is done: nothing on this route
+    // can still apply the pause, and an engine started later reads the
+    // record. Another socket's engine never reads it, so it cannot make a
+    // resume uncertain (a pause, which it would ignore, stays unconfirmed).
+    if !operation.paused && engines.this_route.is_empty() {
+        return Observation::Final(EnginePause::Absent);
+    }
     if let Some(reason) = engines.ambiguity() {
         // One status file cannot confirm them all.
         return Observation::Final(EnginePause::Unconfirmed(reason));
@@ -449,21 +456,26 @@ pub fn pause_agreement(
 
 /// The verdict when no engine serving this route has published a usable
 /// status: the recorded pause alone. A recorded pause that no engine has
-/// confirmed is only requested; a recorded resume reads as no pause, as the
-/// engine reads it.
+/// confirmed is only requested; so is a recorded resume while an engine on
+/// this route runs without a usable status, as pause confirmation treats it
+/// (it may still apply the pause). A resume is done only with no engine on
+/// this route.
 pub fn recorded_pause_agreement() -> PauseAgreement {
     let recorded = wayexpand_core::expansion_pause_path()
         .map_or(ExpansionPauseReading::Absent, |path| {
             wayexpand_core::read_expansion_pause_at(&path)
         });
-    recorded_only(&recorded)
+    // An unlistable process table counts as an engine running.
+    let engine_running = !matches!(engine_processes(), Ok(scan) if scan.this_route.is_empty());
+    recorded_only(&recorded, engine_running)
 }
 
-fn recorded_only(recorded: &ExpansionPauseReading) -> PauseAgreement {
+fn recorded_only(recorded: &ExpansionPauseReading, engine_running: bool) -> PauseAgreement {
     match recorded {
         ExpansionPauseReading::Unknown => PauseAgreement::Unknown,
         ExpansionPauseReading::Absent => PauseAgreement::Running,
         ExpansionPauseReading::State(state) if state.paused => PauseAgreement::PausePending,
+        ExpansionPauseReading::State(_) if engine_running => PauseAgreement::ResumePending,
         ExpansionPauseReading::State(_) => PauseAgreement::Running,
     }
 }
@@ -669,16 +681,61 @@ mod tests {
     /// never `Unsupported` (which says the engine predates the pause).
     #[test]
     fn without_engine_status_the_record_alone_decides() {
-        assert_eq!(recorded_only(&state(1, true)), PauseAgreement::PausePending);
-        assert_eq!(recorded_only(&state(1, false)), PauseAgreement::Running);
+        for engine in [false, true] {
+            assert_eq!(
+                recorded_only(&state(1, true), engine),
+                PauseAgreement::PausePending
+            );
+            assert_eq!(
+                recorded_only(&ExpansionPauseReading::Absent, engine),
+                PauseAgreement::Running
+            );
+            assert_eq!(
+                recorded_only(&ExpansionPauseReading::Unknown, engine),
+                PauseAgreement::Unknown
+            );
+        }
+        // A resume is done only when no engine on this route could still
+        // apply the pause, as pause confirmation judges it.
         assert_eq!(
-            recorded_only(&ExpansionPauseReading::Absent),
+            recorded_only(&state(1, false), false),
             PauseAgreement::Running
         );
         assert_eq!(
-            recorded_only(&ExpansionPauseReading::Unknown),
-            PauseAgreement::Unknown
+            recorded_only(&state(1, false), true),
+            PauseAgreement::ResumePending
         );
+    }
+
+    /// A resume with no engine on this route is done even past another
+    /// socket's engine, which never reads this route's pause; a later
+    /// operation still supersedes it.
+    #[test]
+    fn a_resume_with_no_engine_on_this_route_is_done() {
+        let resume = operation(6, false);
+        let scan = || {
+            Ok(EngineScan {
+                this_route: Vec::new(),
+                other_routes: vec![77],
+            })
+        };
+        assert_eq!(
+            observe(&resume, &state(6, false), &scan(), None),
+            Observation::Final(EnginePause::Absent)
+        );
+        assert_eq!(
+            observe(&resume, &state(7, true), &scan(), None),
+            Observation::Final(EnginePause::Superseded)
+        );
+        // An engine on this route still has to confirm a resume.
+        let ours = Ok(EngineScan {
+            this_route: vec![42],
+            other_routes: Vec::new(),
+        });
+        assert!(matches!(
+            observe(&resume, &state(6, false), &ours, None),
+            Observation::Pending(_)
+        ));
     }
 
     /// An engine status: `applied` is the published operation as
