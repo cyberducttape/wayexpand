@@ -280,6 +280,9 @@ pub struct IbusEngineAdapter {
     /// serves often stop reporting, so a selection reported once must not
     /// keep blocking every later trigger.
     selection_current: bool,
+    /// The client's last report showed a noncollapsed selection. Kept apart
+    /// from the surrounding model, which preedit updates do not preserve.
+    reported_selection: bool,
     /// The validated library this context's matcher was built from, when
     /// the service supplied one; identity decides whether a profile choice
     /// needs a rebuild.
@@ -534,6 +537,7 @@ impl IbusEngineAdapter {
             held_settled: false,
             held_over_selection: false,
             selection_current: false,
+            reported_selection: false,
             served: None,
             active_profile: None,
             profile_generation: 0,
@@ -656,6 +660,10 @@ impl IbusEngineAdapter {
             None
         };
         self.selection_current = true;
+        self.reported_selection = self
+            .surrounding
+            .as_ref()
+            .is_some_and(text::SurroundingText::is_selection);
         // A selection reported while text is held still counts for it.
         self.held_over_selection |= self.known_selection();
     }
@@ -1064,11 +1072,7 @@ impl IbusEngineAdapter {
     }
 
     fn known_selection(&self) -> bool {
-        self.selection_current
-            && self
-                .surrounding
-                .as_ref()
-                .is_some_and(text::SurroundingText::is_selection)
+        self.selection_current && self.reported_selection
     }
 
     /// Whether a terminal-preedit replacement may be emitted: the part of
@@ -1295,9 +1299,18 @@ impl IbusEngineAdapter {
             self.held_over_selection = self.known_selection();
         }
         let result = self.process_key_event_inner(keyval, keycode, state);
-        if state & IBUS_RELEASE_MASK == 0 && !is_modifier_only_key(keyval) {
+        if state & IBUS_RELEASE_MASK == 0
+            && !is_modifier_only_key(keyval)
+            && (!result.handled
+                || result
+                    .actions
+                    .iter()
+                    .any(|action| matches!(action, IbusAction::CommitText(_))))
+        {
             // The selection the client last reported is replaced or
-            // collapsed by this key; a new report makes it current again.
+            // collapsed by a key that reached it or by committed text; a
+            // key held as preedit reaches nothing, so the selection the
+            // client shows still counts. A new report makes it current.
             self.selection_current = false;
         }
         if state & IBUS_RELEASE_MASK == 0 {
@@ -1497,9 +1510,9 @@ impl IbusEngineAdapter {
         let mut policy_blocked = false;
         for pending_result in pending {
             let has_command = pending_result.command.is_some();
-            if hold && has_command {
-                // Command output completes later, after this key; terminal
-                // preedit has nothing to delete it with.
+            if hold && (has_command || pending_result.opens_form()) {
+                // Command output and form values complete later, after this
+                // key; terminal preedit has nothing to delete them with.
                 self.note(|telemetry, field| {
                     telemetry.refusal(field, IbusRefusal::PreeditUnsupported)
                 });
@@ -3882,6 +3895,15 @@ replacement = "Thanks for reaching out."
         adapter.set_surrounding_text("selected", 0, 8);
         client.type_text(&mut adapter, "at");
         assert_eq!(client.sent, ";chat");
+        // Keys held as preedit never reach the client, so its selection is
+        // still there: a held key and its BackSpace do not make it stale.
+        let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
+        adapter.set_surrounding_text("selected", 0, 8);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";");
+        client.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        client.type_text(&mut adapter, ";chat");
+        assert_eq!(client.sent, ";chat");
         // A collapsed cursor still expands.
         let mut adapter = contextless_adapter(CONTEXTLESS_ENABLED);
         adapter.set_surrounding_text("text", 4, 4);
@@ -3927,6 +3949,38 @@ replacement = "Thanks for reaching out."
             telemetry::IbusFieldVerdict::of(&field),
             telemetry::IbusFieldVerdict::PreeditUnsupported
         );
+    }
+
+    #[test]
+    fn contextless_preedit_refuses_a_form_snippet_as_unsupported() {
+        // A form's values arrive after the key, like command output, so a
+        // form snippet is refused in preedit with its own reason.
+        let config = Config::parse(
+            r#"
+            [settings]
+            ibus_preedit_without_surrounding = true
+            [[expansion]]
+            trigger = ";tk"
+            replacement = "Hi {{field:name}}"
+            "#,
+        )
+        .unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+        adapter.set_content_type(0, 0);
+        adapter.set_surrounding_text("", 0, 0);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";tk");
+        assert_eq!(client.sent, ";tk");
+        assert!(client.preedit.is_empty());
+        let field = telemetry.snapshot().recent_fields.last().cloned().unwrap();
+        assert_eq!(field.last_refusal, Some(IbusRefusal::PreeditUnsupported));
     }
 
     #[test]
