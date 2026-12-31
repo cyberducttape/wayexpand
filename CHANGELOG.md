@@ -34,7 +34,8 @@ All notable changes to WayExpand are documented here.
   real profile file (WX-1230F-02, WX-1230F-04). A record whose library's
   path is missing is settled only by the user's choice:
   `recover <name> --adopt-moved-record` for a moved library, or
-  `--discard-unreadable-record` for a deleted one.
+  `--discard-unreadable-record` for a deleted one (with
+  `--even-if-unreachable` for one whose path cannot be checked).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
