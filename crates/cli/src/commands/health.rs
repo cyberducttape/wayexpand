@@ -464,10 +464,17 @@ fn ibus_route_health() -> Option<IbusRouteHealth> {
     let (pause, engines_ambiguous) = match wayexpand_backend_ibus::pause::route_engine_pause() {
         RouteEnginePause::Engine(agreement) => (agreement, false),
         RouteEnginePause::Ambiguous(_) => (PauseAgreement::Unknown, true),
-        RouteEnginePause::NoStatus => (
-            wayexpand_backend_ibus::pause::recorded_pause_agreement(),
-            false,
-        ),
+        // Otherwise as before WX-1230E-10: the live reading, if any.
+        RouteEnginePause::NoStatus => {
+            let applied = report.activity.as_ref().filter(|reading| reading.live);
+            (
+                wayexpand_backend_ibus::pause::current_pause_agreement(
+                    applied.and_then(|reading| reading.status.expansion_paused),
+                    applied.and_then(|reading| reading.status.expansion_pause_operation.as_deref()),
+                ),
+                false,
+            )
+        }
     };
     Some(IbusRouteHealth {
         configuration: report.configuration_readiness(),

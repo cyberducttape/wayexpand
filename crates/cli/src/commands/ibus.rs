@@ -177,16 +177,21 @@ fn daemon_status_json() -> Option<serde_json::Value> {
         .and_then(|response| status_as_json(&response).ok())
 }
 
-/// The pause verdict as `wayexpand health` gives it: the engine's own only
-/// when it is the one serving this route; several engines, or one for
-/// another socket, are `Unknown`; with no status from this route's engine,
-/// the record alone.
-fn route_pause_agreement() -> wayexpand_backend_ibus::pause::PauseAgreement {
+/// The pause verdict for `reading`: `Unknown` when several engines, or one
+/// for another socket, make one status file unable to speak for them, as
+/// `wayexpand health` judges it (WX-1230E-10); otherwise the reading's own.
+fn route_pause_agreement(
+    reading: &telemetry::IbusStatusReading,
+) -> wayexpand_backend_ibus::pause::PauseAgreement {
     use wayexpand_backend_ibus::pause::{PauseAgreement, RouteEnginePause};
     match wayexpand_backend_ibus::pause::route_engine_pause() {
-        RouteEnginePause::Engine(agreement) => agreement,
         RouteEnginePause::Ambiguous(_) => PauseAgreement::Unknown,
-        RouteEnginePause::NoStatus => wayexpand_backend_ibus::pause::recorded_pause_agreement(),
+        RouteEnginePause::Engine(_) | RouteEnginePause::NoStatus => {
+            wayexpand_backend_ibus::pause::current_pause_agreement(
+                reading.status.expansion_paused,
+                reading.status.expansion_pause_operation.as_deref(),
+            )
+        }
     }
 }
 
@@ -253,7 +258,7 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             // WX-1230B-08: the recorded pause and the engine's, as one verdict.
             // Only the one engine serving this route speaks for it; several
             // engines are `unknown`, as in `wayexpand health` (WX-1230E-10).
-            "expansion_pause_state": route_pause_agreement().as_str(),
+            "expansion_pause_state": route_pause_agreement(reading).as_str(),
             "totals": reading.status.totals,
             "last_transaction_id": reading.status.last_transaction_id,
             "recent_outputs": reading.status.recent_outputs,
@@ -382,16 +387,21 @@ pub(crate) fn print_report(report: &IbusChainReport, overlap: &RouteOverlap) -> 
         report.operational_readiness().label(),
         stages.join(" · ")
     );
-    if report.activity.as_ref().is_some_and(|reading| reading.live) {
+    if let Some(reading) = report.activity.as_ref().filter(|reading| reading.live) {
         use wayexpand_backend_ibus::pause::{PauseAgreement as A, RouteEnginePause};
-        // One status file cannot speak for several engines (WX-1230E-10).
+        // One status file cannot speak for several engines (WX-1230E-10);
+        // otherwise the reading's own verdict, as in the JSON.
         let agreement = match wayexpand_backend_ibus::pause::route_engine_pause() {
-            RouteEnginePause::Engine(agreement) => Some(agreement),
             RouteEnginePause::Ambiguous(reason) => {
                 println!("Expansion pause: CANNOT BE CONFIRMED; {reason}.");
                 None
             }
-            RouteEnginePause::NoStatus => None,
+            RouteEnginePause::Engine(_) | RouteEnginePause::NoStatus => {
+                Some(wayexpand_backend_ibus::pause::current_pause_agreement(
+                    reading.status.expansion_paused,
+                    reading.status.expansion_pause_operation.as_deref(),
+                ))
+            }
         };
         match agreement {
             None | Some(A::Running) => {}

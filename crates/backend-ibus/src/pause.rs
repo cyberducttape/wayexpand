@@ -447,28 +447,6 @@ pub fn pause_agreement(
     }
 }
 
-/// The verdict when no engine serving this route has published a usable
-/// status: the recorded pause alone. A recorded pause that no engine has
-/// confirmed is only requested; a recorded resume reads as no pause, as the
-/// engine reads it (it stays recorded for the session, so it is no sign of
-/// a pending resume).
-pub fn recorded_pause_agreement() -> PauseAgreement {
-    let recorded = wayexpand_core::expansion_pause_path()
-        .map_or(ExpansionPauseReading::Absent, |path| {
-            wayexpand_core::read_expansion_pause_at(&path)
-        });
-    recorded_only(&recorded)
-}
-
-fn recorded_only(recorded: &ExpansionPauseReading) -> PauseAgreement {
-    match recorded {
-        ExpansionPauseReading::Unknown => PauseAgreement::Unknown,
-        ExpansionPauseReading::Absent => PauseAgreement::Running,
-        ExpansionPauseReading::State(state) if state.paused => PauseAgreement::PausePending,
-        ExpansionPauseReading::State(_) => PauseAgreement::Running,
-    }
-}
-
 /// [`pause_agreement`] for this route's recorded state.
 pub fn current_pause_agreement(
     applied: Option<bool>,
@@ -662,22 +640,6 @@ mod tests {
 
     fn state(revision: u64, paused: bool) -> ExpansionPauseReading {
         ExpansionPauseReading::State(operation(revision, paused))
-    }
-
-    /// With no status from this route's engine, the record alone decides:
-    /// never `Unsupported` (which says the engine predates the pause).
-    #[test]
-    fn without_engine_status_the_record_alone_decides() {
-        assert_eq!(recorded_only(&state(1, true)), PauseAgreement::PausePending);
-        assert_eq!(recorded_only(&state(1, false)), PauseAgreement::Running);
-        assert_eq!(
-            recorded_only(&ExpansionPauseReading::Absent),
-            PauseAgreement::Running
-        );
-        assert_eq!(
-            recorded_only(&ExpansionPauseReading::Unknown),
-            PauseAgreement::Unknown
-        );
     }
 
     /// An engine status: `applied` is the published operation as
