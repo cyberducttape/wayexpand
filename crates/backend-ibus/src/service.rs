@@ -52,6 +52,10 @@ pub enum IbusServiceError {
     Policy(String),
     #[error("could not load snippet layers: {0}")]
     Fleet(String),
+    /// The bus reached is served by another process than the ibus-daemon
+    /// that launched this engine (WX-1230F-09).
+    #[error("the IBus bus this engine reached (process {peer}) is not the ibus-daemon that launched it (process {launcher}); another ibus-daemon is running in this session. Run `wayexpand ibus restart`, or end the extra ibus-daemon")]
+    WrongIbusDaemon { peer: u32, launcher: u32 },
 }
 
 impl From<wayexpand_core::ConfigError> for IbusServiceError {
@@ -1871,11 +1875,31 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     // IBus engines must connect to IBus' private bus, not the ordinary
-    // desktop session bus. The daemon supplies IBUS_ADDRESS when launching
-    // an engine; the command fallback also supports manual startup.
-    let builder = match env::var("IBUS_ADDRESS") {
-        Ok(address) => Builder::address(address.as_str())?,
-        Err(_) => Builder::ibus()?,
+    // desktop session bus. First choice is the bus of the ibus-daemon that
+    // launched this engine: it issued CreateEngine and forwards the input
+    // method's keys only to its own engine. An inherited IBUS_ADDRESS can
+    // name another daemon: GNOME Shell 46 started a second ibus-daemon
+    // ("-r --xim") in the same second as the first, the first launched
+    // the engine with the second's address, and the engine joined a daemon
+    // the Shell's input method never talks to (WX-1230-06). Then
+    // IBUS_ADDRESS, then the address file (manual startup).
+    // Captured once: whether this engine was launched by an ibus-daemon,
+    // and that daemon's bus when it can be read.
+    let launched_by_ibus = parent_is_ibus_daemon();
+    let launcher = launched_by_ibus.then(launcher_ibus_address).flatten();
+    let inherited = env::var("IBUS_ADDRESS").ok();
+    if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
+        if launcher.address().to_string() != *inherited {
+            // Bus addresses are private; the reason is enough.
+            warn!(
+                "IBUS_ADDRESS names another ibus-daemon than the one that launched this engine; connecting to the launcher"
+            );
+        }
+    }
+    let builder = match (launcher, inherited) {
+        (Some(launcher), _) => Builder::address(launcher.address())?,
+        (None, Some(address)) => Builder::address(address.as_str())?,
+        (None, None) => Builder::ibus()?,
     };
     // Publish the factory connection before acquiring the well-known name.
     // IBus treats name ownership as the readiness signal and can call
@@ -1891,10 +1915,123 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let ibus_daemon_pid = zbus::block_on(connection.inner().peer_creds())
         .ok()
         .and_then(|credentials| credentials.process_id());
-    telemetry.set_ibus_connection(ibus_daemon_pid, Some(std::os::unix::process::parent_id()));
+    let launcher_pid = std::os::unix::process::parent_id();
+    telemetry.set_ibus_connection(ibus_daemon_pid, Some(launcher_pid));
+    // WX-1230F-09: a bus known to be served by another process than the
+    // ibus-daemon that launched this engine is never served: that daemon
+    // issued CreateEngine and forwards keys only to its own engine, so an
+    // engine on another daemon's bus would claim readiness and expand
+    // nothing. The factory is withdrawn and the name never requested. A
+    // peer that cannot be identified (restricted /proc, no credentials)
+    // or an engine started by hand keeps the previous behaviour.
+    if let Some(peer) = ibus_daemon_pid.filter(|pid| launched_by_ibus && *pid != launcher_pid) {
+        *connection_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        return Err(IbusServiceError::WrongIbusDaemon {
+            peer,
+            launcher: launcher_pid,
+        });
+    }
+    if launched_by_ibus && ibus_daemon_pid.is_none() {
+        warn!("the IBus bus's process could not be identified; assuming it is the ibus-daemon that launched this engine");
+    }
     connection.request_name(BUS_NAME)?;
     watch_ibus_connection(&connection);
     Ok(())
+}
+
+/// Whether this engine's parent process is ibus-daemon.
+fn parent_is_ibus_daemon() -> bool {
+    let parent = std::os::unix::process::parent_id();
+    std::fs::read_to_string(format!("/proc/{parent}/comm"))
+        .is_ok_and(|comm| comm.trim_end() == "ibus-daemon")
+}
+
+/// The bus of the ibus-daemon that launched this engine, read from that
+/// daemon's own listening socket (WX-1230-06), so neither an inherited
+/// IBUS_ADDRESS nor the address file (both of which can name another
+/// daemon of the session) decides it. `None` when the parent is not
+/// ibus-daemon or does not hold exactly one listening socket.
+fn launcher_ibus_address() -> Option<LauncherSocket> {
+    let parent = std::os::unix::process::parent_id();
+    let mut inodes = HashSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{parent}/fd")).ok()? {
+        let Ok(entry) = entry else { continue };
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if let Some(inode) = target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|target| target.strip_suffix(']'))
+            {
+                inodes.insert(inode.to_owned());
+            }
+        }
+    }
+    listening_address(&std::fs::read("/proc/net/unix").ok()?, &inodes)
+}
+
+/// The launcher's listening socket, as the raw bytes `/proc/net/unix`
+/// shows. Handed to zbus as a typed address: zbus reads a `path=` value in
+/// an address string literally (it does not decode `%xx`), so a path with
+/// a space, `@` or `+` must never go through an escaped string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LauncherSocket {
+    Path(Vec<u8>),
+    Abstract(Vec<u8>),
+}
+
+impl LauncherSocket {
+    fn address(&self) -> zbus::Address {
+        use std::os::unix::ffi::OsStringExt;
+        use zbus::address::transport::{Transport, Unix, UnixSocket};
+        let socket = match self {
+            Self::Path(path) => UnixSocket::File(std::ffi::OsString::from_vec(path.clone()).into()),
+            Self::Abstract(name) => {
+                UnixSocket::Abstract(std::ffi::OsString::from_vec(name.clone()))
+            }
+        };
+        zbus::Address::new(Transport::Unix(Unix::new(socket)))
+    }
+}
+
+/// The D-Bus address of the one listening Unix socket among `inodes` in a
+/// `/proc/net/unix` table, read as bytes: the path is everything after the
+/// inode field's single separator, so repeated spaces and bytes that are
+/// not UTF-8 are kept (and escaped) exactly (WX-1230F-09).
+fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<LauncherSocket> {
+    /// `__SO_ACCEPTCON`: the socket listens.
+    const LISTENING: u32 = 0x0001_0000;
+    let mut found = table
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            // Seven space-separated fields, then one space, then the path.
+            let mut rest = line;
+            let mut fields = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let start = rest.iter().position(|&byte| byte != b' ')?;
+                rest = &rest[start..];
+                let end = rest
+                    .iter()
+                    .position(|&byte| byte == b' ')
+                    .unwrap_or(rest.len());
+                fields.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            let flags = u32::from_str_radix(std::str::from_utf8(fields[3]).ok()?, 16).ok()?;
+            let inode = std::str::from_utf8(fields[6]).ok()?;
+            if flags & LISTENING == 0 || !inodes.contains(inode) {
+                return None;
+            }
+            let path = rest.strip_prefix(b" ").filter(|path| !path.is_empty())?;
+            Some(match path.strip_prefix(b"@") {
+                Some(name) => LauncherSocket::Abstract(name.to_vec()),
+                None => LauncherSocket::Path(path.to_vec()),
+            })
+        });
+    let address = found.next()?;
+    found.next().is_none().then_some(address)
 }
 
 /// Block until this engine should exit: its IBus connection is gone, or
@@ -3011,6 +3148,70 @@ replacement = "signature"
         assert_eq!(
             profile_of().1,
             Some(crate::ProfilePause::UnknownApplication)
+        );
+    }
+
+    /// WX-1230-06: the launcher's bus is its one listening socket, as a
+    /// path or an abstract name; connected or foreign sockets do not count,
+    /// and two listening sockets are ambiguous.
+    #[test]
+    fn the_launchers_bus_is_its_one_listening_socket() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 101 /home/u/.cache/ibus/dbus-AbC\n\
+            0000000000000000: 00000003 00000000 00000000 0001 03 102\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 103 @/tmp/dbus-other\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 104 /run/user/1/with space\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 105 /run/user/1/two  spaces\n";
+        let mut bytes = table.as_bytes().to_vec();
+        bytes.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 106 /run/\xff\n",
+        );
+        let table = bytes.as_slice();
+        let set = |inodes: &[&str]| inodes.iter().map(|inode| inode.to_string()).collect();
+        assert_eq!(
+            listening_address(table, &set(&["101", "102"])),
+            Some(LauncherSocket::Path(
+                b"/home/u/.cache/ibus/dbus-AbC".to_vec()
+            ))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["103"])),
+            Some(LauncherSocket::Abstract(b"/tmp/dbus-other".to_vec()))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["104"])),
+            Some(LauncherSocket::Path(b"/run/user/1/with space".to_vec()))
+        );
+        assert_eq!(listening_address(table, &set(&["102"])), None);
+        assert_eq!(listening_address(table, &set(&["999"])), None);
+        assert_eq!(listening_address(table, &set(&["101", "103"])), None);
+        // Repeated spaces and bytes that are not UTF-8 are kept exactly.
+        assert_eq!(
+            listening_address(table, &set(&["105"])),
+            Some(LauncherSocket::Path(b"/run/user/1/two  spaces".to_vec()))
+        );
+        assert_eq!(
+            listening_address(table, &set(&["106"])),
+            Some(LauncherSocket::Path(b"/run/\xff".to_vec()))
+        );
+    }
+
+    /// zbus is given the socket path itself, never an escaped string it
+    /// would read literally: `@`, spaces and `%` reach the connect call
+    /// unchanged.
+    #[test]
+    fn the_launchers_socket_reaches_zbus_unescaped() {
+        use zbus::address::transport::{Transport, UnixSocket};
+        let path = b"/home/jane@corp.example/a b+%41".to_vec();
+        let address = LauncherSocket::Path(path.clone()).address();
+        let Transport::Unix(unix) = address.transport() else {
+            panic!("{address:?}");
+        };
+        assert_eq!(
+            unix.path(),
+            &UnixSocket::File(std::path::PathBuf::from(
+                std::str::from_utf8(&path).unwrap()
+            ))
         );
     }
 
