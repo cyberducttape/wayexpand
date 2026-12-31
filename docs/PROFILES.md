@@ -21,8 +21,13 @@ change: if the primary library is still the old one the switch is undone, if
 it is already the new one the switch is finished. If the library was edited
 after the interruption, which profile those edits belong to cannot be told;
 nothing is written until you say so with `wayexpand profile recover <name>`
-(one of the two profiles of that switch, or `none`), which changes only the
-marker. `profile list` reports an interrupted switch and changes nothing.
+(one of the two profiles of that switch, or `--no-active` for no profile),
+which changes only the marker. An activation that reports an error is treated
+the same way unless the library is verifiably the old one. The record names
+the library it belongs to: with several libraries in one directory, only a
+command for that library settles it. An unreadable record is discarded only
+with `wayexpand profile recover <name> --discard-unreadable-record`. `profile
+list` reports an interrupted switch and changes nothing.
 
 ### Which settings a profile controls
 

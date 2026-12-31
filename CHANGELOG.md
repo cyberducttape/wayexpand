@@ -11,7 +11,10 @@ All notable changes to WayExpand are documented here.
   copy. A switch now records its intent durably first, and the next profile
   change finishes or undoes it from the library's content; if the library
   was edited since, nothing is written until `wayexpand profile recover
-  <name>` says which profile it belongs to (WX-1230E-03).
+  <name>` (or `--no-active`) says which profile it belongs to (WX-1230E-03).
+  An activation error keeps the record unless the library is verifiably
+  unchanged, the record is bound to its library, and recovery names only a
+  real profile file (WX-1230F-02, WX-1230F-04).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
