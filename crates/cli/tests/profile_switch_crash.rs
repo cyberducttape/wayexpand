@@ -87,7 +87,10 @@ fn a_switch_killed_at_any_step_never_overwrites_a_profile() {
         );
         if next.status.success() {
             assert!(read(&primary).contains(";home-live"), "{point}");
-            assert_eq!(read(&profiles.join("active")), "home", "{point}");
+            let marker = wayexpand_core::read_profile_marker(&profiles.join("active"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(marker.profile.as_deref(), Some("home"), "{point}");
         }
         fs::remove_dir_all(&home).unwrap();
     }

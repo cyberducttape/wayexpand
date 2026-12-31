@@ -77,7 +77,10 @@ fn profile_commands_keep_edits_to_the_current_library() {
         replacement_in(&profiles.join("work.toml")).as_str(),
         "edited"
     );
-    assert_eq!(fs::read_to_string(profiles.join("active")).unwrap(), "home");
+    let marker = wayexpand_core::read_profile_marker(&profiles.join("active"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.profile.as_deref(), Some("home"));
 
     // A switch back checkpoints `home` and restores `work`.
     private_file(&primary, &library("home-edit"));

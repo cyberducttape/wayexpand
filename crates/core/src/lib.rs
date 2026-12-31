@@ -158,10 +158,11 @@ pub use policy::{
     ORGANIZATION_POLICY_PATH,
 };
 pub use profiles::{
-    is_profile_library_file, is_profile_library_path, profile_assignments_path,
+    canonical_primary, is_profile_library_file, is_profile_library_path, profile_assignments_path,
     profile_library_path, profile_member_identity, profile_name_problem, profile_root,
-    AssignmentRecovery, InstallationSettings, ProfileAssignments, ProfileAssignmentsError,
-    ProfileDirectoryLock, ProfileSelection, RESERVED_PROFILE_NAMES,
+    read_profile_marker, AssignmentRecovery, InstallationSettings, ProfileAssignments,
+    ProfileAssignmentsError, ProfileDirectoryLock, ProfileMarker, ProfileSelection,
+    MAX_PROFILE_MARKER_BYTES, PROFILE_MARKER_FILE, RESERVED_PROFILE_NAMES,
 };
 pub use session_context::SessionContextReport;
 pub use setup_resume::{

@@ -229,6 +229,13 @@ pub enum ProfileAssignmentsError {
     Conflict,
     #[error("could not take the profile assignment write lock: {0}")]
     Lock(String),
+    /// The profiles directory belongs to another primary library
+    /// (WX-1231G-01): its profiles and assignments are never served for
+    /// this one.
+    #[error("the profiles directory belongs to another library ({owner}); run `wayexpand profile list` with this library for what to do")]
+    ForeignOwner { owner: String },
+    #[error("the profiles directory owner cannot be read: {0}")]
+    Owner(String),
 }
 
 impl ProfileAssignmentsError {
@@ -238,6 +245,9 @@ impl ProfileAssignmentsError {
         match self {
             Self::Invalid(_) => {
                 "profile assignments are invalid; run `wayexpand profile reset-assignments` (it shows the problem, and keeps the file it moves aside)".into()
+            }
+            Self::ForeignOwner { .. } => {
+                "the profiles directory belongs to another library; run `wayexpand profile list` with this library for what to do".into()
             }
             other => other.to_string(),
         }
@@ -263,6 +273,25 @@ fn assignment_stamp(path: &Path) -> Result<AssignmentStamp, ProfileAssignmentsEr
 }
 
 impl ProfileAssignments {
+    /// Load the assignments of `primary`'s profiles directory, only if the
+    /// directory belongs to that library (WX-1231G-01). A directory whose
+    /// marker names another library is refused, so its profiles are never
+    /// served for this one; a legacy marker (a name only) or none is
+    /// accepted as before.
+    pub fn load_for_primary(primary: &Path) -> Result<Self, ProfileAssignmentsError> {
+        let root = profile_root(primary);
+        match read_profile_marker(&root.join(PROFILE_MARKER_FILE)) {
+            Ok(Some(ProfileMarker {
+                owner: Some(owner), ..
+            })) if canonical_primary(primary).as_deref() != Some(owner.as_str()) => {
+                return Err(ProfileAssignmentsError::ForeignOwner { owner });
+            }
+            Ok(_) => {}
+            Err(error) => return Err(ProfileAssignmentsError::Owner(error)),
+        }
+        Self::load(&profile_assignments_path(primary))
+    }
+
     /// Load a bounded, private mapping. A missing mapping is an empty mapping;
     /// malformed or insecure state is an error so the daemon cannot guess.
     pub fn load(path: &Path) -> Result<Self, ProfileAssignmentsError> {
@@ -534,6 +563,135 @@ pub fn profile_member_identity(path: &Path) -> Result<(u64, u64), crate::ConfigE
         });
     }
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The file in a profiles directory naming its owner library and active
+/// profile.
+pub const PROFILE_MARKER_FILE: &str = "active";
+
+/// First line of an owner-bound marker; a marker without it is a legacy
+/// one holding only a profile name.
+const PROFILE_MARKER_HEADER: &str = "wayexpand-profile-active 1";
+
+/// Owner path plus a profile name, with room to spare; anything longer is
+/// not a marker.
+pub const MAX_PROFILE_MARKER_BYTES: u64 = 8 * 1024;
+
+/// What a profiles directory's marker records (WX-1231G-01): the
+/// canonical primary library that owns the directory, and its active
+/// profile. The live library's ownership is never inferred from a name
+/// alone, so another library sharing the directory is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileMarker {
+    /// The owner's canonical path; `None` for a legacy marker (a name
+    /// only, written by an older release), whose owner is unknown.
+    pub owner: Option<String>,
+    /// The active profile, unvalidated (the caller checks the name);
+    /// `None` when no profile is active.
+    pub profile: Option<String>,
+}
+
+impl ProfileMarker {
+    /// The owner-bound form. Only one with an owner is ever written.
+    pub fn encode(&self) -> Option<String> {
+        let owner = self.owner.as_deref()?;
+        if owner.contains('\n') || owner.contains('\r') {
+            return None;
+        }
+        let profile = self.profile.as_deref().unwrap_or("");
+        if profile.contains('\n') || profile.contains('\r') {
+            return None;
+        }
+        Some(format!(
+            "{PROFILE_MARKER_HEADER}\nowner={owner}\nprofile={profile}\n"
+        ))
+    }
+
+    /// Exactly what `encode` writes, or a legacy name-only marker; any
+    /// other shape is refused.
+    pub fn decode(text: &str) -> Option<Self> {
+        let Some(rest) = text.strip_prefix(PROFILE_MARKER_HEADER) else {
+            // Legacy: the whole file is one profile name.
+            if text.is_empty() || text.contains(['\n', '\r']) {
+                return None;
+            }
+            return Some(Self {
+                owner: None,
+                profile: Some(text.to_owned()),
+            });
+        };
+        let rest = rest.strip_prefix('\n')?;
+        let rest = rest.strip_suffix('\n')?;
+        let mut lines = rest.split('\n');
+        let owner = lines.next()?.strip_prefix("owner=")?;
+        let profile = lines.next()?.strip_prefix("profile=")?;
+        if lines.next().is_some()
+            || owner.is_empty()
+            || !owner.starts_with('/')
+            || owner.contains('\r')
+            || profile.contains('\r')
+        {
+            return None;
+        }
+        Some(Self {
+            owner: Some(owner.to_owned()),
+            profile: (!profile.is_empty()).then(|| profile.to_owned()),
+        })
+    }
+}
+
+/// The canonical path a marker binds a primary library to; `None` when it
+/// cannot be resolved or written on one line.
+pub fn canonical_primary(primary: &Path) -> Option<String> {
+    fs::canonicalize(primary)
+        .ok()?
+        .to_str()
+        .filter(|path| !path.contains(['\n', '\r']))
+        .map(str::to_owned)
+}
+
+/// Read a profiles directory's marker through one descriptor: opened
+/// without following links or blocking, checked as a private regular file
+/// of this user by that descriptor, and read only up to its bound. `None`
+/// when there is no marker. The error is a plain description (no profile
+/// content).
+pub fn read_profile_marker(path: &Path) -> Result<Option<ProfileMarker>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("active profile state must be a private user-owned regular file".into())
+        }
+        Err(error) => return Err(format!("could not open active profile state: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect active profile state: {error}"))?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("active profile state must be a private user-owned regular file".into());
+    }
+    if metadata.len() > MAX_PROFILE_MARKER_BYTES {
+        return Err("active profile state is too large".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read active profile state: {error}"))?;
+    if bytes.len() as u64 > MAX_PROFILE_MARKER_BYTES {
+        return Err("active profile state is too large".into());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "active profile state is not valid UTF-8".to_owned())?;
+    ProfileMarker::decode(&text)
+        .map(Some)
+        .ok_or_else(|| "active profile state is malformed".to_owned())
 }
 
 /// The private directory holding profiles beside a primary library.
