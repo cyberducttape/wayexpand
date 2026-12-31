@@ -1238,14 +1238,16 @@ fn recover_switch_command(
                 (false, true) => vec![Some(journal.to)],
                 _ => vec![journal.from, Some(journal.to)],
             };
-            // When no named profile can be marked (gone, or no longer a
-            // regular file), no profile at all is the way out: it marks
-            // nothing and so can overwrite no profile.
+            // When a named profile cannot be marked (gone, or no longer a
+            // regular file), the library may be its content, so naming the
+            // other could save it over that one: no profile at all is
+            // always a way out, since it marks nothing and so can
+            // overwrite no profile.
             if !candidates.contains(&None)
                 && candidates
                     .iter()
                     .flatten()
-                    .all(|name| recoverable_profile(root, name).is_err())
+                    .any(|name| recoverable_profile(root, name).is_err())
             {
                 candidates.push(None);
             }
@@ -2036,6 +2038,9 @@ mod profile_tests {
         );
         assert!(run_profile(&other, &["recover", "work"]).is_err());
         assert!(root.join(SWITCH_JOURNAL_FILE).exists());
+        // With both profiles present, `--no-active` is not a candidate of
+        // this switch (home -> work).
+        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
         // A missing or linked profile is never named.
         std::fs::rename(root.join("work.toml"), dir.join("work-moved.toml")).unwrap();
         assert!(run_profile(&config, &["recover", "work"]).is_err());
@@ -2046,8 +2051,6 @@ mod profile_tests {
             std::fs::read_to_string(root.join("active")).unwrap(),
             "home"
         );
-        // `--no-active` is not a candidate of this switch (home -> work).
-        assert!(run_profile(&config, &["recover", "--no-active"]).is_err());
         run_profile(&config, &["recover", "home"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -2075,6 +2078,12 @@ mod profile_tests {
         run_profile(&config, &["recover", "--no-active"]).unwrap();
         assert!(!root.join(SWITCH_JOURNAL_FILE).exists());
         // The library saved back as that profile is the remedy.
+        run_profile(&config, &["create", "home"]).unwrap();
+        // Edited since, and one profile gone: --no-active is offered.
+        interrupt_switch(&config, "work", "after-primary");
+        private_write(&config, &snippet(";edited"));
+        std::fs::remove_file(root.join("home.toml")).unwrap();
+        run_profile(&config, &["recover", "--no-active"]).unwrap();
         run_profile(&config, &["create", "home"]).unwrap();
         // Edited since, and neither profile left: --no-active still works.
         interrupt_switch(&config, "work", "after-primary");
