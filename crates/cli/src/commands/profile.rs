@@ -275,7 +275,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             let target = root.join(format!("{name}.toml"));
             if !profile_member_exists(&target)? {
-                bail!("profile {name} does not exist");
+                return Err(config_error(format!("profile {name} does not exist")));
             }
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
@@ -446,7 +446,7 @@ fn update_app_profile_assignment(
         validate_profile_name(name)?;
         let profile_path = root.join(format!("{name}.toml"));
         if !profile_member_exists(&profile_path)? {
-            bail!("profile {name} does not exist");
+            return Err(config_error(format!("profile {name} does not exist")));
         }
         // Judged as the daemon serves it: with the primary's installation
         // settings and the snippet layers (WX-1230F-06).
@@ -2060,6 +2060,23 @@ mod profile_tests {
 
     /// Profile `home` active with edits made since it was activated, and a
     /// `work` profile with its own library.
+    /// A profile that does not exist is a configuration error (exit code
+    /// 3), for switch and assign-app alike, as before the member checks.
+    #[test]
+    fn a_missing_profile_keeps_the_configuration_exit_code() {
+        let (dir, config) = two_profiles();
+        for words in [
+            &["switch", "absent"][..],
+            &["assign-app", "org.example.App", "absent"][..],
+        ] {
+            let error = run_profile(&config, words).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("does not exist"), "{message}");
+            assert_eq!(crate::errors::exit_code_for(&error), 3, "{words:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn two_profiles() -> (PathBuf, PathBuf) {
         let dir = temp_dir();
         let config = dir.join("expansions.toml");
