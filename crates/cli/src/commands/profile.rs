@@ -870,6 +870,7 @@ impl SwitchJournal {
             digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         };
         (primary.starts_with('/')
+            && !primary.contains('\r')
             && (from.is_empty() || name_ok(&from))
             && name_ok(&to)
             && digest_ok(&before)
@@ -881,6 +882,9 @@ impl SwitchJournal {
             before,
             after,
         })
+        // Exactly what `encode` writes (WX-1231G-04): `lines()` would also
+        // take CR line ends, a missing final newline or trailing lines.
+        .filter(|journal| journal.encode() == text)
     }
 
     fn origin_label(&self) -> String {
@@ -910,7 +914,7 @@ fn journal_primary(config_path: &Path) -> Result<String> {
     })?;
     canonical
         .to_str()
-        .filter(|path| !path.contains('\n'))
+        .filter(|path| !path.contains(['\n', '\r']))
         .map(str::to_owned)
         .ok_or_else(|| {
             config_error(format!(
@@ -920,9 +924,71 @@ fn journal_primary(config_path: &Path) -> Result<String> {
         })
 }
 
-/// The digest of the library on disk now; `None` when it cannot be read.
+/// The library's exact bytes, read as evidence for settling a switch
+/// (WX-1231G-04): opened without blocking (a FIFO in its place never
+/// hangs a command), checked by the opened descriptor to be a regular file
+/// of this user within the library size bound, then read exactly. A link
+/// to the library is followed, as for loading it. Malformed TOML is still
+/// read: recovery hashes bytes, not a parsed library. Any failure is a
+/// refusal to settle, never taken for an edited library.
+fn read_primary_snapshot(config_path: &Path) -> Result<Vec<u8>> {
+    let limit = wayexpand_core::limits::MAX_CONFIG_BYTES as u64;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(config_path)
+        .map_err(|error| {
+            config_error(format!(
+                "the library {} could not be opened: {error}",
+                config_path.display()
+            ))
+        })?;
+    let metadata = file.metadata().map_err(|error| {
+        config_error(format!(
+            "the library {} could not be inspected: {error}",
+            config_path.display()
+        ))
+    })?;
+    if !metadata.file_type().is_file() {
+        bail!(
+            "the library {} is not a regular file",
+            config_path.display()
+        );
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        bail!(
+            "the library {} is not owned by this user",
+            config_path.display()
+        );
+    }
+    if metadata.len() > limit {
+        bail!(
+            "the library {} is larger than a library may be",
+            config_path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            config_error(format!(
+                "the library {} could not be read: {error}",
+                config_path.display()
+            ))
+        })?;
+    if bytes.len() as u64 > limit {
+        bail!(
+            "the library {} is larger than a library may be",
+            config_path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+/// The digest of the library on disk now; `None` when it cannot be read
+/// as evidence.
 fn primary_digest(config_path: &Path) -> Option<String> {
-    std::fs::read(config_path)
+    read_primary_snapshot(config_path)
         .ok()
         .map(|bytes| library_digest(&bytes))
 }
@@ -1182,11 +1248,10 @@ fn settle_interrupted_switch(
             journal.primary
         );
     }
-    let primary = std::fs::read(config_path).map_err(|error| {
-        config_error(format!(
-            "an interrupted profile switch was found, but the library {} could not be read to settle it: {error}",
-            config_path.display()
-        ))
+    let primary = read_primary_snapshot(config_path).map_err(|error| {
+        error.context(
+            "an interrupted profile switch was found, but the library cannot be read to settle it; nothing was changed",
+        )
     })?;
     let digest = library_digest(&primary);
     // Identical old and new libraries: the switch is finished, as asked.
@@ -1256,6 +1321,10 @@ fn recover_switch_command(
     // A profile that may own the library but is gone: recovering it saves
     // the library as that profile, which overwrites nothing.
     let mut restore = None;
+    // The library as recovery judged it (WX-1231G-04): its owner is
+    // decided from this snapshot, a restored profile is saved from it, and
+    // the library must still hold it when the marker is written.
+    let mut snapshot: Option<Vec<u8>> = None;
     match read_switch_journal(root) {
         Ok(Some(journal)) => {
             if !journal_is_for(&journal, config_path) {
@@ -1272,7 +1341,13 @@ fn recover_switch_command(
             // exactly one side's content, and naming the other would let the
             // next switch save it over that profile. A library edited since
             // (it matches neither) may be either's.
-            let digest = primary_digest(config_path);
+            let bytes = read_primary_snapshot(config_path).map_err(|error| {
+                error.context(
+                    "the current library cannot be read, so which profile it belongs to cannot be judged; restore access to it and run recover again. Nothing was changed",
+                )
+            })?;
+            let digest = Some(library_digest(&bytes));
+            snapshot = Some(bytes);
             let is_before = digest.as_deref() == Some(journal.before.as_str());
             let is_after = digest.as_deref() == Some(journal.after.as_str());
             let owners = match (is_before, is_after) {
@@ -1334,10 +1409,14 @@ fn recover_switch_command(
             ))
         }
     }
+    // The library must still be what recovery judged.
+    if let Some(judged) = &snapshot {
+        if read_primary_snapshot(config_path).ok().as_ref() != Some(judged) {
+            bail!("the library changed while recovering; run recover again. Nothing was changed");
+        }
+    }
     if let Some(name) = restore {
-        let library = std::fs::read(config_path).map_err(|error| {
-            config_error(format!("could not read the current library: {error}"))
-        })?;
+        let library = snapshot.clone().unwrap_or_default();
         create_private_file(
             &root.join(format!("{name}.toml")),
             &library,
@@ -1560,12 +1639,8 @@ fn claim_profiles(config_path: &Path, no_active: bool, even_if_unreachable: bool
     let _profiles_lock = lock_profiles(&root)?;
     let active_path = root.join("active");
     let ours = journal_primary(config_path)?;
-    if primary_digest(config_path).is_none() {
-        bail!(
-            "the library {} cannot be read, so it cannot claim the profiles. Nothing was changed",
-            config_path.display()
-        );
-    }
+    read_primary_snapshot(config_path)
+        .map_err(|error| error.context("so it cannot claim the profiles. Nothing was changed"))?;
     let marker = read_marker(&active_path)?;
     if let Some(owner) = marker.as_ref().and_then(|marker| marker.owner.as_ref()) {
         if *owner != ours {
@@ -2213,6 +2288,88 @@ mod profile_tests {
         run_profile(&b, &["list"]).unwrap();
         assert_eq!(read(root.join("active")), marker);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// WX-1231G-04: recovery reads the library only as a regular file of
+    /// this user within the size bound, never blocking; a library that
+    /// cannot be read is never taken for an edited one, and nothing
+    /// changes.
+    #[test]
+    fn recovery_refuses_a_library_it_cannot_read_as_evidence() {
+        type Replace = fn(&Path);
+        let cases: [(&str, Replace); 3] = [
+            ("directory", |path| std::fs::create_dir(path).unwrap()),
+            ("fifo", |path| {
+                let name = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+                    path.as_os_str(),
+                ))
+                .unwrap();
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }),
+            ("oversized", |path| {
+                let file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                file.set_len(wayexpand_core::limits::MAX_CONFIG_BYTES as u64 + 1)
+                    .unwrap();
+            }),
+        ];
+        for (label, replace) in cases {
+            let (dir, config) = two_profiles();
+            let root = dir.join("profiles");
+            interrupt_switch(&config, "work", "after-primary");
+            std::fs::remove_file(&config).unwrap();
+            replace(&config);
+            let snapshot = |root: &Path| {
+                (
+                    active_of(root),
+                    std::fs::read(root.join(SWITCH_JOURNAL_FILE)).unwrap(),
+                    std::fs::read(root.join("home.toml")).unwrap(),
+                    std::fs::read(root.join("work.toml")).unwrap(),
+                )
+            };
+            let before = snapshot(&root);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let worker_config = config.clone();
+            std::thread::spawn(move || {
+                let recovered = run_profile(&worker_config, &["recover", "home"]).is_err()
+                    && run_profile(&worker_config, &["recover", "work"]).is_err()
+                    && run_profile(&worker_config, &["switch", "home"]).is_err();
+                let _ = sender.send(recovered);
+            });
+            assert_eq!(
+                receiver.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok(true),
+                "{label}: every command refuses, without blocking"
+            );
+            assert_eq!(snapshot(&root), before, "{label}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// WX-1231G-04: a switch record is exactly what `encode` writes.
+    #[test]
+    fn a_switch_record_is_parsed_exactly() {
+        let journal = SwitchJournal {
+            primary: "/home/u/.config/wayexpand/expansions.toml".into(),
+            from: Some("home".into()),
+            to: "work".into(),
+            before: "a".repeat(64),
+            after: "b".repeat(64),
+        };
+        let text = journal.encode();
+        assert_eq!(SwitchJournal::decode(&text), Some(journal.clone()));
+        assert_eq!(SwitchJournal::decode(&text.replace('\n', "\r\n")), None);
+        assert_eq!(SwitchJournal::decode(text.trim_end_matches('\n')), None);
+        assert_eq!(SwitchJournal::decode(&format!("{text}extra\n")), None);
+        let carriage = SwitchJournal {
+            primary: "/home/u/lib\r.toml".into(),
+            ..journal
+        };
+        assert_eq!(SwitchJournal::decode(&carriage.encode()), None);
     }
 
     /// WX-1231G-02: a switch with no active profile keeps the library
