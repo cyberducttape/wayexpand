@@ -248,14 +248,10 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                         "of the profiles listed as valid, a switch to {} would load{}",
                         layers.would_load.join(", "),
                         if active.is_none() {
-                            // With no profile active a switch replaces the
-                            // library without saving it anywhere. A copy
-                            // always works (`profile create` refuses a
-                            // library that clashes with `snippets.d`).
-                            format!(
-                                " (no profile is active, so a switch does not save the current library: copy {} aside first)",
-                                config_path.display()
-                            )
+                            // With no profile active a switch first saves
+                            // the library as a profile of its own
+                            // (WX-1231G-02).
+                            " (no profile is active, so a switch first saves the current library as a profile `unsaved-<time>`)".to_owned()
                         } else {
                             String::new()
                         }

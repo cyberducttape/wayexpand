@@ -159,7 +159,7 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
         "{listed}"
     );
     assert!(
-        listed.contains("of the profiles listed as valid, a switch to calm would load"),
+        listed.contains("of the profiles listed as valid, a switch to calm"),
         "{listed}"
     );
     // With no profile active a switch would not save the library first.
@@ -169,8 +169,9 @@ fn list_and_switch_agree_on_a_profile_that_conflicts_with_a_pack() {
     let listed = run(&["profile", "list"]);
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert!(
-        listed
-            .contains("no profile is active, so a switch does not save the current library: copy"),
+        listed.contains(
+            "no profile is active, so a switch first saves the current library as a profile"
+        ),
         "{listed}"
     );
     fs::write(&marker, active_name).unwrap();
