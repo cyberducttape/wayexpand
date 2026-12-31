@@ -233,6 +233,7 @@ pub enum SettingKey {
     TerminalPasteAllowMultilineTyping,
     RefusalNotifications,
     IbusTerminalPreedit,
+    IbusPreeditWithoutSurrounding,
     DisabledGroups,
 }
 
@@ -259,6 +260,7 @@ impl SettingKey {
             Self::TerminalPasteAllowMultilineTyping => "terminal_paste_allow_multiline_typing",
             Self::RefusalNotifications => "refusal_notifications",
             Self::IbusTerminalPreedit => "ibus_terminal_preedit",
+            Self::IbusPreeditWithoutSurrounding => "ibus_preedit_without_surrounding",
             Self::DisabledGroups => "disabled_groups",
         }
     }
@@ -504,6 +506,12 @@ pub struct Settings {
     /// need `terminal_paste_allow_multiline_typing`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ibus_terminal_preedit: bool,
+    /// Use IBus preedit for literal triggers in normal, non-sensitive fields,
+    /// so a client with stale surrounding text cannot leave a trigger stuck.
+    /// Possible triggers remain preedit until completed or disproved; no
+    /// client text is deleted. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ibus_preedit_without_surrounding: bool,
     /// Snippet groups that are switched off: their snippets keep their own
     /// `enabled` state but do not expand. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -736,6 +744,7 @@ impl Default for Settings {
             terminal_paste_selection: PasteSelection::Clipboard,
             refusal_notifications: true,
             ibus_terminal_preedit: false,
+            ibus_preedit_without_surrounding: false,
             disabled_groups: Vec::new(),
         }
     }

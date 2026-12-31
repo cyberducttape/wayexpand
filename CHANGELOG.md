@@ -67,6 +67,55 @@ All notable changes to WayExpand are documented here.
 - Fix: a switch with no active profile replaced the library, its only copy,
   without saving it. It is now saved first as a profile `unsaved-<time>`
   (WX-1231G-02).
+- Fix: an IBus engine started with neither `WAYEXPAND_SOCKET` nor
+  `XDG_RUNTIME_DIR` had no pause state to follow and expanded through
+  `wayexpand pause`; it now stays paused and logs why. While this route's
+  engine runs without a usable status, a recorded pause is reported as
+  pending (`wayexpand health` no longer says ready). With nothing running,
+  `wayexpand resume` now records the resume, so an earlier pause does not
+  hold the next start paused; `pause` still records nothing then
+  (WX-1231G-07).
+- Fix: `wayexpand pause` could report success without waiting for a running
+  IBus engine that follows the same pause, when the two environments spelled
+  the route differently (for example an engine started with only
+  `XDG_RUNTIME_DIR` and a client given the default socket in
+  `WAYEXPAND_SOCKET`, or a trailing slash). Engines are now matched by the
+  pause state file and status directory they resolve to; an engine for
+  another socket in the same session is reported instead of being taken for
+  "no engine"; and an empty `WAYEXPAND_SOCKET` counts as unset in the daemon
+  and every client alike (WX-1230E-02). `wayexpand status` and `wayexpand
+  health` on the IBus route take the pause only from the one engine serving
+  the route, and say so when several engines run instead of reporting
+  "paused everywhere" from one of them (WX-1230E-10).
+- Fix: a broker request cut short right after its JSON body (the client's
+  deadline passed before the terminator) could still be run by a broker
+  from an earlier release, which runs a complete body at end of input,
+  while the client reported that the action did not start. The body's
+  closing brace now goes out with the terminator in one write, so a
+  request cut short is never valid JSON for any broker. The size limit is
+  checked before the request is buffered (WX-1231G-08).
+- Fix: a snippet form opened before a pause could still insert after a
+  resume once focus returned to its window, and, while paused, could still
+  send its named action to the broker once the form was submitted. Form
+  work now carries a form authorization that a pause revokes, separate from
+  the keyboard generation that a form's own window legitimately changes; the
+  action is refused at the moment it would start and the result before any
+  output. An action that had already started before the pause is not undone;
+  only its output is discarded (WX-1230E-01). The admission point is the
+  broker request written while the form gate is held, which pause and input
+  also take; that write is now bounded to 250 ms instead of the command's
+  timeout, so a broker that stops reading delays a pause by at most that and
+  the action fails (WX-1230F-08). A pause does not close a form dialog that
+  is already open; submitting it afterwards is refused.
+- Fix: the IBus engine could join another ibus-daemon of the session than
+  the one that launched it (an inherited `IBUS_ADDRESS` or the address file
+  naming a second daemon), where it looked ready but received no keys. It
+  now connects to its launcher's own bus, escaping the address as D-Bus
+  requires, and refuses to serve a bus that is known to belong to another
+  process than its launcher, with a message saying to run `wayexpand ibus
+  restart` (WX-1230-06, WX-1230E-04, WX-1230F-09). An engine started by
+  hand, or whose bus process cannot be identified, connects as before.
+
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
@@ -154,6 +203,23 @@ All notable changes to WayExpand are documented here.
   snippets and library settings. Previously, assigning Konsole to a profile
   written before IBus terminal support was set up turned that support off
   for Konsole. See docs/PROFILES.md.
+- New opt-in setting `ibus_preedit_without_surrounding` (off by default): the
+  IBus engine holds a possible trigger as preedit in ordinary, non-sensitive
+  fields whose surrounding text is missing or unreliable, such as some
+  browser fields, and deletes no client text. A trigger typed over a known
+  selection is committed unchanged, never replaced (WX-1230E-05). A
+  replacement with line breaks or tabs needs
+  `terminal_paste_allow_multiline_typing` in this mode too, because a
+  terminal that is not recognised as one looks like an ordinary field. A snippet
+  form whose helper returns before its field has focus again now waits for
+  that field and its text instead of being dropped, and only that wait (not
+  a busy or reloading context) uses up the form's two seconds (WX-1230E-06).
+- IBus readiness counts a terminal using IBus terminal preedit as a
+  replacement context, though terminals share no surrounding text, so
+  `wayexpand ibus status` no longer fails such a terminal; a terminal whose
+  latest preedit replacement was refused still does not pass, matching
+  `wayexpand why`, and browsers stay fail-closed. Actual insertion remains
+  unverified.
 - `wayexpand ibus status` names the application profile each recent field
   served, or why profile selection paused it, and `--json` (also in doctor
   and the support bundle) includes the engine's profile state: counts,

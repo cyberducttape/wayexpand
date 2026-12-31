@@ -152,8 +152,13 @@ fn render_preserving_source_unvalidated(
 
     let original = &original.settings;
     let settings = &updated.settings;
+    // The list must name every setting: the exhaustive pattern below stops
+    // the build when a new one is added without it, so an edit can never
+    // silently drop a changed setting (WX-1230E-07).
     macro_rules! patch_settings {
-        ($($field:ident),+ $(,)?) => {$({
+        ($($field:ident),+ $(,)?) => {
+            let Settings { $($field: _),+ } = settings;
+            $({
             if original.$field != settings.$field {
                 let item = serialize_item(&settings.$field)?;
                 settings_table_mut(&mut document)?.insert(stringify!($field), item);
@@ -181,6 +186,7 @@ fn render_preserving_source_unvalidated(
         terminal_paste_selection,
         refusal_notifications,
         ibus_terminal_preedit,
+        ibus_preedit_without_surrounding,
         disabled_groups,
     );
 

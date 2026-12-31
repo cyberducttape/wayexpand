@@ -85,6 +85,13 @@ impl ExpansionEngine {
         self.config.settings.ibus_terminal_preedit
     }
 
+    /// Whether ordinary, non-sensitive IBus fields without a usable
+    /// surrounding-text report may hold possible literal triggers as
+    /// preedit. The IBus adapter still refuses regex triggers in this mode.
+    pub fn ibus_preedit_without_surrounding(&self) -> bool {
+        self.config.settings.ibus_preedit_without_surrounding
+    }
+
     pub fn refusal_notifications(&self) -> bool {
         self.config.settings.refusal_notifications
     }

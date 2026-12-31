@@ -57,6 +57,11 @@ pub(super) fn surrounding_window_chars(max_buffer_chars: usize) -> usize {
 }
 
 impl SurroundingText {
+    /// Whether the client reported a noncollapsed selection.
+    pub(super) fn is_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
     pub(super) fn new(text: &str, cursor: usize, anchor: usize, window: usize) -> Option<Self> {
         if anchor != cursor {
             // A selection is never a valid replacement target. Do not retain

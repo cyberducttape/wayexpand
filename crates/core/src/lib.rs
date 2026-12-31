@@ -93,8 +93,8 @@ pub use config::{
 };
 pub use config_identity::config_fingerprint;
 pub use daemon_client::{
-    parse_insert_scheduled_id, DaemonClient, DaemonClientError, DaemonFocus, DaemonOperation,
-    InsertDelivery, InsertFailure,
+    daemon_socket_path_from, parse_insert_scheduled_id, DaemonClient, DaemonClientError,
+    DaemonFocus, DaemonOperation, InsertDelivery, InsertFailure,
 };
 pub use daemon_status::{DaemonRouteState, DaemonStatus};
 pub use effective_library::{

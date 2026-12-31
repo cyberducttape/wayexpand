@@ -784,6 +784,18 @@ mod bounded_frame_tests {
     }
 
     #[test]
+    fn a_request_without_its_terminator_is_refused() {
+        let frame = br#"{"action_id":"a","timeout_ms":1,"inherit_env":false,"env_vars":[],"stdout_capture":false}"#;
+        assert!(matches!(
+            decode_request_frame(&mut &frame[..]),
+            Err(IpcError::InvalidFormat)
+        ));
+        let mut terminated = frame.to_vec();
+        terminated.push(b'\n');
+        assert!(decode_request_frame(&mut &terminated[..]).is_ok());
+    }
+
+    #[test]
     fn bounded_reader_rejects_invalid_utf8_before_json_parsing() {
         let (mut writer, reader) = UnixStream::pair().expect("socket pair");
         let mut reader = BufReader::new(reader);

@@ -680,6 +680,8 @@ struct GuiApp {
     settings_refusal_notifications_inherit: bool,
     settings_ibus_terminal_preedit: bool,
     settings_ibus_terminal_preedit_inherit: bool,
+    settings_ibus_preedit_without_surrounding: bool,
+    settings_ibus_preedit_without_surrounding_inherit: bool,
     /// One stable application filter per line. Editing this list never enables
     /// raw capture; that remains a separate explicit route preference.
     settings_raw_capture_apps: String,
@@ -1114,6 +1116,10 @@ impl GuiApp {
         let settings_ibus_terminal_preedit = config.settings.ibus_terminal_preedit;
         let settings_ibus_terminal_preedit_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::IbusTerminalPreedit);
+        let settings_ibus_preedit_without_surrounding =
+            config.settings.ibus_preedit_without_surrounding;
+        let settings_ibus_preedit_without_surrounding_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::IbusPreeditWithoutSurrounding);
         let settings_raw_capture_apps = config.settings.raw_capture_apps.join("\n");
         let settings_raw_capture_apps_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::RawCaptureApps);
@@ -1303,6 +1309,8 @@ impl GuiApp {
             settings_refusal_notifications_inherit,
             settings_ibus_terminal_preedit,
             settings_ibus_terminal_preedit_inherit,
+            settings_ibus_preedit_without_surrounding,
+            settings_ibus_preedit_without_surrounding_inherit,
             settings_raw_capture_apps,
             settings_raw_capture_apps_inherit,
             settings_font_scale,
