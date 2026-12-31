@@ -14,6 +14,13 @@ wayexpand profile switch work
 `switch` activates a profile as the primary configuration. The current active
 library is checkpointed back to its profile before switching.
 
+`profile list` marks a profile `[valid]` only when `switch` would accept it:
+with the installation settings of the primary library and the snippet layers
+served on top of it (installed packs, organization snippets, `snippets.d`). A
+profile that is fine on its own but defines a trigger one of those layers
+also defines is listed as `[invalid: conflicts with the other snippet
+layers]`.
+
 ### Which settings a profile controls
 
 A profile is a snippet library. Its snippets and its library settings are its

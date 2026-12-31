@@ -108,6 +108,11 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 println!("No profiles yet. Create one with `wayexpand profile create personal`.");
                 return Ok(());
             }
+            // WX-1230E-08: "valid" means a switch would accept it, judged
+            // as `switch` judges it: with the installation settings carried
+            // from the primary library and the snippet layers the daemon
+            // and the IBus engine merge on top. Read-only.
+            let current = Config::load_read_only(&config_path).ok();
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
             {
@@ -123,10 +128,15 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     };
                     let state = match Config::load_read_only(&path) {
                         Ok(loaded) => match wayexpand_core::FleetConfig::validate_library(
-                            loaded.config,
+                            loaded.config.clone(),
                             config_path.parent().unwrap_or_else(|| Path::new(".")),
                         ) {
-                            Ok(()) => "valid",
+                            Ok(()) => match &current {
+                                Some(current) => {
+                                    profile_effective_state(&config_path, current, &loaded)
+                                }
+                                None => "valid",
+                            },
                             Err(_) => "invalid",
                         },
                         Err(_) => "invalid",
@@ -556,6 +566,32 @@ fn activate_profile_text(
             )),
         }
     })
+}
+
+/// A portably valid profile's state in `profile list`, by the checks
+/// `switch` applies (WX-1230E-08): `valid` only when it would be accepted.
+/// A failure the primary library already has in the same way (an unrelated
+/// broken layer) does not make the profile invalid, as for `switch`.
+fn profile_effective_state(
+    config_path: &Path,
+    current: &wayexpand_core::LoadedConfig,
+    profile: &wayexpand_core::LoadedConfig,
+) -> &'static str {
+    let Ok(selected) = wayexpand_core::InstallationSettings::carry_into(profile, current) else {
+        return "invalid";
+    };
+    if wayexpand_core::FleetConfig::validate_library(
+        selected.config.clone(),
+        config_path.parent().unwrap_or_else(|| Path::new(".")),
+    )
+    .is_err()
+    {
+        return "invalid";
+    }
+    match ensure_profile_loads_with_layers(config_path, current, &selected) {
+        Ok(()) => "valid",
+        Err(_) => "invalid: conflicts with the other snippet layers",
+    }
 }
 
 /// Refuse a profile the daemon could not serve. The daemon merges the same

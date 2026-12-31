@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand profile list` (and the GUI's profile menu) could offer a
+  profile as valid that `profile switch` then refused, because it checked
+  the profile only with `snippets.d`. It now applies the switch's own checks,
+  including installed packs and organization snippets, and names a conflict
+  with those layers (WX-1230E-08).
 - Fix: `wayexpand pause` did not stop expansion on the IBus route. There the
   daemon is only a control service and the IBus engine, a separate process,
   matches triggers, so the pause stayed in the daemon. The pause is now a
