@@ -52,6 +52,10 @@ pub enum IbusServiceError {
     Policy(String),
     #[error("could not load snippet layers: {0}")]
     Fleet(String),
+    /// The bus reached is served by another process than the ibus-daemon
+    /// that launched this engine (WX-1230F-09).
+    #[error("the IBus bus this engine reached (process {peer}) is not the ibus-daemon that launched it (process {launcher}); another ibus-daemon is running in this session. Run `wayexpand ibus restart`, or end the extra ibus-daemon")]
+    WrongIbusDaemon { peer: u32, launcher: u32 },
 }
 
 impl From<wayexpand_core::ConfigError> for IbusServiceError {
@@ -1879,7 +1883,10 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     // the engine with the second's address, and the engine joined a daemon
     // the Shell's input method never talks to (WX-1230-06). Then
     // IBUS_ADDRESS, then the address file (manual startup).
-    let launcher = launcher_ibus_address();
+    // Captured once: whether this engine was launched by an ibus-daemon,
+    // and that daemon's bus when it can be read.
+    let launched_by_ibus = parent_is_ibus_daemon();
+    let launcher = launched_by_ibus.then(launcher_ibus_address).flatten();
     let inherited = env::var("IBUS_ADDRESS").ok();
     if let (Some(launcher), Some(inherited)) = (&launcher, &inherited) {
         if launcher != inherited {
@@ -1889,7 +1896,6 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
             );
         }
     }
-    let connecting_to_launcher = launcher.is_some();
     let builder = match launcher.or(inherited) {
         Some(address) => Builder::address(address.as_str())?,
         None => Builder::ibus()?,
@@ -1909,15 +1915,36 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         .ok()
         .and_then(|credentials| credentials.process_id());
     let launcher_pid = std::os::unix::process::parent_id();
-    if connecting_to_launcher && ibus_daemon_pid.is_some_and(|pid| pid != launcher_pid) {
-        // The launcher's own socket led to another process: record it, the
-        // status and `wayexpand ibus status` show both PIDs.
-        warn!("the launcher's IBus socket is served by another process than the launcher");
-    }
     telemetry.set_ibus_connection(ibus_daemon_pid, Some(launcher_pid));
+    // WX-1230F-09: a bus known to be served by another process than the
+    // ibus-daemon that launched this engine is never served: that daemon
+    // issued CreateEngine and forwards keys only to its own engine, so an
+    // engine on another daemon's bus would claim readiness and expand
+    // nothing. The factory is withdrawn and the name never requested. A
+    // peer that cannot be identified (restricted /proc, no credentials)
+    // or an engine started by hand keeps the previous behaviour.
+    if let Some(peer) = ibus_daemon_pid.filter(|pid| launched_by_ibus && *pid != launcher_pid) {
+        *connection_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        return Err(IbusServiceError::WrongIbusDaemon {
+            peer,
+            launcher: launcher_pid,
+        });
+    }
+    if launched_by_ibus && ibus_daemon_pid.is_none() {
+        warn!("the IBus bus's process could not be identified; assuming it is the ibus-daemon that launched this engine");
+    }
     connection.request_name(BUS_NAME)?;
     watch_ibus_connection(&connection);
     Ok(())
+}
+
+/// Whether this engine's parent process is ibus-daemon.
+fn parent_is_ibus_daemon() -> bool {
+    let parent = std::os::unix::process::parent_id();
+    std::fs::read_to_string(format!("/proc/{parent}/comm"))
+        .is_ok_and(|comm| comm.trim_end() == "ibus-daemon")
 }
 
 /// The bus of the ibus-daemon that launched this engine, read from that
@@ -1927,10 +1954,6 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
 /// ibus-daemon or does not hold exactly one listening socket.
 fn launcher_ibus_address() -> Option<String> {
     let parent = std::os::unix::process::parent_id();
-    let comm = std::fs::read_to_string(format!("/proc/{parent}/comm")).ok()?;
-    if comm.trim_end() != "ibus-daemon" {
-        return None;
-    }
     let mut inodes = HashSet::new();
     for entry in std::fs::read_dir(format!("/proc/{parent}/fd")).ok()? {
         let Ok(entry) = entry else { continue };
@@ -1944,15 +1967,15 @@ fn launcher_ibus_address() -> Option<String> {
             }
         }
     }
-    listening_address(&std::fs::read_to_string("/proc/net/unix").ok()?, &inodes)
+    listening_address(&std::fs::read("/proc/net/unix").ok()?, &inodes)
 }
 
 /// A D-Bus address value: bytes other than `-0-9A-Za-z_/.*` are
 /// percent-encoded, as the D-Bus specification requires.
-fn dbus_address_escape(value: &str) -> String {
+fn dbus_address_escape(value: &[u8]) -> String {
     value
-        .bytes()
-        .map(|byte| {
+        .iter()
+        .map(|&byte| {
             if byte.is_ascii_alphanumeric() || b"-_/.*".contains(&byte) {
                 char::from(byte).to_string()
             } else {
@@ -1963,22 +1986,40 @@ fn dbus_address_escape(value: &str) -> String {
 }
 
 /// The D-Bus address of the one listening Unix socket among `inodes` in a
-/// `/proc/net/unix` table.
-fn listening_address(table: &str, inodes: &HashSet<String>) -> Option<String> {
+/// `/proc/net/unix` table, read as bytes: the path is everything after the
+/// inode field's single separator, so repeated spaces and bytes that are
+/// not UTF-8 are kept (and escaped) exactly (WX-1230F-09).
+fn listening_address(table: &[u8], inodes: &HashSet<String>) -> Option<String> {
     /// `__SO_ACCEPTCON`: the socket listens.
     const LISTENING: u32 = 0x0001_0000;
-    let mut found = table.lines().skip(1).filter_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let flags = u32::from_str_radix(fields.get(3)?, 16).ok()?;
-        if flags & LISTENING == 0 || !inodes.contains(*fields.get(6)?) {
-            return None;
-        }
-        let path = fields.get(7..).filter(|rest| !rest.is_empty())?.join(" ");
-        Some(match path.strip_prefix('@') {
-            Some(name) => format!("unix:abstract={}", dbus_address_escape(name)),
-            None => format!("unix:path={}", dbus_address_escape(&path)),
-        })
-    });
+    let mut found = table
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            // Seven space-separated fields, then one space, then the path.
+            let mut rest = line;
+            let mut fields = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let start = rest.iter().position(|&byte| byte != b' ')?;
+                rest = &rest[start..];
+                let end = rest
+                    .iter()
+                    .position(|&byte| byte == b' ')
+                    .unwrap_or(rest.len());
+                fields.push(&rest[..end]);
+                rest = &rest[end..];
+            }
+            let flags = u32::from_str_radix(std::str::from_utf8(fields[3]).ok()?, 16).ok()?;
+            let inode = std::str::from_utf8(fields[6]).ok()?;
+            if flags & LISTENING == 0 || !inodes.contains(inode) {
+                return None;
+            }
+            let path = rest.strip_prefix(b" ").filter(|path| !path.is_empty())?;
+            Some(match path.strip_prefix(b"@") {
+                Some(name) => format!("unix:abstract={}", dbus_address_escape(name)),
+                None => format!("unix:path={}", dbus_address_escape(path)),
+            })
+        });
     let address = found.next()?;
     found.next().is_none().then_some(address)
 }
@@ -3109,7 +3150,13 @@ replacement = "signature"
             0000000000000000: 00000002 00000000 00010000 0001 01 101 /home/u/.cache/ibus/dbus-AbC\n\
             0000000000000000: 00000003 00000000 00000000 0001 03 102\n\
             0000000000000000: 00000002 00000000 00010000 0001 01 103 @/tmp/dbus-other\n\
-            0000000000000000: 00000002 00000000 00010000 0001 01 104 /run/user/1/with space\n";
+            0000000000000000: 00000002 00000000 00010000 0001 01 104 /run/user/1/with space\n\
+            0000000000000000: 00000002 00000000 00010000 0001 01 105 /run/user/1/two  spaces\n";
+        let mut bytes = table.as_bytes().to_vec();
+        bytes.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 106 /run/\xff\n",
+        );
+        let table = bytes.as_slice();
         let set = |inodes: &[&str]| inodes.iter().map(|inode| inode.to_string()).collect();
         assert_eq!(
             listening_address(table, &set(&["101", "102"])).as_deref(),
@@ -3126,10 +3173,19 @@ replacement = "signature"
         assert_eq!(listening_address(table, &set(&["102"])), None);
         assert_eq!(listening_address(table, &set(&["999"])), None);
         assert_eq!(listening_address(table, &set(&["101", "103"])), None);
-        // Address syntax characters in a path never end the value early.
-        assert_eq!(dbus_address_escape("/a,b=c;d%e"), "/a%2cb%3dc%3bd%25e");
+        // Repeated spaces are kept; bytes that are not UTF-8 are escaped.
         assert_eq!(
-            dbus_address_escape("/tmp/dbus-AZaz09_.*"),
+            listening_address(table, &set(&["105"])).as_deref(),
+            Some("unix:path=/run/user/1/two%20%20spaces")
+        );
+        assert_eq!(
+            listening_address(table, &set(&["106"])).as_deref(),
+            Some("unix:path=/run/%ff")
+        );
+        // Address syntax characters in a path never end the value early.
+        assert_eq!(dbus_address_escape(b"/a,b=c;d%e"), "/a%2cb%3dc%3bd%25e");
+        assert_eq!(
+            dbus_address_escape(b"/tmp/dbus-AZaz09_.*"),
             "/tmp/dbus-AZaz09_.*"
         );
     }
