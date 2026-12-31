@@ -284,11 +284,11 @@ impl ProfileAssignments {
             Ok(ProfileOwnership::Other(owner)) => {
                 Err(ProfileAssignmentsError::ForeignOwner { owner })
             }
-            // Fail closed: assignments that may be another library's are
-            // not served, and this library's own may not be either.
-            Ok(ProfileOwnership::Unattributed(other)) => Err(ProfileAssignmentsError::Owner(
-                format!("which library these profiles belong to is not recorded, and another library ({other}) is beside this one; run `wayexpand profile claim` with the library they belong to"),
-            )),
+            // Unbound beside another library (an older release's
+            // directory): served as that release served it, rather than
+            // pausing everything; only the CLI refuses to bind it
+            // implicitly, since a wrong binding could write over a profile.
+            Ok(ProfileOwnership::Unattributed(_)) => Self::load(&profile_assignments_path(primary)),
             Err(error) => Err(ProfileAssignmentsError::Owner(error)),
         }
     }
@@ -633,6 +633,9 @@ pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
     match marker.and_then(|marker| marker.owner) {
         Some(owner) if Some(&owner) == ours.as_ref() => Ok(ProfileOwnership::Ours),
         Some(owner) => Ok(ProfileOwnership::Other(owner)),
+        // Unbound. A directory holding no profile (just created, or left
+        // empty) is nobody's to mix up.
+        None if !holds_a_profile(&root) => Ok(ProfileOwnership::Ours),
         None => Ok(match other_snippet_library_beside(primary) {
             None => ProfileOwnership::Ours,
             Some(other) => ProfileOwnership::Unattributed(other),
@@ -640,12 +643,26 @@ pub fn profile_ownership(primary: &Path) -> Result<ProfileOwnership, String> {
     }
 }
 
-/// The name of another file beside `primary` that may be a snippet
-/// library, if any (WX-1231G-01). Any other `.toml` file there counts,
-/// failing closed, unless it is `primary` itself under another name (a
-/// link to it, or its link target), the target of a profile link, or
-/// parses as TOML with none of a library's top-level keys (the GUI's and
-/// broker's own settings files).
+/// Whether a profiles directory holds any `.toml` file (a profile or the
+/// assignments).
+fn holds_a_profile(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("toml")
+        })
+    })
+}
+
+/// The name of another file beside `primary` that is a snippet library,
+/// if any (WX-1231G-01): a `.toml` file that parses with snippets or
+/// hotkeys, unless it is `primary` itself under another name (a link to
+/// it, or its link target) or the target of a profile link. Settings
+/// files, notes and files that do not parse are not libraries anyone
+/// serves.
 pub fn other_snippet_library_beside(primary: &Path) -> Option<String> {
     let directory = primary.parent()?;
     let ours = primary.file_name()?;
@@ -667,9 +684,8 @@ pub fn other_snippet_library_beside(primary: &Path) -> Option<String> {
     })
 }
 
-/// Whether `path` may be a snippet library: anything but a regular file
-/// of at most 1 MiB that parses as TOML without an `expansion`, `hotkey`,
-/// `settings` or `organization` key. Opened without blocking.
+/// Whether `path` is a regular file of at most 1 MiB that parses as TOML
+/// with an `expansion` or `hotkey` key. Opened without blocking.
 fn may_be_snippet_library(path: &Path) -> bool {
     const LIMIT: u64 = 1024 * 1024;
     let Ok(file) = OpenOptions::new()
@@ -685,14 +701,13 @@ fn may_be_snippet_library(path: &Path) -> bool {
     }
     let mut text = String::new();
     if file.take(LIMIT + 1).read_to_string(&mut text).is_err() || text.len() as u64 > LIMIT {
-        return true;
+        return false;
     }
-    match toml::from_str::<toml::Table>(&text) {
-        Ok(table) => ["expansion", "hotkey", "settings", "organization"]
+    toml::from_str::<toml::Table>(&text).is_ok_and(|table| {
+        ["expansion", "hotkey"]
             .iter()
-            .any(|key| table.contains_key(*key)),
-        Err(_) => true,
-    }
+            .any(|key| table.contains_key(*key))
+    })
 }
 
 /// Read a profiles directory's marker through one descriptor: opened
@@ -1024,12 +1039,13 @@ mod tests {
         std::fs::write(dir.join("broker.toml"), "[broker]\nstrict_env = true\n").unwrap();
         std::fs::write(dir.join("gui-setup.toml"), "route = \"x\"\n").unwrap();
         std::fs::write(dir.join("notes.txt"), "[[expansion]]\n").unwrap();
+        std::fs::write(dir.join("settings.toml"), "[settings]\n").unwrap();
+        std::fs::write(dir.join("broken.toml"), "[[expansion]]\nnot = [valid").unwrap();
         assert_eq!(super::other_snippet_library_beside(&primary), None);
         for (name, text) in [
             ("spaced.toml", "[[ expansion ]]\ntrigger = \"a\"\n"),
             ("inline.toml", "expansion = [{ trigger = \"a\" }]\n"),
-            ("settings.toml", "[settings]\n"),
-            ("broken.toml", "not = [valid"),
+            ("keys.toml", "[[hotkey]]\n"),
         ] {
             let path = dir.join(name);
             std::fs::write(&path, text).unwrap();
