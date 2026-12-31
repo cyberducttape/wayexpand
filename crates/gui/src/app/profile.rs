@@ -127,9 +127,19 @@ impl GuiApp {
                 self.perform_reload();
                 // After the reload request, so its "reload running" does not
                 // replace the result; the notice above outlasts later ones.
-                self.status = match &notices {
+                // A reload that could not be requested (an error or a full
+                // queue) stays visible: the switch worked, the reload did
+                // not start.
+                let result = match &notices {
                     Some(notices) => Status::warning(format!("Active profile: {name}. {notices}")),
                     None => Status::success(format!("Active profile: {name}")),
+                };
+                self.status = if self.status.is_error() {
+                    Status::error(format!("{}. {}", result.text(), self.status.text()))
+                } else if self.status.is_warning() {
+                    result.with_caveat(self.status.text())
+                } else {
+                    result
                 };
                 self.profile_loaded = false;
                 self.start_profile_operation(ProfileOperation::List);
@@ -253,6 +263,27 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         (GuiApp::load(path.clone()).unwrap(), path)
+    }
+
+    /// A switch's result never hides a reload that could not be requested:
+    /// the switch worked, but the GUI did not reload the library.
+    #[test]
+    fn a_switch_keeps_a_reload_that_could_not_start_visible() {
+        let (mut app, path) = profile_test_app("reload-error");
+        app.runtime_sender = None;
+        app.runtime_unavailable = false;
+        app.pending_reload_revision = None;
+        app.finish_profile_operation(
+            ProfileOperation::Switch("work".into()),
+            Ok(ProfileOutput {
+                stdout: String::new(),
+                notices: Vec::new(),
+            }),
+        );
+        app.profile_receiver = None;
+        assert!(app.status.is_error(), "{}", app.status.text());
+        assert!(app.status.text().starts_with("Active profile: work. "));
+        let _ = std::fs::remove_file(path);
     }
 
     /// WX-1230F-05: a switch's warning outlasts the reload status that

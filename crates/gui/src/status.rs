@@ -70,6 +70,10 @@ impl Status {
         self.tone == StatusTone::Error
     }
 
+    pub(crate) fn is_warning(&self) -> bool {
+        self.tone == StatusTone::Warning
+    }
+
     pub(crate) fn is_success(&self) -> bool {
         self.tone == StatusTone::Success
     }
