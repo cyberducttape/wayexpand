@@ -1,6 +1,10 @@
 //! WX-1230E-03 / WX-1230F-02: a `profile switch` process killed at each
 //! step (abort: no destructor, no rollback) never leads a later profile
 //! command to checkpoint one profile's library over another's.
+//!
+//! Debug builds only: release builds compile the crash hook out, and CI
+//! also runs the tests in release mode.
+#![cfg(debug_assertions)]
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
