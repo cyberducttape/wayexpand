@@ -1707,6 +1707,7 @@ fn input_method_stage_status(
             | "output_submitted_unverified"
             | "surrounding_text_mismatch"
             | "replacement_blocked_by_policy"
+            | "multiline_consent_required"
             | "replacement_not_allowed"
             | "replacement_consent_unknown"
             | "field_input_not_observed"

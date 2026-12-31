@@ -1567,6 +1567,15 @@ impl IbusEngineAdapter {
                         && self.held_confirms_with_consent(delivered.as_str(), &result)
                     {
                         self.last_replacement_state = Some(IbusReplacementState::Refused);
+                        // Only when nothing else would refuse it: a limit,
+                        // a {{cursor}} or the compatibility mode records its
+                        // own Policy refusal here, so the user is never told
+                        // to weaken a safeguard that would not help.
+                        if !self.output_admitted(&result) {
+                            self.engine.restore_deferred_match(&result.matched_text);
+                            policy_blocked = true;
+                            continue;
+                        }
                         self.note_terminal_state();
                         self.note(|telemetry, field| {
                             telemetry.refusal(field, IbusRefusal::MultilineConsent)
@@ -3890,6 +3899,27 @@ replacement = "Thanks for reaching out."
         let mut client = Terminal::default();
         client.type_text(&mut adapter, ";two");
         assert_eq!(client.sent, "line1\nrm -rf x");
+        // Over ibus_commit_max_chars as well: the limit is what refuses it,
+        // so the verdict never asks for the multiline consent.
+        let config = Config::parse(&format!(
+            "[settings]\nibus_preedit_without_surrounding = true\nibus_commit_max_chars = 5\n{snippet}"
+        ))
+        .unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        let telemetry = Arc::new(IbusTelemetry::new());
+        adapter.set_telemetry(Arc::clone(&telemetry));
+        adapter.focus_in();
+        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+        adapter.set_content_type(0, 0);
+        adapter.set_surrounding_text("", 0, 0);
+        let mut client = Terminal::default();
+        client.type_text(&mut adapter, ";two");
+        assert_eq!(client.sent, ";two");
+        let field = telemetry.snapshot().recent_fields.last().cloned().unwrap();
+        assert_eq!(field.last_refusal, Some(IbusRefusal::Policy));
     }
 
     #[test]
