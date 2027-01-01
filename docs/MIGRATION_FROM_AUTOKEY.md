@@ -33,8 +33,9 @@ The importer supports abbreviations and aliases, immediate versus
 delimiter-confirmed triggers, case propagation, descriptions, folder
 categories, and AutoKey's `<cursor>` marker. It omits Python scripts, hotkeys,
 window filters, case-insensitive and inside-word matching, prompted phrases,
-custom abbreviation boundary rules, mixed trigger modes, and dynamic macros
-that WayExpand cannot faithfully or safely translate.
+custom abbreviation boundary rules, mixed trigger modes, phrases that press
+keys (`<tab>`, `<enter>`, `<ctrl>+v`) unless AutoKey pastes them, and dynamic
+macros that WayExpand cannot faithfully or safely translate.
 Permissive mode reports omitted entries; `--strict` stops at the first one.
 Review the report before replacing an existing library.
 

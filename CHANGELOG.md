@@ -27,6 +27,35 @@ All notable changes to WayExpand are documented here.
   than a minute of such pauses is refused before the trigger is erased.
   Stopping the daemon within a second of typing such characters can
   take up to 1 second.
+- Fix: pasting several lines into the terminal editor (`wayexpand-ui`) saved
+  the first line and ran the rest as commands, so a pasted `dd` deleted a
+  snippet. Pasted text now only ever goes into the open input.
+- Fix: editing a snippet with `E` in the terminal editor saved the line break
+  that vi and nano end a file with, so the snippet pressed Enter after its
+  text. That line break is now removed unless the snippet already had one.
+- Fix: in the snippet form, Enter inserted the snippet even while picking from
+  an open choice list or calendar (with the old value) or with Cancel focused.
+  Enter now picks or cancels there, and Escape closes an open list first.
+- Fix: `wayexpand sync` said "pulled remote changes" (`"pulled": true` with
+  `--json`) even when the remote had nothing new.
+- Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many
+  levels of symbolic links" when `expansions.toml` is a symlink, as dotfile
+  managers make it. They now copy the file it points to.
+- Fix: an AutoKey phrase that presses keys (`user<tab>pass<enter>`) was
+  reported as imported but typed those names as text. Such phrases are now
+  left out with the reason. Phrases AutoKey pastes keep such text. The import
+  summary also counted each phrase left out twice under "need review".
+- An Espanso import that fails now names the match or the file to fix. It
+  gave numbers of converted snippets ("expansions 1 and 2"), a random ID, or
+  a line number without saying which file of a directory it was in.
+- `wayexpand status`, `reload`, `stop` and `insert` now say when the background service
+  is not running and what to do next, instead of only the socket error, and
+  point to `wayexpand ibus status` when the IBus engine runs without it. The
+  exit code is unchanged.
+- Fix: with Git's `log.showSignature` set, `wayexpand sync` refused to push
+  signed commits, naming the signature text as a file outside the library.
+  With `log.showRoot=false`, a first push did not check the first commit's
+  files. Sync's checks no longer depend on those settings.
 - Fix: a profile switch (or `profile create`) replaced the outgoing
   profile's saved file with the current library even if a sync tool or a
   second editor had changed that file since it was activated, losing that

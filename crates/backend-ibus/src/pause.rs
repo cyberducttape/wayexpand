@@ -198,6 +198,12 @@ fn engine_route(environ: &[u8], ours: Option<&RouteIdentity>) -> EngineRoute {
 /// gone (exited during the scan) is skipped; any other failure to inspect
 /// one is an error, never taken for absence. A process whose environment
 /// cannot be read is counted as serving this route.
+/// Whether an IBus engine runs on this control route: it expands without
+/// the background service.
+pub fn engine_running() -> bool {
+    engine_processes().is_ok_and(|engines| !engines.this_route.is_empty())
+}
+
 fn engine_processes() -> std::io::Result<EngineScan> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
@@ -489,7 +495,9 @@ pub fn current_pause_agreement(
 /// Whether `error` means no daemon is listening (as opposed to a live
 /// daemon that is busy or failed): only then may the state be recorded
 /// without it.
-fn daemon_absent(error: &wayexpand_core::DaemonClientError) -> bool {
+/// Whether nothing listens on the control socket, rather than a daemon that
+/// is busy or failed.
+pub fn daemon_absent(error: &wayexpand_core::DaemonClientError) -> bool {
     matches!(
         error,
         wayexpand_core::DaemonClientError::Connect { source, .. }

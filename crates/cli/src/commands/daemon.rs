@@ -4,6 +4,22 @@ use super::Args;
 use crate::*;
 use std::io::IsTerminal;
 
+/// What to say when nothing listens on the control socket: the next step,
+/// not only the socket error. An IBus engine expands without the service,
+/// so its absence alone does not mean WayExpand is off.
+pub(crate) fn not_running_message(
+    error: &str,
+    ibus_engine_running: bool,
+    services: &crate::services::ServiceInventory,
+) -> String {
+    let next = if ibus_engine_running {
+        "WayExpand's IBus engine is running without it; see `wayexpand ibus status`.".to_owned()
+    } else {
+        services.start_advice()
+    };
+    format!("the WayExpand background service is not running ({error})\n{next}")
+}
+
 pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
     let status_argument = args.next();
     let requested_json = status_argument.as_deref() == Some("--json");
@@ -35,7 +51,7 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
         "stop" => wayexpand_core::DaemonOperation::Stop,
         _ => return Err(daemon_error("unknown daemon operation")),
     };
-    let response = control_operation(operation)?;
+    let response = required_control_operation(operation)?;
     if let Some(message) = response
         .strip_prefix("error=policy\nmessage=")
         .map(str::trim)
@@ -249,7 +265,7 @@ pub(crate) fn insert_command(args: impl Iterator<Item = String>) -> Result<()> {
     let operation = if verified {
         // Bind the insert to the window focused now; the daemon refuses it
         // if focus has moved by the time it would type.
-        let response = control_operation(wayexpand_core::DaemonOperation::Focus)?;
+        let response = required_control_operation(wayexpand_core::DaemonOperation::Focus)?;
         let focus = wayexpand_core::DaemonFocus::parse(&response)
             .ok_or_else(|| daemon_error("daemon returned an unreadable focus response"))?;
         let (generation, token) = focus.verified_target().ok_or_else(|| {
@@ -266,7 +282,7 @@ pub(crate) fn insert_command(args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         wayexpand_core::DaemonOperation::Insert { trigger }
     };
-    let response = control_operation(operation)?;
+    let response = required_control_operation(operation)?;
     if response.trim_end() != "insert scheduled" {
         return Err(daemon_error(format!(
             "daemon refused the insert: {}",

@@ -294,6 +294,24 @@ fn control_operation(operation: wayexpand_core::DaemonOperation) -> Result<Strin
         .map_err(|error| daemon_error(error.to_string()))
 }
 
+/// [`control_operation`] for a command that cannot go on without the
+/// service: when nothing listens, the error says so and what to do next.
+fn required_control_operation(operation: wayexpand_core::DaemonOperation) -> Result<String> {
+    wayexpand_core::DaemonClient::from_environment()
+        .and_then(|client| client.execute(operation))
+        .map_err(|error| {
+            daemon_error(if wayexpand_backend_ibus::pause::daemon_absent(&error) {
+                commands::daemon::not_running_message(
+                    &error.to_string(),
+                    wayexpand_backend_ibus::pause::engine_running(),
+                    &services::ServiceInventory::probe(),
+                )
+            } else {
+                error.to_string()
+            })
+        })
+}
+
 /// The command being run, so a usage error can point at its help.
 static CURRENT_COMMAND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
