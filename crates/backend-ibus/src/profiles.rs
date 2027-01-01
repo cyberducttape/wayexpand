@@ -358,9 +358,11 @@ pub(crate) enum Currency {
 }
 
 /// Identity of one file's metadata: device, inode, size, modification time
-/// and change time. The change time moves on a permission repair (chmod
-/// 600), which the loader requires and which leaves the content alone.
-type MetadataStamp = (u64, u64, u64, i64, i64, i64, i64);
+/// and change time, then mode and owner. A permission repair (chmod 600),
+/// which the loader requires, leaves the content alone and moves only the
+/// change time, and two changes within one tick of a coarse filesystem
+/// clock share that; so the permissions are compared themselves.
+type MetadataStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
 
 /// Identity of one source file: the path itself and, for a symlinked
 /// library, the file it resolves to, so an edit to the target is seen.
@@ -375,6 +377,8 @@ fn metadata_stamp(metadata: &std::fs::Metadata) -> MetadataStamp {
         metadata.mtime_nsec(),
         metadata.ctime(),
         metadata.ctime_nsec(),
+        metadata.mode(),
+        metadata.uid(),
     )
 }
 
@@ -1181,6 +1185,28 @@ mod tests {
 
     /// when it changes, pauses an application whose profile cannot load,
     /// and keeps the last valid assignments when the file is rejected.
+    /// Filesystem clocks can be coarse (4 ms on some kernels), so a chmod
+    /// right after another can leave the change time as it was. The stamp
+    /// must differ even then, or a repaired profile would stay paused.
+    #[test]
+    fn a_permission_repair_changes_the_stamp_within_one_clock_tick() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = private_temp_root("wayexpand-ibus-stamp");
+        private_dir(&root);
+        let path = root.join("work.toml");
+        private_file(&path, "");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            metadata_stamp(&std::fs::metadata(&path).unwrap())
+        };
+        let insecure = set_mode(0o644);
+        let mut repaired = set_mode(0o600);
+        // Model the shared tick.
+        (repaired.5, repaired.6) = (insecure.5, insecure.6);
+        assert_ne!(insecure, repaired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_loader_follows_profile_edits_and_fails_closed() {
         let root = private_temp_root("wayexpand-ibus-profiles");

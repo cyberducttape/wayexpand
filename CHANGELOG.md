@@ -41,6 +41,12 @@ All notable changes to WayExpand are documented here.
 - Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many
   levels of symbolic links" when `expansions.toml` is a symlink, as dotfile
   managers make it. They now copy the file it points to.
+- Fix: a profile, library or snippet layer whose permissions were repaired
+  (`chmod 600`) right after they were broken could stay refused until its next
+  edit, on systems whose filesystem clock is coarse. The change was noticed
+  only through the file's change time, which the two steps then share. The
+  mode and owner are now compared too. The test for this also failed on
+  Launchpad's builders, which stopped the daily Ubuntu packages.
 - Fix: an AutoKey phrase that presses keys (`user<tab>pass<enter>`) was
   reported as imported but typed those names as text. Such phrases are now
   left out with the reason. Phrases AutoKey pastes keep such text. The import

@@ -859,6 +859,10 @@ impl FleetConfig {
                     metadata.dev().hash(&mut hasher);
                     metadata.ctime().hash(&mut hasher);
                     metadata.ctime_nsec().hash(&mut hasher);
+                    // A permission repair can share a coarse clock tick with
+                    // the previous change and leave the ctime as it was.
+                    metadata.mode().hash(&mut hasher);
+                    metadata.uid().hash(&mut hasher);
                 }
                 Err(error) => {
                     b"unreadable".hash(&mut hasher);

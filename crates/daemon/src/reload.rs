@@ -1261,6 +1261,7 @@ fn standard_fleet_content_signature(policy: &OrganizationPolicy) -> u64 {
                             metadata.ino().hash(&mut hasher);
                             metadata.ctime().hash(&mut hasher);
                             metadata.ctime_nsec().hash(&mut hasher);
+                            metadata.mode().hash(&mut hasher);
                         }
                     }
                 }
