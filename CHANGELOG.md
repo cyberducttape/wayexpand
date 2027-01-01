@@ -4,6 +4,8 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand sync` said "pulled remote changes" (`"pulled": true` with
+  `--json`) even when the remote had nothing new.
 - Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many
   levels of symbolic links" when `expansions.toml` is a symlink, as dotfile
   managers make it. They now copy the file it points to.

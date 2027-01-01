@@ -1327,7 +1327,13 @@ fn sync_with_layer_check(
                  unchanged. Run the sync again"
             );
         }
-        report.pulled = true;
+        // Only commits this library did not already have were pulled.
+        report.pulled = !git(
+            &directory,
+            &["merge-base", "--is-ancestor", &fetched_revision, &before],
+        )?
+        .status
+        .success();
         restrict_library_permissions(&directory, primary);
     }
     verify_outgoing_paths(
@@ -2018,6 +2024,9 @@ mod tests {
 
         assert!(report.pulled && report.pushed);
         assert!(directory.join("snippets.d/team.toml").is_file());
+        // Nothing new on the remote: nothing was pulled.
+        let report = sync(&config_path).expect("an up-to-date library syncs");
+        assert!(!report.committed && !report.pulled, "{report:?}");
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
     }
