@@ -262,8 +262,9 @@ input from a physical keyboard.
 | An outside edit to the active profile's saved copy (a sync tool, a second editor) | Integration | `an_outside_edit_to_the_active_checkpoint_is_kept`: the edit is kept as `<profile>-edited-<time>` before the checkpoint replaces it (#550) | A real sync tool |
 | A switch killed at each step | Integration (the real binary, aborted) | `a_switch_killed_at_any_step_never_overwrites_a_profile`, `an_ambiguous_interrupted_switch_keeps_every_copy` (#550) | Power loss on a real disk |
 | A failing commit primitive during a switch | Integration (core's real commit, one primitive failing) | `a_switch_whose_commit_fails_is_told_apart_and_settled`: exchange failure, rollback after an outside edit, failed rollback, failed directory sync (#552) | A real disk returning EIO or ENOSPC |
-| Profile actions offered only when they would go ahead | Integration and unit | `list_reports_whether_a_change_would_go_ahead`, `a_list_judged_across_a_change_is_unknown`, GUI `a_list_that_blocks_changes_disables_them` (#551) | A GUI session |
-| Every form outcome wakes a context parked behind the form | Integration (a real helper process) | `every_form_outcome_wakes_the_host_and_resets` (#553) | A real form dialog with a real IBus context |
+| Profile actions offered only when they would go ahead | Integration and unit | `list_reports_whether_a_change_would_go_ahead`, `a_list_judged_across_a_change_is_unknown`, GUI `a_list_that_blocks_changes_disables_them`, `a_list_that_fails_withdraws_profile_changes` (#551) | A GUI session |
+| Every form outcome raises the completion notifier and leaves no form open | Integration (a real helper process, core only) | `every_form_outcome_wakes_the_host_and_resets` (#553) | |
+| A form without a result inserts nothing, and the next one is delivered once | Integration (the real completion pump on a private bus) | `a_form_without_a_result_emits_nothing_and_the_next_one_is_delivered` (#553) | A real form dialog with a real IBus context; another completion parked behind an open form, which only `a_completion_during_an_open_form_is_parked_not_polled` covers, with the form simulated |
 | Pause and resume while a form is open | Unit | `a_pause_and_resume_while_a_form_is_open_revokes_it`, `a_revoked_form_never_sends_its_broker_action`, `a_routing_pause_during_a_form_excursion_keeps_the_form` | A real desktop session |
 
 #### User-run desktop check
@@ -274,18 +275,29 @@ distribution, desktop and version, then:
 
 1. `wayexpand version`, `wayexpand status` and `wayexpand ibus` (on GNOME
    or KDE with IBus): record the route they report.
-2. Profiles, on a scratch copy so your own library and profiles are not
-   touched: `mkdir -m 700 ~/wx-check`, copy your library there as
-   `~/wx-check/expansions.toml`, and end each `wayexpand profile` command
-   below with that path. Run `profile create test-a`, then edit
-   `~/wx-check/profiles/test-a.toml` with any editor, then run
-   `profile create test-b`. Expected: a `note:` that the edited version was
-   kept as profile `test-a-edited-<time>`, which `profile list` shows.
-   Delete `~/wx-check` afterwards.
+2. Profiles, in a new scratch directory with harmless sample snippets, so
+   your own library and profiles are not touched. In one terminal:
+
+   ```sh
+   check=$(mktemp -d)    # private to you; its name is new
+   printf '[[expansion]]\ntrigger = ";check"\nreplacement = "ok"\n' > "$check/expansions.toml"
+   chmod 600 "$check/expansions.toml"
+   wayexpand profile create test-a "$check/expansions.toml"
+   echo '# edited by hand' >> "$check/profiles/test-a.toml"
+   wayexpand profile create test-b "$check/expansions.toml"
+   wayexpand profile list "$check/expansions.toml"
+   ```
+
+   Expected: the second `create` prints a `note:` that the edited version was
+   kept as profile `test-a-edited-<time>`, and the list shows it. Then remove
+   the directory: `echo "$check"` should print the new directory under `/tmp`;
+   if it does, run `rm -r -- "$check"`.
 3. Forms: type a snippet with `{{field:...}}` in a text editor. While the
    form is open, run `wayexpand pause` and then `wayexpand resume`, then
    submit the form. Expected: nothing is inserted. Type the trigger again
-   and submit: the text is inserted once, in the editor.
-4. Attach `wayexpand support-bundle` output (it is redacted) with the
-   result of each step: passed, failed, or not tested.
-
+   and submit: the text is inserted once, in the editor. If anything goes
+   wrong in between, run `wayexpand resume`; `wayexpand status` then shows
+   whether expansion is still paused.
+4. Attach `wayexpand support-bundle` output with the
+   result of each step: passed, failed, or not tested. It is redacted, but
+   read it before you share it.
