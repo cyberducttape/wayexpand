@@ -22,6 +22,10 @@ All notable changes to WayExpand are documented here.
   upper-casing changed the length of the text (`ß` becomes `SS`), and
   snippets that open a form ignored the setting. The form's preview now
   shows the casing that is inserted.
+- Fix: `d` and `w` offsets in local and named time zones (`{{local_date+1d}}`,
+  `{{date+90d@Europe/Berlin}}`) were 24-hour steps, so around midnight a
+  date across a daylight saving change could be one day off. They are now
+  calendar days at the same clock time; `h` and `m` stay elapsed time.
 - Fix: the GUI's matcher preview placed the cursor inside emoji made of
   several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile
