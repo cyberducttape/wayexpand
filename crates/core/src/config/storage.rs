@@ -24,6 +24,16 @@ pub(super) fn save_atomic_serialized_relative_if_revision_matches(
     serialized: &[u8],
     expected: &ConfigRevision,
 ) -> Result<(), ConfigError> {
+    #[cfg(debug_assertions)]
+    if let Some(fault) = std::env::var_os("WAYEXPAND_TEST_STORAGE_FAULT") {
+        return save_with_test_fault(
+            resolved,
+            file_name,
+            serialized,
+            expected,
+            &fault.to_string_lossy(),
+        );
+    }
     save_atomic_serialized_relative_with_revision_and_hooks(
         resolved,
         file_name,
@@ -32,6 +42,79 @@ pub(super) fn save_atomic_serialized_relative_if_revision_matches(
         |directory| directory.sync_all(),
         || {},
         || {},
+    )
+}
+
+/// A conditional save with a real commit primitive failing, for other
+/// crates' integration tests (WX-1231G-02): debug builds only, selected by
+/// `WAYEXPAND_TEST_STORAGE_FAULT`, so a release build never honours it.
+///
+/// * `sync-after-commit`: the directory sync after the replacement fails
+///   (the new file is live; its durability is uncertain).
+/// * `exchange-fails`: the exchange itself fails; nothing is replaced.
+/// * `edit-then-rollback`: an outside edit lands in place after the
+///   revision check; the exchange displaces it and swaps it back.
+/// * `edit-then-rollback-fails`: the same, but the swap back fails, so
+///   this save stays live and the edit is kept as a conflict file.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn save_with_test_fault(
+    resolved: &Path,
+    file_name: &str,
+    serialized: &[u8],
+    expected: &ConfigRevision,
+    fault: &str,
+) -> Result<(), ConfigError> {
+    // A misspelt fault, or an edit that could not be made, must not pass for
+    // a save that met its fault.
+    assert!(
+        [
+            "sync-after-commit",
+            "exchange-fails",
+            "edit-then-rollback",
+            "edit-then-rollback-fails",
+        ]
+        .contains(&fault),
+        "unknown WAYEXPAND_TEST_STORAGE_FAULT {fault:?}"
+    );
+    let mut exchanges = 0u32;
+    let mut exchange = |parent: &fs::File, from: &str, to: &str| {
+        exchanges += 1;
+        match (fault, exchanges) {
+            ("exchange-fails", 1) | ("edit-then-rollback-fails", 2) => Err(rustix::io::Errno::IO),
+            _ => real_exchange(parent, from, to),
+        }
+    };
+    let mut sync = |directory: &fs::File| {
+        if fault == "sync-after-commit" {
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            directory.sync_all()
+        }
+    };
+    let mut before_commit = || {
+        if fault.starts_with("edit-then-rollback") {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(resolved)
+                .and_then(|mut file| file.write_all(b"\n# outside edit\n"))
+                .expect("the outside edit of a storage fault test");
+        }
+    };
+    save_with_commit_ops(
+        resolved,
+        file_name,
+        serialized,
+        Some(expected),
+        &mut sync,
+        &mut || {},
+        &mut before_commit,
+        CommitOps {
+            exchange: &mut exchange,
+            link: &mut real_link,
+            restrict: &mut real_restrict,
+            point: &mut |_| {},
+        },
     )
 }
 
