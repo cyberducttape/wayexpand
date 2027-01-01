@@ -43,6 +43,21 @@ library's content, or dropped with `--no-active` (which also replaces an
 unreadable `profiles/active`); nothing is written over a profile. Claiming
 profiles the library already owns changes nothing.
 
+`profile list` marks a profile `[valid]` only when `switch` would accept it:
+with the installation settings of the primary library and the snippet layers
+served on top of it (installed packs, organization snippets, `snippets.d`). A
+profile that is fine on its own but defines a trigger one of those layers
+also defines is listed as `[invalid: conflicts with the other snippet
+layers]`. When the primary library (or the organization policy) cannot
+be read, a profile is listed as `[unknown: …]` with the reason, never as
+valid. The active profile is judged by the primary library, which is its live
+copy; its file in `profiles/` is only the last checkpoint. A switch lets
+through a failure the current library already has, so such a failure is not
+counted against any one profile: if the served library does not load, `list`
+says so once, in a `note:` line, naming the profiles listed as valid whose
+switch would load (or that none would).
+`list` never writes anything.
+
 A switch writes two files: the primary library, then `profiles/active`. It
 records its intent in `profiles/switch-journal` first, so a switch cut short
 (a crash or power loss between the two) is settled by the next profile

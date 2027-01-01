@@ -205,6 +205,17 @@ impl GuiApp {
                     let Some(expected_revision) = self.pending_reload_revision.take() else {
                         continue;
                     };
+                    // A newer reload was asked for while this one ran: its
+                    // snapshot may predate that change, so it is replaced
+                    // by a fresh one (a conflicted save still merges into
+                    // whichever snapshot arrives).
+                    if std::mem::take(&mut self.reload_again)
+                        && self.conflicted_save.is_none()
+                        && result.is_ok()
+                    {
+                        self.perform_reload();
+                        continue;
+                    }
                     match *result {
                         // A change that hit a revision conflict is merged
                         // into the disk version (or reported) regardless of
@@ -252,6 +263,7 @@ impl GuiApp {
             self.pause_pending = false;
             self.pause_changed_at = Some(Instant::now());
             self.pending_reload_revision = None;
+            self.reload_again = false;
             // A dead GUI worker cannot establish whether the separate daemon
             // is reachable. Keep that state unknown instead of reporting it
             // as stopped.

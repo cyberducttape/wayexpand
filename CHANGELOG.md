@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand profile list` (and the GUI's profile menu) could offer a
+  profile as valid that `profile switch` then refused, because it checked
+  the profile only with `snippets.d`. It now applies the switch's own checks,
+  including installed packs and organization snippets, and names a conflict
+  with those layers (WX-1230E-08). `list` and `switch` now share one check
+  (member rule, carried installation settings, library validation, layers);
+  `assign-app` uses it too. An unreadable primary library or organization
+  policy lists profiles as `unknown` instead of `valid`, and the active
+  profile is judged by its live copy (WX-1230F-06).
 - Fix: a profile file replaced by a link to another library was written
   through when switching away from it, overwriting the library it pointed
   at. Profile libraries must now be regular files of the user in the
@@ -45,6 +54,16 @@ All notable changes to WayExpand are documented here.
   `wayexpand profile claim` says whose it is. `claim` never displaces a
   live owner, and keeps the active profile only when the library holds
   exactly its saved content (WX-1231G-01).
+- Fix: `profile assign-app` accepted a profile that a switch would accept
+  because it fails no worse than the current library; an application
+  assigned to it was paused. Assignment now requires that the profile
+  loads with the other snippet layers (WX-1231G-03).
+- Fix: the GUI read the human `profile list`, where a note holding a path
+  with ` -> ` could add rows; it now reads `wayexpand profile list --json`
+  (schema 1). A profile change waits until a save is settled, and a reload
+  asked for while another is pending now runs after it. The interrupted-
+  switch advice names a custom library in its `recover` command
+  (WX-1231G-06).
 - Fix: a switch with no active profile replaced the library, its only copy,
   without saving it. It is now saved first as a profile `unsaved-<time>`
   (WX-1231G-02).

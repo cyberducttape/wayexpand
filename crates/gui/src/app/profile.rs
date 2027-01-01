@@ -5,6 +5,19 @@ impl GuiApp {
         if self.profile_receiver.is_some() {
             return;
         }
+        // WX-1231G-06: a switch replaces the library on disk; a save still
+        // running (or waiting on a conflict) would land on the other
+        // profile. Switch once it is settled.
+        if matches!(
+            operation,
+            ProfileOperation::Switch(_) | ProfileOperation::Create(_)
+        ) && self.save_unsettled()
+        {
+            self.status = Status::warning(
+                "A save is still running or waiting to be retried; change the profile once it is saved or discarded".to_owned(),
+            );
+            return;
+        }
         let path = self.path.clone();
         let worker_operation = operation.clone();
         let (sender, receiver) = mpsc::channel();
@@ -15,7 +28,7 @@ impl GuiApp {
                 command.arg("profile");
                 match &worker_operation {
                     ProfileOperation::List => {
-                        command.arg("list");
+                        command.arg("list").arg("--json");
                     }
                     ProfileOperation::Switch(name) => {
                         command.arg("switch").arg(name);
@@ -107,13 +120,32 @@ impl GuiApp {
         };
         match (operation, result) {
             (ProfileOperation::List, Ok(output)) => {
-                let (profiles, active, assignments) = parse_profile_list(&output.stdout);
+                let listing = match parse_profile_list(&output.stdout) {
+                    Ok(listing) => listing,
+                    Err(error) => {
+                        self.profile_loaded = true;
+                        self.profile_error = Some(error.clone());
+                        self.status = Status::error(error);
+                        return;
+                    }
+                };
                 // The advice stays until a list no longer reports it.
-                let recovery = profile_notices(&output.stdout);
+                let recovery: Vec<String> = listing
+                    .notes
+                    .iter()
+                    .map(|note| {
+                        let mut note = note.clone();
+                        if let Some(first) = note.get(..1) {
+                            let upper = first.to_uppercase();
+                            note.replace_range(..1, &upper);
+                        }
+                        note
+                    })
+                    .collect();
                 self.profile_recovery = (!recovery.is_empty()).then(|| recovery.join(" "));
-                self.profiles = profiles;
-                self.active_profile = active;
-                self.profile_app_assignments = assignments;
+                self.profiles = listing.profiles;
+                self.active_profile = listing.active;
+                self.profile_app_assignments = listing.assignments;
                 if self.profile_app_target.is_none() {
                     self.profile_app_target = self.profiles.first().map(|entry| entry.name.clone());
                 }
@@ -211,47 +243,67 @@ pub(crate) fn wayexpand_cli() -> std::path::PathBuf {
     "wayexpand".into()
 }
 
-fn parse_profile_list(
-    output: &str,
-) -> (Vec<ProfileEntry>, Option<String>, Vec<AppProfileAssignment>) {
-    let mut profiles = Vec::new();
-    let mut active_profile = None;
-    let mut assignments = Vec::new();
-    for line in output.lines() {
-        if let Some((app_id, profile)) = line.trim().split_once(" -> ") {
-            if !app_id.is_empty() && !profile.is_empty() {
-                assignments.push(AppProfileAssignment {
-                    app_id: app_id.to_owned(),
-                    profile: profile.to_owned(),
-                });
-            }
-            continue;
-        }
-        let (active, entry) = if let Some(entry) = line.strip_prefix("* ") {
-            (true, entry)
-        } else if let Some(entry) = line.strip_prefix("  ") {
-            (false, entry)
-        } else {
-            continue;
-        };
-        let Some((name, state)) = entry.rsplit_once(" [") else {
-            continue;
-        };
-        let Some(state) = state.strip_suffix(']') else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if active {
-            active_profile = Some(name.to_owned());
-        }
-        profiles.push(ProfileEntry {
-            name: name.to_owned(),
-            valid: state == "valid",
-        });
+/// What `wayexpand profile list --json` reported (schema 1,
+/// WX-1231G-06): its profiles, the active one, the assignments, and its
+/// notes (interrupted-switch advice and the like). Never parsed from the
+/// human output, whose notes may hold any path.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileListing {
+    pub(crate) profiles: Vec<ProfileEntry>,
+    pub(crate) active: Option<String>,
+    pub(crate) assignments: Vec<AppProfileAssignment>,
+    pub(crate) notes: Vec<String>,
+}
+
+pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        name: String,
+        state: String,
     }
-    (profiles, active_profile, assignments)
+    #[derive(serde::Deserialize)]
+    struct Assignment {
+        app_id: String,
+        profile: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        schema: u32,
+        active: Option<String>,
+        #[serde(default)]
+        profiles: Vec<Row>,
+        #[serde(default)]
+        assignments: Vec<Assignment>,
+        #[serde(default)]
+        notes: Vec<String>,
+    }
+    let unreadable = || {
+        "The profile list from `wayexpand` could not be read; the GUI and the `wayexpand` command may be from different releases".to_owned()
+    };
+    let listing: Listing = serde_json::from_str(output.trim()).map_err(|_| unreadable())?;
+    if listing.schema != 1 {
+        return Err(unreadable());
+    }
+    Ok(ProfileListing {
+        profiles: listing
+            .profiles
+            .into_iter()
+            .map(|row| ProfileEntry {
+                valid: row.state == "valid",
+                name: row.name,
+            })
+            .collect(),
+        active: listing.active,
+        assignments: listing
+            .assignments
+            .into_iter()
+            .map(|assignment| AppProfileAssignment {
+                app_id: assignment.app_id,
+                profile: assignment.profile,
+            })
+            .collect(),
+        notes: listing.notes,
+    })
 }
 
 #[cfg(test)]
@@ -325,7 +377,7 @@ mod tests {
         app.finish_profile_operation(
             ProfileOperation::List,
             Ok(ProfileOutput {
-                stdout: "  home [valid]\n* work [valid]\nnote: a switch of /x from profile home to profile work was interrupted\n".into(),
+                stdout: r#"{"schema":1,"active":"work","profiles":[{"name":"home","state":"valid"},{"name":"work","state":"valid"}],"assignments":[],"notes":["a switch of /x from profile home to profile work was interrupted"]}"#.into(),
                 notices: Vec::new(),
             }),
         );
@@ -357,7 +409,7 @@ mod tests {
         app.finish_profile_operation(
             ProfileOperation::List,
             Ok(ProfileOutput {
-                stdout: "* work [valid]\n".into(),
+                stdout: r#"{"schema":1,"active":"work","profiles":[{"name":"work","state":"valid"}],"notes":[]}"#.into(),
                 notices: Vec::new(),
             }),
         );
@@ -382,18 +434,56 @@ mod tests {
         assert!(profile_notices("").is_empty());
     }
 
+    /// WX-1231G-06: the list is read from its JSON, so a note holding any
+    /// text (a path with an arrow, row-like lines) never becomes a row or
+    /// an assignment; another schema or plain text is refused.
     #[test]
-    fn parses_cli_profile_rows_and_keeps_invalid_entries_disabled() {
-        let (profiles, active, assignments) = parse_profile_list(
-            "* personal [valid]\n  work [valid]\n  broken [invalid]\n  org.kde.konsole -> work\nNo profiles yet",
-        );
-        assert_eq!(active.as_deref(), Some("personal"));
-        assert_eq!(profiles.len(), 3);
-        assert!(profiles[0].valid && profiles[1].valid);
-        assert!(!profiles[2].valid);
-        assert_eq!(profiles[2].name, "broken");
-        assert_eq!(assignments.len(), 1);
-        assert_eq!(assignments[0].app_id, "org.kde.konsole");
-        assert_eq!(assignments[0].profile, "work");
+    fn the_profile_list_is_read_from_its_json_only() {
+        let listing = parse_profile_list(
+            r#"{"schema":1,"config":"/a -> b/x.toml","owned":true,"interrupted_switch":true,"active":"personal","profiles":[{"name":"personal","active":true,"state":"valid","detail":null},{"name":"broken","active":false,"state":"invalid","detail":"conflicts"}],"assignments":[{"app_id":"org.kde.konsole","profile":"personal"}],"notes":["run `wayexpand profile recover <name> '/a -> b/x.toml'`\n  fake [valid]\n  evil -> broken"]}"#,
+        )
+        .unwrap();
+        assert_eq!(listing.active.as_deref(), Some("personal"));
+        assert_eq!(listing.profiles.len(), 2);
+        assert!(listing.profiles[0].valid && !listing.profiles[1].valid);
+        assert_eq!(listing.assignments.len(), 1);
+        assert_eq!(listing.assignments[0].app_id, "org.kde.konsole");
+        assert_eq!(listing.notes.len(), 1);
+        for output in [
+            "* personal [valid]\n  org.kde.konsole -> work\n",
+            r#"{"schema":2,"active":null}"#,
+            "",
+        ] {
+            assert!(parse_profile_list(output).is_err(), "{output}");
+        }
+    }
+
+    /// WX-1231G-06: no profile change starts while a save is running, and
+    /// a reload asked for while another is pending runs once that one is
+    /// done, its snapshot (which may predate the change) not applied.
+    #[test]
+    fn a_profile_change_waits_for_saves_and_reloads_follow_it() {
+        let (mut app, path) = profile_test_app("sequencing");
+        let save = || crate::PendingSave {
+            request_id: 0,
+            candidate: app.config.clone(),
+            base: app.config.clone(),
+            base_document: app.config_document.clone(),
+            preview_revision: 0,
+            intent: crate::SaveIntent::Settings,
+            setting_mutation: None,
+            attempts: 0,
+        };
+        let pending = save();
+        app.queued_save = Some(pending);
+        app.start_profile_operation(ProfileOperation::Switch("work".into()));
+        assert!(app.profile_receiver.is_none());
+        assert!(app.status.is_warning(), "{}", app.status.text());
+        app.queued_save = None;
+        // A reload already pending: the new request is remembered.
+        app.pending_reload_revision = Some(app.config_revision.clone());
+        app.perform_reload();
+        assert!(app.reload_again);
+        let _ = std::fs::remove_file(path);
     }
 }

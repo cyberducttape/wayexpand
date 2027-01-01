@@ -13,7 +13,7 @@ pub(crate) fn profile_command(args: Args) -> Result<()> {
 }
 
 fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand profile list [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile claim [--no-active] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
+    const USAGE: &str = "usage: wayexpand profile list [--json] [config]\n       wayexpand profile create <name> [config]\n       wayexpand profile switch <name> [config]\n       wayexpand profile remove <name> [config]\n       wayexpand profile recover <name>|--no-active [--discard-unreadable-record] [config]\n       wayexpand profile claim [--no-active] [config]\n       wayexpand profile assign-app <app-id> <profile> [config]\n       wayexpand profile unassign-app <app-id> [config]\n       wayexpand profile reset-assignments [--yes] [config]";
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     if action == "reset-assignments" {
         let mut assume_yes = false;
@@ -65,7 +65,15 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         usage_bail!("{USAGE}");
     }
     let mut discard_unreadable_record = false;
+    let mut json = false;
     let mut rest: Vec<String> = args.collect();
+    if action == "list" {
+        rest.retain(|argument| {
+            let flag = argument == "--json";
+            json |= flag;
+            !flag
+        });
+    }
     if action == "recover" {
         rest.retain(|argument| {
             let flag = argument == "--discard-unreadable-record";
@@ -112,6 +120,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some(lock_profiles(&root)?)
     };
     let active_path = root.join("active");
+    let mut list = ProfileList::new(json);
     // WX-1231G-01: only the library that owns the directory changes it;
     // `list` only reports another owner.
     let foreign_owner = if action == "list" {
@@ -145,13 +154,20 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     } else if root_present {
         match read_switch_journal(&root) {
-            Ok(Some(journal)) => println!("{}", journal.interrupted_note()),
+            Ok(Some(journal)) => {
+                list.interrupted_switch = true;
+                list.note(journal.interrupted_note(&config_path));
+            }
             Ok(None) => {}
-            Err(error) => println!("note: {error:#}"),
+            Err(error) => {
+                list.interrupted_switch = true;
+                list.note(format!("note: {error:#}"));
+            }
         }
     }
     if let Some(problem) = &foreign_owner {
-        println!("note: {problem}");
+        list.owned = false;
+        list.note(format!("note: {problem}"));
     }
     // Another library's active profile is not this library's.
     let active = if foreign_owner.is_some() {
@@ -169,9 +185,23 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
     match action.as_str() {
         "list" => {
             if !root_present {
-                println!("No profiles yet. Create one with `wayexpand profile create personal`.");
+                if json {
+                    list.print_json(&config_path, None, &[]);
+                } else {
+                    println!(
+                        "No profiles yet. Create one with `wayexpand profile create personal`."
+                    );
+                }
                 return Ok(());
             }
+            // WX-1230E-08: "valid" means a switch would accept it, judged
+            // as `switch` judges it: with the installation settings carried
+            // from the primary library and the snippet layers the daemon
+            // and the IBus engine merge on top. Read-only.
+            // Never `.ok()`: an unreadable primary makes every profile
+            // `unknown`, not `valid` (WX-1230F-06).
+            let current = Config::load_read_only(&config_path);
+            let mut layers = LayerContext::new(&config_path);
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
             {
@@ -185,33 +215,79 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     let Some(profile) = path.file_stem().and_then(|value| value.to_str()) else {
                         continue;
                     };
-                    let state = match profile_member_exists(&path)
-                        .ok()
-                        .filter(|exists| *exists)
-                        .and_then(|_| Config::load_read_only(&path).ok())
-                    {
-                        None => "invalid",
-                        Some(loaded) => match wayexpand_core::FleetConfig::validate_library(
-                            loaded.config,
-                            config_path.parent().unwrap_or_else(|| Path::new(".")),
-                        ) {
-                            Ok(()) => "valid",
-                            Err(_) => "invalid",
-                        },
+                    // The active profile's file is only a checkpoint; its
+                    // live copy is the primary library, judged instead.
+                    let state = if active.as_deref() == Some(profile) {
+                        active_state(&config_path, &path, &current, &mut layers)
+                    } else {
+                        list_state(&config_path, &current, &path, &mut layers)
                     };
-                    println!(
-                        "{}{} [{state}]",
-                        if active.as_deref() == Some(profile) {
-                            "* "
-                        } else {
-                            "  "
-                        },
-                        profile
-                    );
+                    if !json {
+                        println!(
+                            "{}{} [{state}]",
+                            if active.as_deref() == Some(profile) {
+                                "* "
+                            } else {
+                                "  "
+                            },
+                            profile
+                        );
+                    }
+                    list.rows.push((profile.to_owned(), state));
                 }
             }
-            for (app_id, profile) in &assignments.applications {
-                println!("  {app_id} -> {profile}");
+            if !json {
+                for (app_id, profile) in &assignments.applications {
+                    println!("  {app_id} -> {profile}");
+                }
+            }
+            // `valid` above means a switch would accept the profile, which
+            // lets through a failure the current library already has. Such
+            // a failure (from the primary, a clashing or broken layer, or a
+            // layer that changed while read) is said once here, computed
+            // directly, with the profiles whose switch would load.
+            if layers.layered && layers.current.is_none() {
+                if let (Ok(current), Ok(policy)) = (&current, layers.policy()) {
+                    layers.current = Some(wayexpand_core::EffectiveLibrary::with_primary(
+                        &config_path,
+                        &policy,
+                        current.config.clone(),
+                        current.source(),
+                    ));
+                }
+            }
+            if let Some(Err(wayexpand_core::EffectiveLibraryError::Unstable)) = &layers.current {
+                // Transient: nothing to switch away from.
+                list.note(
+                    "note: the snippet layers changed while they were read; run `wayexpand profile list` again"
+                        .to_owned(),
+                );
+            } else if let Some(Err(error)) = &layers.current {
+                let remedy = if layers.would_load.is_empty() {
+                    "no profile listed as valid would load with them either".to_owned()
+                } else {
+                    layers.would_load.sort();
+                    format!(
+                        "of the profiles listed as valid, a switch to {} would load{}",
+                        layers.would_load.join(", "),
+                        if active.is_none() {
+                            // With no profile active a switch first saves
+                            // the library as a profile of its own
+                            // (WX-1231G-02).
+                            " (no profile is active, so a switch first saves the current library as a profile `unsaved-<time>`)".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    )
+                };
+                list.note(format!(
+                    "note: the served library does not load with the other snippet layers ({}); {remedy}",
+                    error.safe_summary()
+                ));
+            }
+            if json {
+                let assigned: Vec<_> = assignments.applications.iter().collect();
+                list.print_json(&config_path, active.as_deref(), &assigned);
             }
         }
         "create" => {
@@ -274,30 +350,24 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             if !profile_member_exists(&target)? {
                 return Err(config_error(format!("profile {name} does not exist")));
             }
-            let selected = Config::load_read_only(&target)
-                .map_err(|error| config_load_error(&target, error))?;
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
-            // WX-1229C-05: the installation settings `wayexpand setup` chose
-            // stay; the profile brings its snippets and library settings.
-            let selected = wayexpand_core::InstallationSettings::carry_into(&selected, &current)
-                .map_err(|error| {
-                    config_error(format!(
-                        "profile library is invalid: {}",
-                        error.safe_summary()
-                    ))
-                })?;
-            wayexpand_core::FleetConfig::validate_library(
-                selected.config.clone(),
-                config_path.parent().unwrap_or_else(|| Path::new(".")),
-            )
-            .map_err(|error| {
-                config_error(format!(
-                    "profile library is invalid: {}",
-                    error.safe_summary()
-                ))
-            })?;
-            ensure_profile_loads_with_layers(&config_path, &current, &selected)?;
+            let selected = match switch_candidate(
+                &config_path,
+                &current,
+                &target,
+                &mut LayerContext::new(&config_path),
+            ) {
+                Ok(selected) => selected,
+                Err(SwitchRefusal::Missing) => {
+                    return Err(config_error(format!("profile {name} does not exist")))
+                }
+                Err(
+                    SwitchRefusal::Invalid(error)
+                    | SwitchRefusal::LayerConflict(error)
+                    | SwitchRefusal::Unassessable(error),
+                ) => return Err(error),
+            };
             if let Some(active_profile) = active.as_deref() {
                 checkpoint_profile(&root, active_profile, current.source())?;
             } else if let Some(saved) = preserve_unsaved_library(&root, current.source())? {
@@ -454,21 +524,45 @@ fn update_app_profile_assignment(
         if !profile_member_exists(&profile_path)? {
             return Err(config_error(format!("profile {name} does not exist")));
         }
-        let config = Config::load_read_only(&profile_path)
-            .map_err(|error| config_load_error(&profile_path, error))?;
-        wayexpand_core::FleetConfig::validate_library(
-            config.config.clone(),
-            config_path.parent().unwrap_or_else(|| Path::new(".")),
-        )
-        .map_err(|error| {
-            config_error(format!(
-                "profile library is invalid: {}",
-                error.safe_summary()
-            ))
-        })?;
+        // Judged as the daemon serves it: with the primary's installation
+        // settings and the snippet layers (WX-1230F-06).
         let current = Config::load_read_only(config_path)
             .map_err(|error| config_load_error(config_path, error))?;
-        ensure_profile_loads_with_layers(config_path, &current, &config)?;
+        let mut layers = LayerContext::new(config_path);
+        match switch_candidate(config_path, &current, &profile_path, &mut layers) {
+            // WX-1231G-03: a switch accepts a profile that fails no worse
+            // than the current library (so a broken shared layer can still
+            // be left), but an assigned application is served the profile
+            // itself and pauses when it does not load: it must load.
+            Ok(selected) if layers.layered => {
+                let policy = layers.policy().map_err(|refusal| match refusal {
+                    SwitchRefusal::Invalid(error)
+                    | SwitchRefusal::LayerConflict(error)
+                    | SwitchRefusal::Unassessable(error) => error,
+                    SwitchRefusal::Missing => config_error("organization policy is missing"),
+                })?;
+                if let Err(error) = wayexpand_core::EffectiveLibrary::with_primary(
+                    config_path,
+                    &policy,
+                    selected.config.clone(),
+                    selected.source(),
+                ) {
+                    bail!(
+                        "profile {name} does not load with the other snippet layers ({}), so the application would pause; fix the layers or the profile first. Nothing was changed",
+                        error.safe_summary()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(SwitchRefusal::Missing) => {
+                return Err(config_error(format!("profile {name} does not exist")))
+            }
+            Err(
+                SwitchRefusal::Invalid(error)
+                | SwitchRefusal::LayerConflict(error)
+                | SwitchRefusal::Unassessable(error),
+            ) => return Err(error),
+        }
     }
     // One serialized read-modify-write: a concurrent assignment (another
     // CLI run, or the GUI, which runs this command) is applied after this
@@ -734,21 +828,116 @@ fn activate_profile_text(
     })
 }
 
-/// Refuse a profile the daemon could not serve. The daemon merges the same
-/// snippet layers (installed packs, organization snippets, `snippets.d`)
-/// on top of a profile as on top of the default library, and a trigger
-/// defined in two of them stops it loading; `validate_library` checks only
-/// `snippets.d`. A failure the current library already has in exactly the
-/// same way (an unrelated broken layer) does not block the profile.
-fn ensure_profile_loads_with_layers(
+/// Why a profile cannot be switched to, kept typed so `list` can tell a
+/// profile that is wrong from one it could not judge (WX-1230F-06).
+enum SwitchRefusal {
+    /// No such profile file.
+    Missing,
+    /// The profile file, or the library it holds, is unusable.
+    Invalid(anyhow::Error),
+    /// It defines a trigger the snippet layers served on top also define.
+    LayerConflict(anyhow::Error),
+    /// What it would be judged against (the organization policy) could not
+    /// be read: neither valid nor invalid.
+    Unassessable(anyhow::Error),
+}
+
+/// The organization policy and the current library's effective library,
+/// computed once per `list` rather than once per profile.
+struct LayerContext {
+    /// Profiles a switch would accept whose library would load with the
+    /// layers, recorded only while the current library does not.
+    would_load: Vec<String>,
+    layered: bool,
+    policy: Option<Result<wayexpand_core::OrganizationPolicy, String>>,
+    current:
+        Option<Result<wayexpand_core::EffectiveLibrary, wayexpand_core::EffectiveLibraryError>>,
+}
+
+impl LayerContext {
+    fn new(config_path: &Path) -> Self {
+        Self {
+            would_load: Vec::new(),
+            layered: wayexpand_core::serves_standard_layers(config_path),
+            policy: None,
+            current: None,
+        }
+    }
+
+    /// The organization policy, read once.
+    fn policy(&mut self) -> std::result::Result<wayexpand_core::OrganizationPolicy, SwitchRefusal> {
+        match self.policy.get_or_insert_with(|| {
+            crate::doctor::policy::load_policy().map_err(|error| error.to_string())
+        }) {
+            Ok(policy) => Ok(policy.clone()),
+            Err(error) => Err(SwitchRefusal::Unassessable(config_error(format!(
+                "the organization policy could not be read: {error}"
+            )))),
+        }
+    }
+}
+
+/// The library a switch to the profile at `target` would write, judged
+/// exactly as `switch` judges it, in this order: the member rule (a regular
+/// file of this user), the library itself, the installation settings
+/// carried from the primary, the library's own validation, then the
+/// snippet layers the daemon and the IBus engine merge on top. Shared by
+/// `switch` and `list` (WX-1230E-08, WX-1230F-06). Read-only.
+fn switch_candidate(
     config_path: &Path,
     current: &wayexpand_core::LoadedConfig,
-    profile: &wayexpand_core::LoadedConfig,
-) -> Result<()> {
-    if !wayexpand_core::serves_standard_layers(config_path) {
-        return Ok(());
+    target: &Path,
+    layers: &mut LayerContext,
+) -> std::result::Result<wayexpand_core::LoadedConfig, SwitchRefusal> {
+    match profile_member_exists(target) {
+        Ok(true) => {}
+        Ok(false) => return Err(SwitchRefusal::Missing),
+        Err(error) => return Err(SwitchRefusal::Invalid(error)),
     }
-    let policy = crate::doctor::policy::load_policy()?;
+    // The member rule for the file read: its identity is taken before and
+    // after the load, as the daemon's loader does, so a link or another
+    // file in place at either check is refused. (A link swapped in and back
+    // between the two by the same user is not caught.)
+    let identity = || {
+        wayexpand_core::profile_member_identity(target).map_err(|error| {
+            SwitchRefusal::Invalid(config_error(format!(
+                "profile is not a regular file of this user: {}",
+                error.safe_summary()
+            )))
+        })
+    };
+    let before = identity()?;
+    let selected = Config::load_read_only(target)
+        .map_err(|error| SwitchRefusal::Invalid(config_load_error(target, error)))?;
+    if identity()? != before {
+        return Err(SwitchRefusal::Invalid(config_error(
+            "profile was replaced while it was read; try again",
+        )));
+    }
+    let invalid = |summary: String| {
+        SwitchRefusal::Invalid(config_error(format!(
+            "profile library is invalid: {summary}"
+        )))
+    };
+    // WX-1229C-05: the installation settings `wayexpand setup` chose stay;
+    // the profile brings its snippets and library settings.
+    let selected = wayexpand_core::InstallationSettings::carry_into(&selected, current)
+        .map_err(|error| invalid(error.safe_summary()))?;
+    wayexpand_core::FleetConfig::validate_library(
+        selected.config.clone(),
+        config_path.parent().unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(|error| invalid(error.safe_summary()))?;
+    if !layers.layered {
+        return Ok(selected);
+    }
+    // The daemon merges the same snippet layers (installed packs,
+    // organization snippets, `snippets.d`) on top of a profile as on top of
+    // the default library, and a trigger defined in two of them stops it
+    // loading; `validate_library` checks only `snippets.d`. A failure the
+    // current library already has in exactly the same way (an unrelated
+    // broken layer) does not block the profile.
+    let policy = layers.policy()?;
     let library = |loaded: &wayexpand_core::LoadedConfig| {
         wayexpand_core::EffectiveLibrary::with_primary(
             config_path,
@@ -757,12 +946,129 @@ fn ensure_profile_loads_with_layers(
             loaded.source(),
         )
     };
-    match wayexpand_core::candidate_regresses(&library(current), library(profile)) {
-        None => Ok(()),
-        Some(error) => Err(config_error(format!(
+    let current_library = layers.current.get_or_insert_with(|| library(current));
+    if matches!(
+        current_library,
+        Err(wayexpand_core::EffectiveLibraryError::Unstable)
+    ) {
+        return Err(SwitchRefusal::Unassessable(config_error(
+            "the snippet layers changed while they were read; try again",
+        )));
+    }
+    match wayexpand_core::candidate_regresses(current_library, library(&selected)) {
+        None => Ok(selected),
+        // The layers changed while they were read: nothing to judge yet.
+        Some(wayexpand_core::EffectiveLibraryError::Unstable) => Err(SwitchRefusal::Unassessable(
+            config_error("the snippet layers changed while they were read; try again"),
+        )),
+        Some(error) => Err(SwitchRefusal::LayerConflict(config_error(format!(
             "the profile would not load with the other snippet layers: {}",
             error.safe_summary()
-        ))),
+        )))),
+    }
+}
+
+/// How `list` labels a profile: `valid` only when a switch would accept
+/// it; `unknown` when that cannot be judged (WX-1230F-06).
+/// The active profile in `list`: its live copy is the primary library, so
+/// that is judged, by the same steps a switch applies to a candidate except
+/// the carried settings (it is their source).
+fn active_state(
+    config_path: &Path,
+    profile_file: &Path,
+    current: &std::result::Result<wayexpand_core::LoadedConfig, wayexpand_core::ConfigError>,
+    layers: &mut LayerContext,
+) -> String {
+    if profile_member_exists(profile_file).is_err() {
+        return "invalid: not a regular file of this user".into();
+    }
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return format!(
+                "unknown: the primary library could not be read ({})",
+                error.safe_summary()
+            )
+        }
+    };
+    if wayexpand_core::FleetConfig::validate_library(
+        current.config.clone(),
+        config_path.parent().unwrap_or_else(|| Path::new(".")),
+    )
+    .is_err()
+    {
+        return "invalid".into();
+    }
+    if !layers.layered {
+        return "valid".into();
+    }
+    let policy = match layers.policy() {
+        Ok(policy) => policy,
+        Err(_) => return "unknown: the organization policy could not be read".into(),
+    };
+    let current_library = layers.current.get_or_insert_with(|| {
+        wayexpand_core::EffectiveLibrary::with_primary(
+            config_path,
+            &policy,
+            current.config.clone(),
+            current.source(),
+        )
+    });
+    // A switch to the active profile would write the same library, so the
+    // layer check (a failure the current library already has passes) holds
+    // by definition. Whether that library loads is reported once, for every
+    // profile alike, after the list.
+    let _ = current_library;
+    "valid".into()
+}
+
+fn list_state(
+    config_path: &Path,
+    current: &std::result::Result<wayexpand_core::LoadedConfig, wayexpand_core::ConfigError>,
+    target: &Path,
+    layers: &mut LayerContext,
+) -> String {
+    // The member rule first: a link or other file is invalid even when the
+    // primary cannot be read.
+    if profile_member_exists(target).is_err() {
+        return "invalid: not a regular file of this user".into();
+    }
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return format!(
+                "unknown: the primary library could not be read ({})",
+                error.safe_summary()
+            )
+        }
+    };
+    match switch_candidate(config_path, current, target, layers) {
+        Ok(selected) => {
+            // A switch lets through a failure the current library already
+            // has; whether this one would load is kept for the note.
+            if matches!(layers.current, Some(Err(_))) {
+                let loads = layers.policy().is_ok_and(|policy| {
+                    wayexpand_core::EffectiveLibrary::with_primary(
+                        config_path,
+                        &policy,
+                        selected.config.clone(),
+                        selected.source(),
+                    )
+                    .is_ok()
+                });
+                if loads {
+                    if let Some(name) = target.file_stem().and_then(|name| name.to_str()) {
+                        layers.would_load.push(name.to_owned());
+                    }
+                }
+            }
+            "valid".into()
+        }
+        Err(SwitchRefusal::Missing | SwitchRefusal::Invalid(_)) => "invalid".into(),
+        Err(SwitchRefusal::LayerConflict(_)) => {
+            "invalid: conflicts with the other snippet layers".into()
+        }
+        Err(SwitchRefusal::Unassessable(error)) => format!("unknown: {error}"),
     }
 }
 
@@ -918,13 +1224,113 @@ impl SwitchJournal {
             .map_or_else(|| "no profile".to_owned(), |name| format!("profile {name}"))
     }
 
-    fn interrupted_note(&self) -> String {
+    /// The advice `list` gives; the recovery command names the library
+    /// `list` ran with unless it is the default one (WX-1231G-06).
+    fn interrupted_note(&self, config_path: &Path) -> String {
+        let library = if std::fs::canonicalize(config_path)
+            .ok()
+            .zip(std::fs::canonicalize(default_config_path()).ok())
+            .is_some_and(|(selected, default)| selected == default)
+        {
+            String::new()
+        } else {
+            format!(" {}", shell_quote(&config_path.display().to_string()))
+        };
         format!(
-            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>` (or `--no-active`) naming the profile the current library belongs to",
+            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>{library}` (or `--no-active` in place of <name>) naming the profile the current library belongs to",
             self.primary,
             self.origin_label(),
             self.to
         )
+    }
+}
+
+/// Quote `text` for a POSIX shell when it needs it.
+fn shell_quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// What `profile list` found, printed as text as it goes or, with
+/// `--json`, as one schema-versioned object at the end (WX-1231G-06):
+/// `{"schema": 1, "config", "owned", "interrupted_switch", "active",
+/// "profiles": [{"name", "active", "state", "detail"}], "assignments":
+/// [{"app_id", "profile"}], "notes"}`.
+struct ProfileList {
+    json: bool,
+    owned: bool,
+    interrupted_switch: bool,
+    rows: Vec<(String, String)>,
+    notes: Vec<String>,
+}
+
+impl ProfileList {
+    fn new(json: bool) -> Self {
+        Self {
+            json,
+            owned: true,
+            interrupted_switch: false,
+            rows: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// A `note: ...` line: printed now as text, kept for JSON.
+    fn note(&mut self, line: String) {
+        if self.json {
+            self.notes
+                .push(line.strip_prefix("note: ").unwrap_or(&line).to_owned());
+        } else {
+            println!("{line}");
+        }
+    }
+
+    fn print_json(
+        &self,
+        config_path: &Path,
+        active: Option<&str>,
+        assigned: &[(&String, &String)],
+    ) {
+        let profiles: Vec<_> = self
+            .rows
+            .iter()
+            .map(|(name, state)| {
+                let (state, detail) = match state.split_once(": ") {
+                    Some((state, detail)) => (state, Some(detail)),
+                    None => (state.as_str(), None),
+                };
+                serde_json::json!({
+                    "name": name,
+                    "active": active == Some(name.as_str()),
+                    "state": state,
+                    "detail": detail,
+                })
+            })
+            .collect();
+        let assignments: Vec<_> = assigned
+            .iter()
+            .map(|(app_id, profile)| serde_json::json!({"app_id": app_id, "profile": profile}))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "config": config_path.display().to_string(),
+                "owned": self.owned,
+                "interrupted_switch": self.interrupted_switch,
+                "active": active,
+                "profiles": profiles,
+                "assignments": assignments,
+                "notes": self.notes,
+            })
+        );
     }
 }
 

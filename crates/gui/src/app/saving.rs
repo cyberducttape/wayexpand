@@ -574,8 +574,17 @@ impl GuiApp {
         }
     }
 
+    /// Whether a save is in flight or kept for a retry: its change would
+    /// be written over whatever the file holds by then.
+    pub(crate) fn save_unsettled(&self) -> bool {
+        self.save_in_flight() || self.failed_save.is_some()
+    }
+
     pub(crate) fn perform_reload(&mut self) {
         if self.pending_reload_revision.is_some() {
+            // WX-1231G-06: the pending reload may have read the file before
+            // the change this request follows; one more runs after it.
+            self.reload_again = true;
             return;
         }
         if self.runtime_unavailable {
