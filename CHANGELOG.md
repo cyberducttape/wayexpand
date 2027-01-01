@@ -14,7 +14,7 @@ All notable changes to WayExpand are documented here.
 - An Espanso import that fails now names the match or the file to fix. It
   gave numbers of converted snippets ("expansions 1 and 2"), a random ID, or
   a line number without saying which file of a directory it was in.
-- `wayexpand status`, `reload` and `stop` now say when the background service
+- `wayexpand status`, `reload`, `stop` and `insert` now say when the background service
   is not running and what to do next, instead of only the socket error, and
   point to `wayexpand ibus status` when the IBus engine runs without it. The
   exit code is unchanged.

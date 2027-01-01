@@ -51,19 +51,7 @@ pub(crate) fn control_command(requested: &str, mut args: Args) -> Result<()> {
         "stop" => wayexpand_core::DaemonOperation::Stop,
         _ => return Err(daemon_error("unknown daemon operation")),
     };
-    let response = wayexpand_core::DaemonClient::from_environment()
-        .and_then(|client| client.execute(operation))
-        .map_err(|error| {
-            daemon_error(if wayexpand_backend_ibus::pause::daemon_absent(&error) {
-                not_running_message(
-                    &error.to_string(),
-                    wayexpand_backend_ibus::pause::engine_running(),
-                    &crate::services::ServiceInventory::probe(),
-                )
-            } else {
-                error.to_string()
-            })
-        })?;
+    let response = required_control_operation(operation)?;
     if let Some(message) = response
         .strip_prefix("error=policy\nmessage=")
         .map(str::trim)
@@ -277,7 +265,7 @@ pub(crate) fn insert_command(args: impl Iterator<Item = String>) -> Result<()> {
     let operation = if verified {
         // Bind the insert to the window focused now; the daemon refuses it
         // if focus has moved by the time it would type.
-        let response = control_operation(wayexpand_core::DaemonOperation::Focus)?;
+        let response = required_control_operation(wayexpand_core::DaemonOperation::Focus)?;
         let focus = wayexpand_core::DaemonFocus::parse(&response)
             .ok_or_else(|| daemon_error("daemon returned an unreadable focus response"))?;
         let (generation, token) = focus.verified_target().ok_or_else(|| {
@@ -294,7 +282,7 @@ pub(crate) fn insert_command(args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         wayexpand_core::DaemonOperation::Insert { trigger }
     };
-    let response = control_operation(operation)?;
+    let response = required_control_operation(operation)?;
     if response.trim_end() != "insert scheduled" {
         return Err(daemon_error(format!(
             "daemon refused the insert: {}",

@@ -4128,8 +4128,14 @@ replacement = "signature"
             Some("from-broker"),
             "{commits:?}"
         );
-        // Delivered: the one output category that records an emission.
-        let outputs = harness.telemetry.snapshot().recent_outputs;
+        // Delivered: the one output category that records an emission. The
+        // client can have the text before the engine has recorded it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut outputs = harness.telemetry.snapshot().recent_outputs;
+        while outputs.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            outputs = harness.telemetry.snapshot().recent_outputs;
+        }
         assert_eq!(
             outputs
                 .iter()
