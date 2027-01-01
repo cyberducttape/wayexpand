@@ -51,7 +51,7 @@ local, offline, no account, no telemetry.
 | Linux architectures | x86_64 and aarch64 build paths |
 | Desktop integration | Wayland backends available; compositor support varies |
 | Production certification | No compositor has accepted physical-session certification; see the [certification matrix](docs/CERTIFICATION_MATRIX.md) |
-| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on GitHub release 1.3.7; Ubuntu 26.04+ amd64 daily PPA; no Fedora Copr repository yet; certification pending |
+| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on GitHub release 1.3.8; Ubuntu daily PPA behind (built from the 2026-12-31 source; newer builds are failing); no Fedora Copr repository yet; certification pending |
 
 ## Install
 
@@ -61,12 +61,12 @@ local, offline, no account, no telemetry.
 | Debian, Ubuntu (amd64) | the `.deb` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Fedora and other RPM distributions (x86_64) | the `.rpm` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Any distribution, x86_64 or aarch64 | the [release archive](#release-archive) (`.tar.gz`), installed for your user |
-| Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking) (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |
+| Ubuntu, daily builds | not recommended right now: the [WayExpand PPA](#ubuntu-ppa) is behind (built from the 2026-12-31 source; newer builds are failing); use the `.deb` above |
 | Anything else, or to build it yourself | [a source build](#build-from-source), about five minutes |
 <!-- generated-install-table:end -->
 
 <!-- generated-install-status:start -->
-**Package availability (audited 2026-12-14):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA experimental daily builds for Ubuntu 26.04 (Resolute) (amd64), Ubuntu 26.10 (Stonking) (amd64). PPA packages for Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16 source), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16 source) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
+**Package availability (audited 2027-01-01):** GitHub experimental-preview release 1.3.8 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA packages for Ubuntu 26.04 (Resolute) (1.3.8 built from 2026-12-28 commit a05a0a9ddc04 source, newer builds failing), Ubuntu 26.10 (Stonking) (1.3.8 built from 2026-12-31 commit 7151f980d220 source, newer builds failing), Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16 source), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16 source) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
 <!-- generated-install-status:end -->
 
 This guide follows the current source checkout; published packages may not yet
@@ -122,7 +122,9 @@ sudo apt install wayexpand
 ```
 
 <!-- generated-ppa-section:start -->
-The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking) on amd64. Ubuntu 24.04 cannot be served yet because its archive has no Rust 1.92; build from source there.
+**The PPA is behind right now:** its packages were built from the 2026-12-31 source; newer builds are failing, so they lack recent fixes. Use the `.deb` from the latest GitHub release until this notice is gone.
+
+The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and newer on amd64. Ubuntu 24.04 cannot be served yet because its archive has no Rust 1.92; build from source there.
 <!-- generated-ppa-section:end -->
 
 ### Build from source
@@ -235,10 +237,8 @@ wayexpand why              # the most likely cause, with one next step
 wayexpand why ';sig'       # the same, and checks that trigger too
 ```
 
-`wayexpand status` says in a few words whether WayExpand is expanding and, if
-not, why.
-
-It is usually the only command you need. For a new desktop, run
+`wayexpand why` is usually the only command you need; `wayexpand status` says in
+a few words whether WayExpand is expanding and, if not, why. For a new desktop, run
 `wayexpand setup`; it offers a harmless insertion test after setup. If
 anything does not work, `wayexpand debug` gives one likely cause and next step;
 use `wayexpand debug --test` to repeat the insertion test, or add `--details`
@@ -285,10 +285,11 @@ written as `{{{{ … }}}}`. See [Templates](docs/TEMPLATES.md).
   finish CJK, dead-key, and Compose sequences before expecting a trigger to
   match.
 - **App-specific snippets** need focused-window tracking. It is implemented
-  for KDE Plasma (KWin) and GNOME through the WayExpand Shell extension; GNOME
-  tracking has headless integration coverage but is not yet production-
-  certified in a real desktop session. Other desktops fail closed when a
-  trustworthy tracker is unavailable.
+  for KDE Plasma (KWin), GNOME (through the WayExpand Shell extension), Sway,
+  Hyprland, niri, labwc, Wayfire and X11, and is not yet certified in a real
+  desktop session on any of them. COSMIC does not say which window owns the
+  keyboard, and river and Mir have no tracker, so app-specific snippets never
+  expand there.
 - **No compositor has accepted physical-session production certification.**
   Headless CI and protocol tests do not establish physical-keyboard or
   real-session behavior. Run `wayexpand doctor` for local readiness, and
