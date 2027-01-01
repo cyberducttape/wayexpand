@@ -1161,6 +1161,21 @@ process_start_ticks() {
     printf '%s\n' "${stat_line##*) }" | awk '{ print $20 }'
 }
 
+# The ibus-daemons that still run, as "PID:STATE". One that has exited stays
+# listed by pgrep until its parent collects it, and in a container without an
+# init nothing collects those of a Shell that has gone.
+live_ibus_daemons() {
+    for live_pid in $(pgrep -x ibus-daemon 2>/dev/null || true); do
+        live_stat=$(cat "/proc/$live_pid/stat" 2>/dev/null) || continue
+        live_state=${live_stat##*) }
+        live_state=${live_state%% *}
+        case "$live_state" in
+            Z | X) ;;
+            *) printf '%s:%s\n' "$live_pid" "$live_state" ;;
+        esac
+    done
+}
+
 # GNOME Shell replaces ibus-daemon when XWayland starts, which Mutter defers
 # until the first X client (resolve_xwayland_connection's probe, after a
 # Shell restart). A client started in between finds no IBus address and
@@ -1201,7 +1216,8 @@ wait_for_ibus_after_xwayland() {
     # daemon the address file names.
     daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
         "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
-    daemon_count=$(pgrep -c -x ibus-daemon 2>/dev/null || true)
+    live_daemons=$(live_ibus_daemons | tr '\n' ' ')
+    daemon_count=$(printf '%s' "$live_daemons" | wc -w)
     if [ -z "$daemon_pid" ] || ! kill -0 "$daemon_pid" 2>/dev/null; then
         log "note ibus-after-xwayland no live ibus-daemon is named in the bus address file"
         return 1
@@ -1210,8 +1226,8 @@ wait_for_ibus_after_xwayland() {
         log "note ibus-after-xwayland the --xim daemon $daemon_pid runs, but WayExpand is not its engine"
         return 1
     fi
-    if [ "${daemon_count:-0}" -gt 1 ]; then
-        log "note ibus-after-xwayland $daemon_count ibus-daemons run and the address file names the startup daemon $daemon_pid: startup is incomplete"
+    if [ "$daemon_count" -gt 1 ]; then
+        log "note ibus-after-xwayland $daemon_count ibus-daemons run (${live_daemons% }) and the address file names the startup daemon $daemon_pid: startup is incomplete"
         return 1
     fi
     if ! ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
