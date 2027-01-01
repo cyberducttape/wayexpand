@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: a profile switch (or `profile create`) replaced the outgoing
+  profile's saved file with the current library even if a sync tool or a
+  second editor had changed that file since it was activated, losing that
+  edit. wayexpand now records what it last wrote or activated there, and
+  keeps a version changed by something else as a new profile
+  `<profile>-edited-<time>` before replacing it; if that copy cannot be
+  saved, nothing is changed. A loader adding snippet IDs to the file is not
+  taken for an edit (WX-1231G-02).
 - Fix: `wayexpand profile list` (and the GUI's profile menu) could offer a
   profile as valid that `profile switch` then refused, because it checked
   the profile only with `snippets.d`. It now applies the switch's own checks,
