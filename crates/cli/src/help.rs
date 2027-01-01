@@ -98,7 +98,8 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("setup", Start, "Check or configure how WayExpand reads and types text", &[
         "setup [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--details]",
         "setup --check [--details] [--json]",
-        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--details]",
+        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--evdev-apps] [--terminals] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--details]",
+        "setup --cancel-resume",
         "setup --persist-session-environment | --remove-session-integration | --session-integration-status",
         "setup --clear-experimental-settings",
         "setup --clear-static-layout",
@@ -107,7 +108,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "setup --verify-unverified | --accept-unverified | --rollback-unverified",
         "setup --trial-status (read-only)",
     ])
-    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --yes is suitable for automation and configures/checks service readiness without claiming that a real insertion was tested. The GUI then offers its separate target-application test. An unverified route keeps a rollback snapshot: after a harmless expansion works, --accept-unverified clears it. If the daemon or configuration changed since setup, run `wayexpand setup --verify-unverified`; it tests a known harmless tutorial expansion against the current daemon and clears the snapshot only if the route and configuration stay unchanged through the test. If the route fails, --rollback-unverified restores the previous route. --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --evdev-apps scopes a standalone evdev route to the configured app list. Beside IBus, --terminals expands in terminal_apps through IBus itself (ibus_terminal_preedit), so IBus remains the sole expansion owner; the app-scoped evdev fallback beside IBus (--evdev-apps) stays disabled until runtime ownership can be coordinated. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active, and --session-integration-status shows whether it has been seen running at login. Use --clear-experimental-settings to remove the saved experimental virtual-keyboard opt-in, or --clear-static-layout to remove the entire saved fixed keyboard map. If session preferences are unreadable or block setup, --quarantine-session-settings moves the file aside without parsing it and clears its values from the systemd user manager. The running daemon keeps its current map until its route restarts. When setup switches the service route, it records each change first and undoes exactly those changes if the new route fails or setup is cancelled; --recover finishes undoing a setup run that was killed before it could. Setup never grants raw keyboard access or portal consent without asking.")
+    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --yes is suitable for automation and configures/checks service readiness without claiming that a real insertion was tested. The GUI then offers its separate target-application test. An unverified route keeps a rollback snapshot: after a harmless expansion works, --accept-unverified clears it. If the daemon or configuration changed since setup, run `wayexpand setup --verify-unverified`; it tests a known harmless tutorial expansion against the current daemon and clears the snapshot only if the route and configuration stay unchanged through the test. If the route fails, --rollback-unverified restores the previous route. --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --accept-raw-capture records your consent to the evdev route, which sees every key you type, including passwords. --cancel-resume drops a setup that is waiting to continue after your next login. --evdev-apps scopes a standalone evdev route to the configured app list. Beside IBus, --terminals expands in terminal_apps through IBus itself (ibus_terminal_preedit), so IBus remains the sole expansion owner; the app-scoped evdev fallback beside IBus (--evdev-apps) stays disabled until runtime ownership can be coordinated. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active, and --session-integration-status shows whether it has been seen running at login. Use --clear-experimental-settings to remove the saved experimental virtual-keyboard opt-in, or --clear-static-layout to remove the entire saved fixed keyboard map. If session preferences are unreadable or block setup, --quarantine-session-settings moves the file aside without parsing it and clears its values from the systemd user manager. The running daemon keeps its current map until its route restarts. When setup switches the service route, it records each change first and undoes exactly those changes if the new route fails or setup is cancelled; --recover finishes undoing a setup run that was killed before it could. Setup never grants raw keyboard access or portal consent without asking.")
     .examples(&[
         ("wayexpand setup", "Review and apply the detected route with one confirmation"),
         ("wayexpand setup --check", "Get the next setup action"),
@@ -187,7 +188,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         "sync [init [--remote URL]|status] [--json] [--allow-executable --approved-revision FULL_COMMIT] [config]",
     ]).advanced(),
     command("profile", Snippets, "Switch between configuration profiles", &[
-        "profile list [config]",
+        "profile list [--json] [config]",
         "profile create|switch|remove <name> [config]",
         "profile assign-app <app-id> <name> [config]",
         "profile unassign-app <app-id> [config]",
@@ -210,8 +211,9 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("agent-skill", Snippets, "Print or install the coding-agent skill for editing snippets", &["agent-skill [--install DIR [--force]]"]).advanced(),
     command("context", Snippets, "Shell context for snippets that adapt to host and project", &[
         "context integration bash|zsh|fish",
-        "context report|status|clear ...",
-        "context render <trigger> [--remote-host HOST] [--environment NAME] [--kubernetes-context NAME] [--set NAME=VALUE]... [--json]",
+        "context report [--session ID] [--shell NAME] [--remote-host HOST] [--environment NAME] [--project-root PATH] [--kubernetes-context NAME] [--container NAME] [--ttl SECONDS] [--quiet]",
+        "context status|clear ...",
+        "context render <trigger> [--shell bash|zsh|fish] [--remote-host HOST] [--environment NAME] [--kubernetes-context NAME] [--set NAME=VALUE]... [--json]",
     ])
     .details("Prints an opt-in shell prompt hook that reports the current host, project and Kubernetes context, so snippets can render for it. render shows the text for a trigger in the current context; it never executes anything.")
     .advanced(),
@@ -256,7 +258,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         ("wayexpand debug --focused-app-id", "Which app ID does this window have?"),
         ("wayexpand debug --live --seconds 30", "Watch the service while you type"),
     ]),
-    command("health", Troubleshoot, "Report readiness with a stable monitoring exit code", &["health [--json]"]).advanced(),
+    command("health", Troubleshoot, "Report readiness with a stable monitoring exit code", &["health [--details] [--json]"]).advanced(),
     command("install-check", Troubleshoot, "Check that WayExpand's components are installed", &["install-check [--json] [--config PATH]"])
         .details("Read-only audit of the installed files, desktop integration, services, and active configuration. It identifies missing components without changing the installation; use `repair --check` to review safe repairs.")
         .examples(&[("wayexpand install-check", "Check whether the installation is complete")]).advanced(),
