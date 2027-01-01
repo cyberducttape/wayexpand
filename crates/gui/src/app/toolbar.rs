@@ -1,5 +1,6 @@
 //! Toolbar: brand, route status, pause/run controls, and library search.
 
+use crate::app::ProfileChanges;
 use crate::lang::{HeaderState, RouteTrustDetails};
 use crate::*;
 
@@ -354,7 +355,7 @@ impl GuiApp {
                         .add_enabled(
                             profile.valid
                                 && !active
-                                && !self.profile_changes_blocked
+                                && self.profile_changes == ProfileChanges::Allowed
                                 && self.profile_receiver.is_none(),
                             egui::Button::new(if active {
                                 format!("✓ {label}")
@@ -442,7 +443,7 @@ impl GuiApp {
                                 .add_enabled(
                                     profile.valid
                                         && !active
-                                        && !self.profile_changes_blocked
+                                        && self.profile_changes == ProfileChanges::Allowed
                                         && self.profile_receiver.is_none(),
                                     egui::Button::new(if active {
                                         format!("✓ {label}")
@@ -472,7 +473,7 @@ impl GuiApp {
                             if ui
                                 .add_enabled(
                                     !name.is_empty()
-                                        && !self.profile_changes_blocked
+                                        && self.profile_changes == ProfileChanges::Allowed
                                         && self.profile_receiver.is_none(),
                                     egui::Button::new(self.strings.create_profile()),
                                 )
@@ -515,7 +516,7 @@ impl GuiApp {
                             .add_enabled(
                                 !app_id.is_empty()
                                     && target_profile.is_some()
-                                    && !self.profile_changes_blocked
+                                    && self.profile_changes == ProfileChanges::Allowed
                                     && self.profile_receiver.is_none(),
                                 egui::Button::new(self.strings.profile_assign_app()),
                             )
@@ -540,7 +541,8 @@ impl GuiApp {
                                         if ui
                                             .add_enabled(
                                                 self.profile_receiver.is_none()
-                                                    && !self.profile_changes_blocked,
+                                                    && self.profile_changes
+                                                        == ProfileChanges::Allowed,
                                                 egui::Button::new(
                                                     self.strings.profile_unassign_app(),
                                                 ),

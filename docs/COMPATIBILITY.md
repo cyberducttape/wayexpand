@@ -229,8 +229,11 @@ the rows from the fields, never from the notes. `changes` says whether a
 profile change (switch, create, assign, remove) would go ahead now, apart
 from each profile's own `state`: `ready`; `settles_first` (a pending record
 the change finishes or undoes by itself); `recover_required` (every change
-refuses until `wayexpand profile recover`); or `not_owner` (another
-library's directory). Treat a value you do not know as blocked. The GUI
+refuses until `wayexpand profile recover`); `not_owner` (another
+library's directory); or `unknown` (the profiles, the library or the snippet
+layers changed while they were read: every `state` is then `unknown` too;
+list again). It tells whether a change is blocked, not that one will succeed:
+each change checks again for itself. Treat a value you do not know as blocked. The GUI
 reads this form.
 
 **Stability:** 🔒 **Stable** — fields may be added compatibly.

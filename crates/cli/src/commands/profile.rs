@@ -120,7 +120,12 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some(lock_profiles(&root)?)
     };
     let active_path = root.join("active");
-    let mut list = ProfileList::new(json);
+    let mut list = ProfileList::new();
+    // WX-1231G-03: everything `list` reports is judged against one state of
+    // its sources, or the listing says it is not. Taken before any of them
+    // is read, so a change landing between two reads is caught.
+    let sources_before =
+        (action == "list" && root_present).then(|| ListSources::read(&config_path, &root));
     // WX-1231G-01: only the library that owns the directory changes it;
     // `list` only reports another owner.
     let foreign_owner = if action == "list" {
@@ -209,11 +214,6 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             // Never `.ok()`: an unreadable primary makes every profile
             // `unknown`, not `valid` (WX-1230F-06).
             let mut layers = LayerContext::new(&config_path);
-            // WX-1231G-03: every row is judged against one state of the
-            // library and the layers, or the batch says it is not. Taken
-            // before the library is loaded, so an edit landing between the
-            // two is caught too.
-            let sources_before = layers.sources_signature(&config_path);
             let current = Config::load_read_only(&config_path);
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
@@ -235,38 +235,25 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     } else {
                         list_state(&config_path, &current, &path, &mut layers)
                     };
-                    if !json {
-                        println!(
-                            "{}{} [{state}]",
-                            if active.as_deref() == Some(profile) {
-                                "* "
-                            } else {
-                                "  "
-                            },
-                            profile
-                        );
-                    }
                     list.rows.push((profile.to_owned(), state));
                     #[cfg(debug_assertions)]
-                    if list.rows.len() == 1
-                        && std::env::var_os("WAYEXPAND_TEST_PROFILE_LIST_EDIT").is_some()
+                    if let Some(edited) = std::env::var_os("WAYEXPAND_TEST_PROFILE_LIST_EDIT")
+                        .filter(|_| list.rows.len() == 1)
                     {
-                        // Integration tests: the library changes while the
-                        // profiles are judged. Debug builds only.
+                        // Integration tests: the named file changes (or
+                        // appears) while the profiles are judged. Debug
+                        // builds only.
                         use std::io::Write;
                         std::fs::OpenOptions::new()
                             .append(true)
-                            .open(&config_path)
+                            .create(true)
+                            .open(&edited)
                             .and_then(|mut file| file.write_all(b"\n# edited while listing\n"))
                             .map_err(|error| config_error(format!("test edit: {error}")))?;
                     }
                 }
             }
-            if !json {
-                for (app_id, profile) in &assignments.applications {
-                    println!("  {app_id} -> {profile}");
-                }
-            }
+            list.notes_before_rows = list.notes.len();
             // `valid` above means a switch would accept the profile, which
             // lets through a failure the current library already has. Such
             // a failure (from the primary, a clashing or broken layer, or a
@@ -282,7 +269,20 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     ));
                 }
             }
-            if let Some(Err(wayexpand_core::EffectiveLibraryError::Unstable)) = &layers.current {
+            // Nothing is printed before this: a listing judged across a
+            // change reports no state and recommends no profile.
+            if sources_before != Some(ListSources::read(&config_path, &root)) {
+                for (_, state) in &mut list.rows {
+                    *state = "unknown: the profiles, the library or the snippet layers changed while they were read; list again".to_owned();
+                }
+                list.changes = "unknown";
+                list.note(
+                    "note: the profiles, the library or the snippet layers changed while they were read, so nothing above is certain; run `wayexpand profile list` again"
+                        .to_owned(),
+                );
+            } else if let Some(Err(wayexpand_core::EffectiveLibraryError::Unstable)) =
+                &layers.current
+            {
                 // Transient: nothing to switch away from.
                 list.note(
                     "note: the snippet layers changed while they were read; run `wayexpand profile list` again"
@@ -311,20 +311,11 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     error.safe_summary()
                 ));
             }
-            // Sources unreadable both times already make the rows
-            // `unknown` with their reason.
-            if layers.sources_signature(&config_path) != sources_before {
-                for (_, state) in &mut list.rows {
-                    *state = "unknown: the library or the snippet layers changed while the profiles were judged; list again".to_owned();
-                }
-                list.note(
-                    "note: the library or the snippet layers changed while the profiles were judged, so the states above may not hold; run `wayexpand profile list` again"
-                        .to_owned(),
-                );
-            }
+            let assigned: Vec<_> = assignments.applications.iter().collect();
             if json {
-                let assigned: Vec<_> = assignments.applications.iter().collect();
                 list.print_json(&config_path, active.as_deref(), &assigned);
+            } else {
+                list.print_text(active.as_deref(), &assigned);
             }
         }
         "create" => {
@@ -912,19 +903,6 @@ impl LayerContext {
         }
     }
 
-    /// What the rows are judged against: the primary library's bytes and,
-    /// when layers are served, the layer sources. `None` when either
-    /// cannot be read.
-    fn sources_signature(&mut self, config_path: &Path) -> Option<(String, u64)> {
-        let primary = read_primary_snapshot(config_path).ok()?;
-        let layers = if self.layered {
-            wayexpand_core::FleetConfig::standard_source_signature_for_policy(&self.policy().ok()?)
-        } else {
-            0
-        };
-        Some((library_digest(&primary), layers))
-    }
-
     /// The organization policy, read once.
     fn policy(&mut self) -> std::result::Result<wayexpand_core::OrganizationPolicy, SwitchRefusal> {
         match self.policy.get_or_insert_with(|| {
@@ -934,6 +912,55 @@ impl LayerContext {
             Err(error) => Err(SwitchRefusal::Unassessable(config_error(format!(
                 "the organization policy could not be read: {error}"
             )))),
+        }
+    }
+}
+
+/// The state of everything `list` reads, to tell whether it changed in
+/// between. A source that cannot be read is part of the state, with its
+/// reason, so it never hides a change to another one.
+#[derive(PartialEq)]
+struct ListSources {
+    /// The primary library, by content.
+    primary: std::result::Result<String, String>,
+    /// The organization policy and the standard layers, when served; the
+    /// policy is read again each time, never taken from `LayerContext`.
+    layers: Option<std::result::Result<u64, String>>,
+    /// The `snippets.d` beside the library, read for any library.
+    adjacent: u64,
+    /// The profiles directory: its files, the active marker, the switch
+    /// record and the application assignments.
+    profiles: std::result::Result<u64, String>,
+}
+
+impl ListSources {
+    fn read(config_path: &Path, root: &Path) -> Self {
+        let profiles = std::fs::read_dir(root)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .map(|mut paths| {
+                paths.push(root.to_owned());
+                wayexpand_core::FleetConfig::source_metadata_signature(paths)
+            })
+            .map_err(|error| error.to_string());
+        Self {
+            primary: read_primary_snapshot(config_path)
+                .map(|bytes| library_digest(&bytes))
+                .map_err(|error| format!("{error:#}")),
+            layers: wayexpand_core::serves_standard_layers(config_path).then(|| {
+                crate::doctor::policy::load_policy()
+                    .map(|policy| {
+                        wayexpand_core::FleetConfig::standard_source_signature_for_policy(&policy)
+                    })
+                    .map_err(|error| error.to_string())
+            }),
+            adjacent: wayexpand_core::FleetConfig::adjacent_source_signature(
+                config_path.parent().unwrap_or_else(|| Path::new(".")),
+            ),
+            profiles,
         }
     }
 }
@@ -1330,38 +1357,57 @@ fn shell_quote(text: &str) -> String {
 /// "profiles": [{"name", "active", "state", "detail"}], "assignments":
 /// [{"app_id", "profile"}], "notes"}`.
 struct ProfileList {
-    json: bool,
     owned: bool,
     interrupted_switch: bool,
     /// Whether a profile change would go ahead now (WX-1231G-03), apart
     /// from each profile's own `state`: `ready`; `settles_first` (a
     /// pending switch record the change finishes or undoes on its own);
     /// `recover_required` (the record needs `profile recover`, so every
-    /// change refuses); `not_owner` (another library's directory).
+    /// change refuses); `not_owner` (another library's directory);
+    /// `unknown` (something changed while it was read).
     changes: &'static str,
     rows: Vec<(String, String)>,
+    /// `note: ...` lines, printed once the whole listing is settled.
     notes: Vec<String>,
+    /// How many of `notes` the text output puts above the rows.
+    notes_before_rows: usize,
 }
 
 impl ProfileList {
-    fn new(json: bool) -> Self {
+    fn new() -> Self {
         Self {
-            json,
             owned: true,
             interrupted_switch: false,
             changes: "ready",
             rows: Vec::new(),
             notes: Vec::new(),
+            notes_before_rows: 0,
         }
     }
 
-    /// A `note: ...` line: printed now as text, kept for JSON.
+    /// Add a `note: ...` line.
     fn note(&mut self, line: String) {
-        if self.json {
-            self.notes
-                .push(line.strip_prefix("note: ").unwrap_or(&line).to_owned());
-        } else {
-            println!("{line}");
+        self.notes.push(line);
+    }
+
+    fn print_text(&self, active: Option<&str>, assigned: &[(&String, &String)]) {
+        let (before, after) = self.notes.split_at(self.notes_before_rows);
+        for note in before {
+            println!("{note}");
+        }
+        for (profile, state) in &self.rows {
+            let mark = if active == Some(profile.as_str()) {
+                "* "
+            } else {
+                "  "
+            };
+            println!("{mark}{profile} [{state}]");
+        }
+        for (app_id, profile) in assigned {
+            println!("  {app_id} -> {profile}");
+        }
+        for note in after {
+            println!("{note}");
         }
     }
 
@@ -1391,6 +1437,11 @@ impl ProfileList {
             .iter()
             .map(|(app_id, profile)| serde_json::json!({"app_id": app_id, "profile": profile}))
             .collect();
+        let notes: Vec<&str> = self
+            .notes
+            .iter()
+            .map(|note| note.strip_prefix("note: ").unwrap_or(note))
+            .collect();
         println!(
             "{}",
             serde_json::json!({
@@ -1402,7 +1453,7 @@ impl ProfileList {
                 "active": active,
                 "profiles": profiles,
                 "assignments": assignments,
-                "notes": self.notes,
+                "notes": notes,
             })
         );
     }

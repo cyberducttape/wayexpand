@@ -301,16 +301,19 @@ fn list_reports_whether_a_change_would_go_ahead() {
     assert_eq!(changes(&home), ("ready".to_owned(), false, "[]".to_owned()));
 }
 
-/// WX-1231G-03: rows judged while the library changed are not reported
-/// as valid or invalid: the batch becomes `unknown`, with a note to list
-/// again; a quiet listing keeps its states.
+/// WX-1231G-03: whatever `list` reads, a change to it while the profiles
+/// are judged makes every state `unknown`, in the text as in the JSON, and
+/// says no profile change is known to go ahead. A quiet listing keeps its
+/// states, and listing never writes.
 #[test]
 fn a_list_judged_across_a_change_is_unknown() {
-    let home = Home::new("list-across-change");
-    let list = |home: &Home, edit: bool| {
+    let list = |home: &Home, json: bool, edit: Option<&Path>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command.args(["profile", "list"]);
+        if json {
+            command.arg("--json");
+        }
         command
-            .args(["profile", "list", "--json"])
             .arg(&home.primary)
             .env("HOME", &home.home)
             .env("XDG_CONFIG_HOME", home.home.join("config"))
@@ -319,28 +322,84 @@ fn a_list_judged_across_a_change_is_unknown() {
             .env("XDG_RUNTIME_DIR", home.home.join("runtime"))
             .env_remove("WAYEXPAND_SOCKET")
             .env_remove("WAYEXPAND_TEST_PROFILE_LIST_EDIT");
-        if edit {
-            command.env("WAYEXPAND_TEST_PROFILE_LIST_EDIT", "1");
+        if let Some(path) = edit {
+            command.env("WAYEXPAND_TEST_PROFILE_LIST_EDIT", path);
         }
         let output = command.output().unwrap();
-        assert!(output.status.success());
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let states: Vec<String> = json["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["state"].as_str().unwrap().to_owned())
-            .collect();
-        (states, json["notes"].to_string())
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
     };
-    let (states, notes) = list(&home, false);
-    assert_eq!(states, ["valid", "valid"], "{notes}");
-    let (states, notes) = list(&home, true);
-    assert_eq!(states, ["unknown", "unknown"], "{notes}");
-    assert!(
-        notes.contains("changed while the profiles were judged"),
-        "{notes}"
-    );
+    // The standard library, and one elsewhere, which is served without the
+    // standard layers but still with the `snippets.d` beside it.
+    for (place, standard) in [("standard", true), ("elsewhere", false)] {
+        for source in ["library", "layer", "assignments", "marker", "profile"] {
+            for json in [true, false] {
+                let label = format!("{place}/{source}/json={json}");
+                let mut home = Home::new("list-across-change");
+                if standard {
+                    private_dir(&home.home.join("config"));
+                    let library = home.home.join("config/wayexpand");
+                    fs::rename(home.primary.parent().unwrap(), &library).unwrap();
+                    home.primary = library.join("expansions.toml");
+                    home.profiles = library.join("profiles");
+                }
+                let layers = home.primary.parent().unwrap().join("snippets.d");
+                private_dir(&layers);
+                let quiet = list(&home, json, None);
+                assert!(quiet.contains("valid"), "{label}: {quiet}");
+                assert!(!quiet.contains("unknown"), "{label}: {quiet}");
+                let edited = match source {
+                    "library" => home.primary.clone(),
+                    "layer" => layers.join("new.toml"),
+                    "assignments" => home.profiles.join("applications.toml"),
+                    "marker" => home.profiles.join("active"),
+                    _ => home.profiles.join("work.toml"),
+                };
+                let untouched: Vec<_> = [
+                    home.primary.clone(),
+                    home.profiles.join("home.toml"),
+                    home.profiles.join("work.toml"),
+                    home.profiles.join("active"),
+                ]
+                .into_iter()
+                .filter(|path| *path != edited)
+                .map(|path| (fs::read(&path).unwrap(), path))
+                .collect();
+                let output = list(&home, json, Some(&edited));
+                assert!(
+                    output.contains("changed while they were read"),
+                    "{label}: {output}"
+                );
+                if json {
+                    let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(output["changes"], "unknown", "{label}");
+                    let rows = output["profiles"].as_array().unwrap();
+                    assert_eq!(rows.len(), 2, "{label}");
+                    assert!(
+                        rows.iter().all(|row| row["state"] == "unknown"),
+                        "{label}: {output}"
+                    );
+                } else {
+                    assert_eq!(
+                        output.matches(" [unknown: ").count(),
+                        2,
+                        "{label}: {output}"
+                    );
+                    assert!(
+                        !output.contains("[valid]") && !output.contains("[invalid"),
+                        "{label}: {output}"
+                    );
+                }
+                for (bytes, path) in untouched {
+                    assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+                }
+            }
+        }
+    }
 }
 
 /// WX-1231G-02: the real commit path (core's conditional replacement)

@@ -18,15 +18,23 @@ impl GuiApp {
             );
             return;
         }
-        // WX-1231G-03: the last list said no change would go ahead (an
-        // interrupted switch needing `profile recover`, another library's
-        // directory); its notes say what to do.
-        if !matches!(operation, ProfileOperation::List) && self.profile_changes_blocked {
-            self.status = Status::warning(
-                "Profiles cannot be changed until the problem shown under Profiles is resolved"
-                    .to_owned(),
-            );
-            return;
+        // WX-1231G-03: a change needs a list that said it would go ahead.
+        if !matches!(operation, ProfileOperation::List) {
+            let refusal = match self.profile_changes {
+                ProfileChanges::Allowed => None,
+                // An interrupted switch needing `profile recover`, or
+                // another library's directory; the notes say what to do.
+                ProfileChanges::Blocked => Some(
+                    "Profiles cannot be changed until the problem shown under Profiles is resolved",
+                ),
+                ProfileChanges::Unknown => Some(
+                    "Profiles cannot be changed until their list has loaded; choose Refresh under Profiles",
+                ),
+            };
+            if let Some(refusal) = refusal {
+                self.status = Status::warning(refusal.to_owned());
+                return;
+            }
         }
         let path = self.path.clone();
         let worker_operation = operation.clone();
@@ -85,6 +93,8 @@ impl GuiApp {
                 self.profile_receiver = Some(receiver);
             }
             Err(error) => {
+                self.profile_changes = ProfileChanges::Unknown;
+                self.profile_loaded = true;
                 self.profile_error = Some(format!("Could not start profile worker: {error}"));
             }
         }
@@ -133,6 +143,7 @@ impl GuiApp {
                 let listing = match parse_profile_list(&output.stdout) {
                     Ok(listing) => listing,
                     Err(error) => {
+                        self.profile_changes = ProfileChanges::Unknown;
                         self.profile_loaded = true;
                         self.profile_error = Some(error.clone());
                         self.status = Status::error(error);
@@ -156,7 +167,7 @@ impl GuiApp {
                 self.profiles = listing.profiles;
                 self.active_profile = listing.active;
                 self.profile_app_assignments = listing.assignments;
-                self.profile_changes_blocked = listing.changes_blocked;
+                self.profile_changes = listing.changes;
                 if self.profile_app_target.is_none() {
                     self.profile_app_target = self.profiles.first().map(|entry| entry.name.clone());
                 }
@@ -200,12 +211,23 @@ impl GuiApp {
                 self.profile_loaded = false;
                 self.start_profile_operation(ProfileOperation::List);
             }
-            (operation, Err(error)) => {
-                if matches!(operation, ProfileOperation::List) {
-                    self.profile_loaded = true;
-                }
+            // The rows shown are from before the failure: they stay, but
+            // no change is offered on their word.
+            (ProfileOperation::List, Err(error)) => {
+                self.profile_changes = ProfileChanges::Unknown;
+                self.profile_loaded = true;
                 self.profile_error = Some(error.clone());
                 self.status = Status::error(error);
+            }
+            // A refused or failed change may have met a state the last list
+            // did not know of: list again. The list clears `profile_error`,
+            // so the reason is kept as the notice.
+            (_, Err(error)) => {
+                self.profile_changes = ProfileChanges::Unknown;
+                self.profile_notice = Some(error.clone());
+                self.status = Status::error(error);
+                self.profile_loaded = false;
+                self.start_profile_operation(ProfileOperation::List);
             }
         }
     }
@@ -254,6 +276,20 @@ pub(crate) fn wayexpand_cli() -> std::path::PathBuf {
     "wayexpand".into()
 }
 
+/// Whether the GUI offers profile changes (WX-1231G-03). Only a list that
+/// loaded and allows them does; each change is still checked by the command
+/// that makes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProfileChanges {
+    /// No list has loaded yet, the last one failed or could not be read, or
+    /// its sources changed while it was made.
+    #[default]
+    Unknown,
+    Allowed,
+    /// A change would be refused; the list's notes say why.
+    Blocked,
+}
+
 /// What `wayexpand profile list --json` reported (schema 1,
 /// WX-1231G-06): its profiles, the active one, the assignments, and its
 /// notes (interrupted-switch advice and the like). Never parsed from the
@@ -264,10 +300,7 @@ pub(crate) struct ProfileListing {
     pub(crate) active: Option<String>,
     pub(crate) assignments: Vec<AppProfileAssignment>,
     pub(crate) notes: Vec<String>,
-    /// No profile change would go ahead now (WX-1231G-03): an interrupted
-    /// switch needs `profile recover`, or another library owns the
-    /// directory. The notes say why.
-    pub(crate) changes_blocked: bool,
+    pub(crate) changes: ProfileChanges,
 }
 
 pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String> {
@@ -294,6 +327,8 @@ pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String>
         #[serde(default)]
         owned: Option<bool>,
         #[serde(default)]
+        interrupted_switch: bool,
+        #[serde(default)]
         changes: Option<String>,
     }
     let unreadable = || {
@@ -303,15 +338,20 @@ pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String>
     if listing.schema != 1 {
         return Err(unreadable());
     }
-    // An older `wayexpand` without `changes` still says whether it owns
-    // the directory; a value this GUI does not know is taken as blocked.
-    let changes_blocked = match listing.changes.as_deref() {
-        Some("ready" | "settles_first") => false,
-        Some(_) => true,
-        None => listing.owned == Some(false),
+    // An older `wayexpand` without `changes` does not say whether a change
+    // settles its interrupted switch or is refused, so one blocks, as does
+    // another library's directory and a value this GUI does not know.
+    let changes = match listing.changes.as_deref() {
+        Some("ready" | "settles_first") => ProfileChanges::Allowed,
+        Some("unknown") => ProfileChanges::Unknown,
+        Some(_) => ProfileChanges::Blocked,
+        None if listing.owned == Some(false) || listing.interrupted_switch => {
+            ProfileChanges::Blocked
+        }
+        None => ProfileChanges::Allowed,
     };
     Ok(ProfileListing {
-        changes_blocked,
+        changes,
         profiles: listing
             .profiles
             .into_iter()
@@ -335,7 +375,7 @@ pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String>
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_profile_list, profile_notices, ProfileOutput};
+    use super::{parse_profile_list, profile_notices, ProfileChanges, ProfileOutput};
     use crate::{GuiApp, ProfileOperation};
 
     fn profile_test_app(name: &str) -> (GuiApp, std::path::PathBuf) {
@@ -350,8 +390,8 @@ mod tests {
     /// WX-1231G-03: a list saying no change would go ahead blocks every
     /// profile change until a later list clears it; a pending record the
     /// next change settles on its own does not. An older `wayexpand`
-    /// without `changes` blocks only for another library's directory, and
-    /// an unknown value blocks.
+    /// without `changes` blocks for another library's directory or any
+    /// interrupted switch, and a value this GUI does not know blocks.
     #[test]
     fn a_list_that_blocks_changes_disables_them() {
         let listing = |extra: &str| {
@@ -359,22 +399,30 @@ mod tests {
                 r#"{{"schema":1,"config":"/x.toml","interrupted_switch":true,"active":"home","profiles":[{{"name":"home","active":true,"state":"valid","detail":null}},{{"name":"work","active":false,"state":"valid","detail":null}}],"assignments":[],"notes":["recover"]{extra}}}"#
             )
         };
-        for (extra, blocked) in [
-            (r#","owned":true,"changes":"ready""#, false),
-            (r#","owned":true,"changes":"settles_first""#, false),
-            (r#","owned":true,"changes":"recover_required""#, true),
-            (r#","owned":false,"changes":"not_owner""#, true),
-            (r#","owned":true,"changes":"something-new""#, true),
-            (r#","owned":true"#, false),
-            (r#","owned":false"#, true),
-            ("", false),
+        use ProfileChanges::{Allowed, Blocked, Unknown};
+        for (extra, changes) in [
+            (r#","owned":true,"changes":"ready""#, Allowed),
+            (r#","owned":true,"changes":"settles_first""#, Allowed),
+            (r#","owned":true,"changes":"recover_required""#, Blocked),
+            (r#","owned":false,"changes":"not_owner""#, Blocked),
+            (r#","owned":true,"changes":"something-new""#, Blocked),
+            (r#","owned":true,"changes":"unknown""#, Unknown),
+            (r#","owned":true"#, Blocked),
+            (r#","owned":false"#, Blocked),
         ] {
             assert_eq!(
-                parse_profile_list(&listing(extra)).unwrap().changes_blocked,
-                blocked,
+                parse_profile_list(&listing(extra)).unwrap().changes,
+                changes,
                 "{extra}"
             );
         }
+        let quiet = |extra: &str| {
+            parse_profile_list(&format!(r#"{{"schema":1,"active":null{extra}}}"#))
+                .unwrap()
+                .changes
+        };
+        assert_eq!(quiet(""), Allowed);
+        assert_eq!(quiet(r#","owned":false"#), Blocked);
         let (mut app, path) = profile_test_app("changes-blocked");
         app.finish_profile_operation(
             ProfileOperation::List,
@@ -383,7 +431,7 @@ mod tests {
                 notices: Vec::new(),
             }),
         );
-        assert!(app.profile_changes_blocked);
+        assert_eq!(app.profile_changes, Blocked);
         app.start_profile_operation(ProfileOperation::Switch("work".to_owned()));
         assert!(app.profile_receiver.is_none(), "a blocked switch started");
         assert!(app.status.is_warning());
@@ -394,7 +442,79 @@ mod tests {
                 notices: Vec::new(),
             }),
         );
-        assert!(!app.profile_changes_blocked);
+        assert_eq!(app.profile_changes, Allowed);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// WX-1231G-03: a list that fails or cannot be read withdraws what an
+    /// earlier one allowed. Its rows stay, no change starts, and a list
+    /// still can; the next good list allows changes again. Before any list
+    /// nothing is offered either.
+    #[test]
+    fn a_list_that_fails_withdraws_profile_changes() {
+        let (mut app, path) = profile_test_app("list-fails");
+        let good = || {
+            Ok(ProfileOutput {
+                stdout: r#"{"schema":1,"changes":"ready","active":"home","profiles":[{"name":"home","state":"valid"},{"name":"work","state":"valid"}],"assignments":[{"app_id":"org.example.App","profile":"work"}]}"#.into(),
+                notices: Vec::new(),
+            })
+        };
+        let output = |text: &str| {
+            Ok(ProfileOutput {
+                stdout: text.into(),
+                notices: Vec::new(),
+            })
+        };
+        let changes = || {
+            [
+                ProfileOperation::Switch("work".into()),
+                ProfileOperation::Create("new".into()),
+                ProfileOperation::AssignApp {
+                    app_id: "org.example.App".into(),
+                    profile: "work".into(),
+                },
+                ProfileOperation::UnassignApp("org.example.App".into()),
+            ]
+        };
+        assert_eq!(app.profile_changes, ProfileChanges::Unknown);
+        for failure in [
+            || Err("Could not start `wayexpand profile`: not found".to_owned()),
+            || Err("Profile worker stopped unexpectedly".to_owned()),
+            || Err("the switch record could not be read".to_owned()),
+        ]
+        .map(|failure: fn() -> Result<ProfileOutput, String>| failure())
+        .into_iter()
+        .chain([output("not json"), output(r#"{"schema":2,"active":null}"#)])
+        {
+            app.finish_profile_operation(ProfileOperation::List, good());
+            assert_eq!(app.profile_changes, ProfileChanges::Allowed);
+            app.finish_profile_operation(ProfileOperation::List, failure);
+            assert_eq!(app.profile_changes, ProfileChanges::Unknown);
+            assert!(app.profile_error.is_some());
+            assert_eq!(app.profiles.len(), 2, "the rows stay");
+            for change in changes() {
+                app.start_profile_operation(change);
+                assert!(app.profile_receiver.is_none(), "a change started");
+                assert!(app.status.is_warning());
+            }
+        }
+        // A new list can still be asked for.
+        app.start_profile_operation(ProfileOperation::List);
+        assert!(app.profile_receiver.take().is_some());
+        // A change that failed lists again and keeps its reason after it.
+        app.finish_profile_operation(ProfileOperation::List, good());
+        app.finish_profile_operation(
+            ProfileOperation::Switch("work".into()),
+            Err("the profile belongs to another library".into()),
+        );
+        assert_eq!(app.profile_changes, ProfileChanges::Unknown);
+        assert!(app.profile_receiver.take().is_some(), "no new list");
+        app.finish_profile_operation(ProfileOperation::List, good());
+        assert_eq!(app.profile_changes, ProfileChanges::Allowed);
+        assert_eq!(
+            app.profile_notice.as_deref(),
+            Some("the profile belongs to another library")
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -554,6 +674,7 @@ mod tests {
         };
         let pending = save();
         app.queued_save = Some(pending);
+        app.profile_changes = ProfileChanges::Allowed;
         app.start_profile_operation(ProfileOperation::Switch("work".into()));
         assert!(app.profile_receiver.is_none());
         assert!(app.status.is_warning(), "{}", app.status.text());
