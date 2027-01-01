@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand status`, `reload` and `stop` now say when the background service
+  is not running and what to do next, instead of only the socket error, and
+  point to `wayexpand ibus status` when the IBus engine runs without it. The
+  exit code is unchanged.
 - Fix: with Git's `log.showSignature` set, `wayexpand sync` refused to push
   signed commits, naming the signature text as a file outside the library.
   With `log.showRoot=false`, a first push did not check the first commit's
