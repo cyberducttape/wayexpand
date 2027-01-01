@@ -46,7 +46,8 @@ Each sync:
 3. rebases onto the remote;
 4. validates the merged library, rolling back to your local version if the
    merge would make it invalid (for example a duplicate trigger);
-5. pushes, and asks a running daemon to reload.
+5. pushes exactly the commit it checked, without force, and asks a running
+   daemon to reload. Commits made meanwhile wait for the next sync.
 
 A synced library is static text by default: sync refuses a library that
 contains command snippets or hotkeys, so write access to the repository cannot

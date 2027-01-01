@@ -114,6 +114,9 @@ pub(crate) struct SyncReport {
     pub(crate) committed: bool,
     pub(crate) pulled: bool,
     pub(crate) pushed: bool,
+    /// The local branch gained commits while this sync ran. They were not
+    /// validated and not pushed; the next sync takes them.
+    pub(crate) newer_local_commits: bool,
     pub(crate) remote: Option<String>,
 }
 
@@ -151,7 +154,9 @@ fn git_command(directory: &Path, args: &[&str]) -> Command {
         .arg("-C")
         .arg(directory)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // `git replace` changes what listings show, not what is pushed.
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
     command
 }
 
@@ -1076,11 +1081,64 @@ fn verify_library_tree(directory: &Path, revision: &str, primary: &str) -> Resul
     )
 }
 
+/// The full ID of the commit `revision` names now. Everything a sync checks
+/// and publishes is named by ID: a branch, HEAD or FETCH_HEAD can move in
+/// between.
+fn commit_id(directory: &Path, revision: &str) -> Result<String> {
+    let id = git_ok(
+        directory,
+        &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+    )?;
+    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("git did not report a commit for {revision}");
+    }
+    Ok(id)
+}
+
+/// The branch the library is on, as a full reference name.
+fn current_branch(directory: &Path) -> Result<String> {
+    let output = git(directory, &["symbolic-ref", "--quiet", "HEAD"])?;
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !branch.starts_with("refs/heads/") {
+        bail!(
+            "the library is not on a Git branch; check one out with git in {}",
+            directory.display()
+        );
+    }
+    Ok(branch)
+}
+
+/// Whether `ancestor` is in the history of `commit`. Git exits with 1 for
+/// "no" and with something else when it could not tell.
+fn is_ancestor(directory: &Path, ancestor: &str, commit: &str) -> Result<bool> {
+    let output = git(
+        directory,
+        &["merge-base", "--is-ancestor", ancestor, commit],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base failed: {}",
+            redact_git_diagnostic(String::from_utf8_lossy(&output.stderr).trim())
+        ),
+    }
+}
+
 /// Refuse to push history that touches anything outside the library, such as
-/// files committed by hand or by an older release. `base` is the remote tip;
-/// without one, the whole history would be published and is checked.
-fn verify_outgoing_paths(directory: &Path, base: Option<&str>, primary: &str) -> Result<()> {
-    let range = base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"));
+/// files committed by hand or by an older release. `candidate` is the commit
+/// to publish and `base` the remote tip; without one, the whole history would
+/// be published and is checked.
+fn verify_outgoing_paths(
+    directory: &Path,
+    base: Option<&str>,
+    candidate: &str,
+    primary: &str,
+) -> Result<()> {
+    let range = base.map_or_else(
+        || candidate.to_owned(),
+        |base| format!("{base}..{candidate}"),
+    );
     // With `-z` and an empty format, every path is NUL-terminated. Paths may
     // legally contain newlines, so splitting on them as well would let
     // `expansions.toml\nanything` pass as two allowlisted paths.
@@ -1123,7 +1181,7 @@ fn verify_outgoing_paths(directory: &Path, base: Option<&str>, primary: &str) ->
 /// Commit local changes, rebase onto the remote, re-validate, and push.
 #[cfg(test)]
 pub(crate) fn sync(config_path: &Path) -> Result<SyncReport> {
-    sync_with_layer_check(config_path, false, None, &|_, _| Ok(()))
+    sync_with_layer_check(config_path, false, None, &|_, _| Ok(()), &|| ())
 }
 
 /// Synchronize a library with an explicit executable-content approval policy.
@@ -1137,6 +1195,7 @@ pub(crate) fn sync_with_policy(
         allow_executable,
         approved_revision,
         &layered_library_loads,
+        &|| (),
     )
 }
 
@@ -1222,6 +1281,7 @@ fn sync_with_layer_check(
     allow_executable: bool,
     approved_revision: Option<&str>,
     layers_load: &dyn Fn(&Path, Option<&Path>) -> Result<()>,
+    before_push: &dyn Fn(),
 ) -> Result<SyncReport> {
     let directory = config_path
         .parent()
@@ -1242,38 +1302,54 @@ fn sync_with_layer_check(
         committed,
         pulled: false,
         pushed: false,
+        newer_local_commits: false,
         remote: remote.clone(),
     };
     let Some(_remote) = remote else {
         return Ok(report);
     };
-    let before = git_ok(&directory, &["rev-parse", "HEAD"])?;
+    let branch = current_branch(&directory)?;
+    let before = commit_id(&directory, &branch)?;
     // An error the layered library already has without the remote changes
     // (an organization layer, an installed pack) is not theirs, and must not
     // block a pull that may fix it; a new or different error must.
     let existing_layer_error = layers_load(config_path, None)
         .err()
         .map(|error| format!("{error:#}"));
-    let branch = git_ok(&directory, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let listing = git(
-        &directory,
-        &["ls-remote", "--exit-code", "--heads", "origin", &branch],
-    )?;
-    let remote_has_branch = remote_branch_listed(&listing)?;
-    if remote_has_branch {
+    // The full name: a bare one also matches `team/main`.
+    let listing = git(&directory, &["ls-remote", "--exit-code", "origin", &branch])?;
+    let fetched = if remote_branch_listed(&listing)? {
         // Fetch first and inspect the remote tree before anything from it is
         // checked out: a remote must not be able to place arbitrary files,
-        // symlinks, or submodules in the configuration directory.
-        git_ok(&directory, &["fetch", "--quiet", "origin", &branch])?;
-        verify_library_tree(&directory, "FETCH_HEAD", primary)?;
-        let fetched_revision = git_ok(&directory, &["rev-parse", "FETCH_HEAD"])?;
-        // Combine and validate the result in a private staging worktree. The
-        // live library changes only by moving to an already
-        // validated commit, which Git refuses rather than overwrite an edit
-        // saved meanwhile; it is never hard-reset.
-        let staging = SyncStaging::create(&directory, &before)?;
-        // FETCH_HEAD is per worktree; rebase onto the fetched object itself.
-        let rebase = git(staging.path(), &["rebase", "--quiet", &fetched_revision])?;
+        // symlinks, or submodules in the configuration directory. A reference
+        // of our own, under the sync lock: other Git commands write
+        // FETCH_HEAD too.
+        const FETCHED: &str = "refs/wayexpand/fetched";
+        git_ok(
+            &directory,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                &format!("+{branch}:{FETCHED}"),
+            ],
+        )?;
+        let fetched = commit_id(&directory, FETCHED)?;
+        verify_library_tree(&directory, &fetched, primary)?;
+        Some(fetched)
+    } else {
+        None
+    };
+    // Combine and validate the result in a private staging worktree, also
+    // when there is nothing to combine: what is published is this commit,
+    // not the files that were checked before it was made. The live library
+    // changes only by moving to an already validated commit, which Git
+    // refuses rather than overwrite an edit saved meanwhile; it is never
+    // hard-reset.
+    let staging = SyncStaging::create(&directory, &before)?;
+    if let Some(fetched) = &fetched {
+        let rebase = git(staging.path(), &["rebase", "--quiet", fetched])?;
         if !rebase.status.success() {
             let _ = git(staging.path(), &["rebase", "--abort"]);
             bail!(
@@ -1282,75 +1358,105 @@ fn sync_with_layer_check(
                 directory.display()
             );
         }
-        restrict_library_permissions(staging.path(), primary);
-        let staged_config = staging.path().join(primary);
-        if let Err(error) = validate_library(&staged_config)
-            .and_then(|()| validate_library_executable_policy(&staged_config, allow_executable))
-            .and_then(|()| {
-                match (
-                    layers_load(config_path, Some(staging.path())),
-                    &existing_layer_error,
-                ) {
-                    (Ok(()), _) => Ok(()),
-                    (Err(error), Some(existing)) if format!("{error:#}") == *existing => Ok(()),
-                    (Err(error), _) => Err(error),
-                }
-            })
-        {
-            bail!("remote changes were refused ({error:#}); kept the local library");
+    }
+    let candidate = commit_id(staging.path(), "HEAD")?;
+    restrict_library_permissions(staging.path(), primary);
+    let staged_config = staging.path().join(primary);
+    if let Err(error) = validate_library(&staged_config)
+        .and_then(|()| validate_library_executable_policy(&staged_config, allow_executable))
+        .and_then(|()| {
+            match (
+                layers_load(config_path, Some(staging.path())),
+                &existing_layer_error,
+            ) {
+                (Ok(()), _) => Ok(()),
+                (Err(error), Some(existing)) if format!("{error:#}") == *existing => Ok(()),
+                (Err(error), _) => Err(error),
+            }
+        })
+    {
+        if fetched.is_none() {
+            bail!("the committed library was refused ({error:#}); nothing was pushed");
         }
+        bail!("remote changes were refused ({error:#}); kept the local library");
+    }
+    if let Some(fetched) = &fetched {
         if allow_executable && has_executable_content(&staged_config)? {
             // Approval is tied to the exact fetched object, never merely to a
             // branch name that can move between review and synchronization.
-            if let Err(error) = validate_approved_revision(approved_revision, &fetched_revision) {
+            if let Err(error) = validate_approved_revision(approved_revision, fetched) {
                 bail!("remote executable approval failed: {error:#}; kept the local library");
             }
         }
-        let validated = git_ok(staging.path(), &["rev-parse", "HEAD"])?;
-        drop(staging);
-        // `reset --keep` moves the branch to the validated commit (local
-        // commits rebased onto the remote) and updates only paths that
-        // differ; it aborts without touching anything if one of those has
-        // an uncommitted edit, unlike `reset --hard`.
-        let unmoved = git_ok(&directory, &["rev-parse", "HEAD"])? == before;
-        let advance = if unmoved {
-            Some(git(
-                &directory,
-                &["reset", "--quiet", "--keep", &validated],
-            )?)
-        } else {
-            None
-        };
-        if !advance.is_some_and(|output| output.status.success()) {
-            bail!(
-                "the local library changed while syncing; nothing was pulled and your edits are \
-                 unchanged. Run the sync again"
-            );
-        }
+    }
+    drop(staging);
+    if let Some(fetched) = &fetched {
+        advance_library(&directory, &branch, &before, &candidate)?;
         // Only commits this library did not already have were pulled.
-        report.pulled = !git(
-            &directory,
-            &["merge-base", "--is-ancestor", &fetched_revision, &before],
-        )?
-        .status
-        .success();
+        report.pulled = !is_ancestor(&directory, fetched, &before)?;
         restrict_library_permissions(&directory, primary);
     }
-    verify_outgoing_paths(
-        &directory,
-        remote_has_branch.then_some("FETCH_HEAD"),
-        primary,
-    )?;
+    verify_outgoing_paths(&directory, fetched.as_deref(), &candidate, primary)?;
     // The path history check prevents unrelated commits from being published;
     // inspect the actual outgoing tip too, so symlinks and special Git modes
     // cannot hide behind an otherwise allowlisted filename.
-    verify_library_tree(&directory, "HEAD", primary)?;
+    verify_library_tree(&directory, &candidate, primary)?;
+    before_push();
+    // The checked commit itself, never the branch by name. Without force,
+    // the remote refuses it if someone else pushed since the fetch.
     git_ok(
         &directory,
-        &["push", "--quiet", "--set-upstream", "origin", &branch],
+        &[
+            "push",
+            "--quiet",
+            "--no-follow-tags",
+            "origin",
+            &format!("{candidate}:{branch}"),
+        ],
     )?;
     report.pushed = true;
+    // `--set-upstream` needs a branch as the source.
+    let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+    git_ok(
+        &directory,
+        &["config", &format!("branch.{name}.remote"), "origin"],
+    )?;
+    git_ok(
+        &directory,
+        &["config", &format!("branch.{name}.merge"), &branch],
+    )?;
+    report.newer_local_commits = commit_id(&directory, &branch)? != candidate;
     Ok(report)
+}
+
+/// Move the checked-out library from `before` to the validated `candidate`.
+fn advance_library(directory: &Path, branch: &str, before: &str, candidate: &str) -> Result<()> {
+    const CHANGED: &str = "the local library changed while syncing; nothing was pulled and your \
+                           edits are unchanged. Run the sync again";
+    if current_branch(directory)? != branch || commit_id(directory, branch)? != before {
+        bail!(CHANGED);
+    }
+    if candidate == before {
+        return Ok(());
+    }
+    // `reset --keep` moves the branch to the validated commit (local commits
+    // rebased onto the remote) and updates only paths that differ; it aborts
+    // without touching anything if one of those has an uncommitted edit,
+    // unlike `reset --hard`.
+    if !git(directory, &["reset", "--quiet", "--keep", candidate])?
+        .status
+        .success()
+    {
+        bail!(CHANGED);
+    }
+    // Git has no "only if still at" for this, but records where it was: put
+    // back a commit made since the check above.
+    let replaced = commit_id(directory, "ORIG_HEAD")?;
+    if replaced != before {
+        git_ok(directory, &["reset", "--quiet", "--keep", &replaced])?;
+        bail!(CHANGED);
+    }
+    Ok(())
 }
 
 fn has_executable_content(config_path: &Path) -> Result<bool> {
@@ -1633,7 +1739,7 @@ mod tests {
 
         // The file is gone from HEAD, so only the history check can catch it.
         verify_library_tree(&directory, "HEAD", "expansions.toml").unwrap();
-        let error = verify_outgoing_paths(&directory, None, "expansions.toml").unwrap_err();
+        let error = verify_outgoing_paths(&directory, None, "HEAD", "expansions.toml").unwrap_err();
         assert!(
             error.to_string().contains("outside the snippet library"),
             "{error:#}"
@@ -2063,7 +2169,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team)
+        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team, &|| ())
             .expect_err("a clash with another layer is refused");
 
         assert!(format!("{error:#}").contains("kept the local library"));
@@ -2118,7 +2224,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &reject_and_edit)
+        let error = sync_with_layer_check(&config_path, false, None, &reject_and_edit, &|| ())
             .expect_err("the pull is refused");
 
         assert!(
@@ -2162,7 +2268,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &edit_meanwhile)
+        let error = sync_with_layer_check(&config_path, false, None, &edit_meanwhile, &|| ())
             .expect_err("the fast-forward is refused");
 
         assert!(
@@ -2216,12 +2322,12 @@ mod tests {
         )
         .unwrap();
         git_ok(&directory, &["commit", "--quiet", "-am", "more"]).unwrap();
-        verify_outgoing_paths(&directory, Some(&base), "expansions.toml").unwrap();
+        verify_outgoing_paths(&directory, Some(&base), "HEAD", "expansions.toml").unwrap();
 
         // Only the first commit's tree: its file must be seen.
         let root = git_ok(&directory, &["rev-list", "--max-parents=0", "HEAD"]).unwrap();
         git_ok(&directory, &["checkout", "--quiet", &root]).unwrap();
-        let error = verify_outgoing_paths(&directory, None, "expansions.toml").unwrap_err();
+        let error = verify_outgoing_paths(&directory, None, "HEAD", "expansions.toml").unwrap_err();
         assert!(error.to_string().contains("private.txt"), "{error}");
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2649,5 +2755,187 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A library synced once to a new bare remote.
+    fn synced_library() -> (PathBuf, PathBuf, PathBuf) {
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+        (directory, config_path, remote_directory)
+    }
+
+    fn commit_private_file(directory: &Path) {
+        std::fs::write(directory.join("private.txt"), "secret").expect("write private file");
+        git_ok(directory, &["add", "--force", "private.txt"]).expect("stage private file");
+        git_ok(directory, &["commit", "--quiet", "-m", "private"]).expect("commit private file");
+    }
+
+    /// Two commits that leave no trace in the tree, only in the history.
+    fn commit_and_remove_private_file(directory: &Path) {
+        commit_private_file(directory);
+        git_ok(directory, &["rm", "--quiet", "private.txt"]).expect("remove private file");
+        git_ok(directory, &["commit", "--quiet", "-m", "removed"]).expect("commit removal");
+    }
+
+    fn remove(directories: [&Path; 2]) {
+        for directory in directories {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    /// Another Git command may move FETCH_HEAD while the result is validated.
+    #[test]
+    fn a_moved_fetch_head_does_not_hide_outgoing_history() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let published = git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap();
+        commit_and_remove_private_file(&directory);
+        let move_fetch_head = |_: &Path, staged: Option<&Path>| {
+            if staged.is_some() {
+                let tip = git_ok(&directory, &["rev-parse", "HEAD"])?;
+                std::fs::write(directory.join(".git/FETCH_HEAD"), format!("{tip}\t\tx\n"))?;
+            }
+            Ok(())
+        };
+        let result = sync_with_layer_check(&config_path, false, None, &move_fetch_head, &|| ());
+        assert_eq!(
+            git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap(),
+            published
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("private.txt"));
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn only_the_validated_commit_is_pushed() {
+        let (directory, config_path, remote_directory) = synced_library();
+        std::fs::write(
+            &config_path,
+            "[[expansion]]\ntrigger = \";new\"\nreplacement = \"ok\"\n",
+        )
+        .unwrap();
+        let validated = std::cell::RefCell::new(String::new());
+        let commit_meanwhile = || {
+            *validated.borrow_mut() = git_ok(&directory, &["rev-parse", "HEAD"]).unwrap();
+            commit_private_file(&directory);
+        };
+        let report =
+            sync_with_layer_check(&config_path, false, None, &|_, _| Ok(()), &commit_meanwhile)
+                .unwrap();
+        assert!(report.pushed && report.newer_local_commits);
+        assert_eq!(
+            git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap(),
+            *validated.borrow(),
+            "a commit made after validation must not be published"
+        );
+        assert!(directory.join("private.txt").exists());
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn another_writer_between_fetch_and_push_is_not_overwritten() {
+        let (directory, config_path, remote_directory) = synced_library();
+        std::fs::write(
+            &config_path,
+            "[[expansion]]\ntrigger = \";new\"\nreplacement = \"ok\"\n",
+        )
+        .unwrap();
+        let theirs = std::cell::RefCell::new(String::new());
+        let layer = "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n";
+        let push_meanwhile = || {
+            push_from_another_clone(
+                &remote_directory.display().to_string(),
+                &[("snippets.d/team.toml", layer, false)],
+            );
+            *theirs.borrow_mut() = git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap();
+        };
+        sync_with_layer_check(&config_path, false, None, &|_, _| Ok(()), &push_meanwhile)
+            .expect_err("the remote moved on");
+        assert_eq!(
+            git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap(),
+            *theirs.borrow()
+        );
+        // The next sync combines both.
+        let report = sync(&config_path).expect("sync again");
+        assert!(report.pulled && report.pushed);
+        assert!(directory.join("snippets.d/team.toml").exists());
+        remove([&directory, &remote_directory]);
+    }
+
+    /// Git shows a replaced object in listings but pushes the original.
+    #[test]
+    fn replace_refs_do_not_hide_outgoing_history() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let published = git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap();
+        commit_and_remove_private_file(&directory);
+        let clean = git_ok(
+            &directory,
+            &[
+                "commit-tree",
+                "-p",
+                &published,
+                "-m",
+                "clean",
+                "HEAD^{tree}",
+            ],
+        )
+        .unwrap();
+        let private = git_ok(&directory, &["rev-parse", "HEAD^"]).unwrap();
+        git_ok(&directory, &["replace", &private, &clean]).unwrap();
+        let error = sync(&config_path).expect_err("private history is refused");
+        assert!(format!("{error:#}").contains("private.txt"), "{error:#}");
+        assert_eq!(
+            git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap(),
+            published
+        );
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn only_the_library_branch_is_pushed() {
+        let (directory, config_path, remote_directory) = synced_library();
+        git_ok(&directory, &["config", "push.followTags", "true"]).unwrap();
+        git_ok(&directory, &["tag", "-a", "-m", "private note", "mine"]).unwrap();
+        sync(&config_path).expect("sync");
+        assert_eq!(git_ok(&remote_directory, &["tag", "--list"]).unwrap(), "");
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn a_remote_branch_that_only_ends_in_the_same_name_is_another_branch() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let branch = git_ok(&directory, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let other = format!("refs/heads/team/{branch}");
+        let own = format!("refs/heads/{branch}");
+        git_ok(&remote_directory, &["update-ref", &other, &own]).unwrap();
+        git_ok(&remote_directory, &["update-ref", "-d", &own]).unwrap();
+        assert!(sync(&config_path).expect("creates its own branch").pushed);
+        git_ok(&remote_directory, &["rev-parse", "--verify", &own]).unwrap();
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn an_undecided_ancestry_check_is_an_error() {
+        let (directory, config_path) = prepare_repository();
+        init(&config_path, None).expect("initialize library");
+        let tip = commit_id(&directory, "HEAD").unwrap();
+        let other = git_ok(&directory, &["commit-tree", "-m", "other", "HEAD^{tree}"]).unwrap();
+        assert!(is_ancestor(&directory, &tip, &tip).unwrap());
+        assert!(!is_ancestor(&directory, &other, &tip).unwrap());
+        assert!(is_ancestor(&directory, &"1".repeat(40), &tip).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_library_not_on_a_branch_is_refused() {
+        let (directory, config_path, remote_directory) = synced_library();
+        git_ok(&directory, &["checkout", "--quiet", "--detach"]).unwrap();
+        let error = sync(&config_path).expect_err("nothing to push to");
+        assert!(format!("{error:#}").contains("not on a Git branch"));
+        remove([&directory, &remote_directory]);
     }
 }

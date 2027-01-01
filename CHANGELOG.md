@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Security: `wayexpand sync` pushes exactly the commit it checked. It pushed
+  the branch by name and compared with `FETCH_HEAD`, so a commit made, or
+  another Git command run, during a sync could publish history the check had
+  not seen; `git replace` could hide such history too. It also no longer
+  pushes tags when `push.followTags` is set, checks the committed library
+  before the first push, and refuses a library that is not on a branch.
+- Fix: `wayexpand sync` failed if the remote lacked the library's branch but
+  had one whose name ended the same way, such as `team/main`.
 - Fix: while an interrupted profile switch needed `wayexpand profile
   recover`, or another library owned the profiles directory, the GUI still
   offered Switch, Create and the app assignments, which then failed, and

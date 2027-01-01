@@ -3238,6 +3238,7 @@ pub(crate) fn sync_command(args: Args) -> Result<()> {
                         "committed": report.committed,
                         "pulled": report.pulled,
                         "pushed": report.pushed,
+                        "newer_local_commits": report.newer_local_commits,
                         "remote": report.remote,
                     })
                 );
@@ -3259,6 +3260,11 @@ pub(crate) fn sync_command(args: Args) -> Result<()> {
                         _ => "no remote configured".to_owned(),
                     }
                 );
+                if report.newer_local_commits {
+                    println!(
+                        "the library gained commits during the sync; run it again to push them"
+                    );
+                }
             }
         }
     }
