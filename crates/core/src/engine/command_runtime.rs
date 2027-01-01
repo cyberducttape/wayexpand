@@ -928,13 +928,15 @@ pub(super) fn run_form_helper(
     fields: &[crate::FormField],
     shutdown: &AtomicBool,
 ) -> Result<crate::FormValues, CommandError> {
-    run_form_helper_with_preview(title, fields, None, None, shutdown)
+    run_form_helper_with_preview(title, fields, None, None, None, shutdown)
 }
 
 pub(super) fn run_form_helper_with_preview(
     title: &str,
     fields: &[crate::FormField],
     preview_template: Option<&str>,
+    // The trigger as typed, when its casing applies to the replacement.
+    case_from: Option<&str>,
     context_notice: Option<&str>,
     shutdown: &AtomicBool,
 ) -> Result<crate::FormValues, CommandError> {
@@ -942,6 +944,7 @@ pub(super) fn run_form_helper_with_preview(
         "title": title,
         "fields": fields,
         "preview_template": preview_template,
+        "case_from": case_from,
         "context_notice": context_notice,
     })
     .to_string();

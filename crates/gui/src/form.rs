@@ -24,6 +24,9 @@ pub(crate) struct FormSpec {
     pub(crate) fields: Vec<FormField>,
     #[serde(default)]
     pub(crate) preview_template: Option<String>,
+    /// The trigger as typed, when its casing applies to the inserted text.
+    #[serde(default)]
+    pub(crate) case_from: Option<String>,
     #[serde(default)]
     pub(crate) context_notice: Option<String>,
 }
@@ -305,7 +308,10 @@ impl FormApp {
                             fields: Arc::new(values),
                             ..TemplateContext::default()
                         })
-                        .map(|(rendered, _)| rendered)
+                        .map(|(rendered, _)| match &self.spec.case_from {
+                            Some(typed) => wayexpand_core::recase_like_trigger(typed, rendered),
+                            None => rendered,
+                        })
                         .unwrap_or_else(|_| {
                             "Complete valid fields to show the command preview.".into()
                         });

@@ -357,6 +357,12 @@ impl ExpansionResult {
         &insert[..end]
     }
 
+    /// Whether applying this leaves the caret before the end of what it typed.
+    pub(super) fn moves_caret(&self) -> bool {
+        self.cursor_offset
+            .is_some_and(|offset| offset > 0 || self.reinsert_after.is_some())
+    }
+
     /// Fold a character the user already typed into the target after the
     /// trigger into this transaction: it is erased with the trigger and typed
     /// again after the replacement. A requested cursor position stays at the

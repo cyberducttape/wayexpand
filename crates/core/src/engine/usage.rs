@@ -23,6 +23,7 @@ impl ExpansionEngine {
     /// [`Self::commit_emitted_unverified_expansion`].
     pub fn commit_applied_expansion(&mut self, result: &ExpansionResult) {
         self.release_deferred_match_for_result(result);
+        self.forget_context_if_caret_moved(result);
         self.record_usage(result);
         if result.undoable && result.cursor_offset.is_none() && self.validated.undo_chord.is_some()
         {
@@ -49,8 +50,18 @@ impl ExpansionEngine {
     /// unverified application result.
     pub fn commit_emitted_unverified_expansion(&mut self, result: &ExpansionResult) {
         self.release_deferred_match_for_result(result);
+        self.forget_context_if_caret_moved(result);
         self.record_usage(result);
         self.discard_undo();
+    }
+
+    /// `{{cursor}}` put the caret inside the replacement: a delimiter typed
+    /// after the trigger no longer precedes it, and must not become part of
+    /// the next trigger or its erasure.
+    fn forget_context_if_caret_moved(&mut self, result: &ExpansionResult) {
+        if result.moves_caret() {
+            self.consume_matched_text();
+        }
     }
 
     /// Collect applied-expansion events for local usage statistics. Hosts

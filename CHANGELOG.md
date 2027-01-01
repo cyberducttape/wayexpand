@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: several ways an expansion could erase or misplace nearby text:
+  - When the character that completed one trigger was a trigger itself
+    (`brb` followed by `~`), both were replaced on the same key. If the
+    first moved the cursor with `{{cursor}}`, ran a command or went through
+    IBus, the second landed in the wrong place. One key now gives one
+    replacement; the second trigger expands on the next key, and stays as
+    typed after a replacement that moved the cursor.
+  - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
+    after the trigger still counted as the text before the cursor, so
+    typing on could complete a trigger that was not there.
+  - When an expansion was refused or its command did not finish, the trigger
+    was put back after its delimiter. The next delimiter could then match it
+    again and erase one character too few, and another word-boundary trigger
+    typed right after it did not expand.
+- Fix: with `propagate_case`, `{{cursor}}` ended up one place off when
+  upper-casing changed the length of the text (`ß` becomes `SS`), and
+  snippets that open a form ignored the setting. The form's preview now
+  shows the casing that is inserted.
+- Fix: the GUI's matcher preview placed the cursor inside emoji made of
+  several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile
   recover`, or another library owned the profiles directory, the GUI still
   offered Switch, Create and the app assignments, which then failed, and

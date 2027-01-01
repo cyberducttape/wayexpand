@@ -787,6 +787,7 @@ fn process_command_job(
             command,
             context: mut template_context,
             title,
+            propagate_case,
             origin,
             mut result,
         } => {
@@ -806,6 +807,7 @@ fn process_command_job(
                 &title,
                 fields.as_ref(),
                 preview_template,
+                propagate_case.then_some(result.matched_text.as_str()),
                 context_notice,
                 &context.shutdown,
             ) {
@@ -974,6 +976,7 @@ pub(super) enum AsyncCommandJob {
         command: Option<Arc<CommandConfig>>,
         context: Box<crate::TemplateContext>,
         title: String,
+        propagate_case: bool,
         origin: FormOrigin,
         result: ExpansionResult,
     },

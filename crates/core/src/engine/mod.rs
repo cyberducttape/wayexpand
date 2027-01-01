@@ -23,6 +23,7 @@ pub use commands::{
 pub use explain::{CheckStatus, ExplainCheck, Explanation, RouteFit};
 pub use hotkeys::{KeyBinding, KeyResolution};
 pub use insertion::InsertError;
+pub use matching::recase_like_trigger;
 pub use state::{
     ExpansionResult, InputEvent, MatchPlan, PendingExpansionDispatch, PendingExpansionResult,
     SensitiveText, WindowContext,
@@ -55,7 +56,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) use crate::limits::{
     MAX_COMMAND_CACHE_BYTES, MAX_COMMAND_OUTPUT_BYTES, MAX_RESULTS_PER_EVENT,
@@ -117,6 +118,9 @@ pub(crate) const fn input_generation_matches(expected: u64, current: u64) -> boo
 struct DeferredMatchReservation {
     matched_text: SensitiveText,
     command_backed: bool,
+    /// [`ExpansionEngine::buffer_epoch`] once the match was consumed: while
+    /// it is unchanged, the buffer holds exactly what followed the match.
+    buffer_epoch: u64,
 }
 
 /// Maximum accepted size for opaque backend-provided toplevel identities.
@@ -258,6 +262,8 @@ pub struct ExpansionEngine {
     /// reservation is released only after successful injection; otherwise it
     /// is restored before subsequent input is matched.
     deferred_matches: Vec<DeferredMatchReservation>,
+    /// Counts how often the buffer was cleared.
+    buffer_epoch: u64,
     /// How many trailing buffer characters were restored from deferred
     /// reservations. They already matched once, so they are context for
     /// later input but must not complete a trigger again on their own.
@@ -517,6 +523,7 @@ impl ExpansionEngine {
             normalized_window: None,
             last_expansion: None,
             deferred_matches: Vec::new(),
+            buffer_epoch: 0,
             restored_reservation_chars: 0,
             command_failures: VecDeque::with_capacity(COMMAND_FAILURE_HISTORY_LIMIT),
             input_generation: 0,
@@ -881,7 +888,17 @@ impl ExpansionEngine {
                     continue;
                 }
                 let mut result = completion.result;
-                let mut output = output;
+                let (mut output, cursor_offset) =
+                    if self.config.expansion[completion.config_index].propagate_case {
+                        matching::apply_case_style_with_cursor(
+                            &result.matched_text,
+                            output,
+                            result.cursor_offset,
+                        )
+                    } else {
+                        (output, result.cursor_offset)
+                    };
+                result.cursor_offset = cursor_offset;
                 output.set_clipboard_content_class(result.insert.clipboard_content_class());
                 result.insert = output;
                 results.push(result);
@@ -1019,10 +1036,14 @@ impl ExpansionEngine {
             self.cache_command_output(pending.config_index, pending.cache_ms, output.clone());
         }
 
-        let mut insert = if pending.propagate_case {
-            matching::apply_case_style_sensitive(&pending.matched_text, output)
+        let (mut insert, cursor_offset) = if pending.propagate_case {
+            matching::apply_case_style_with_cursor(
+                &pending.matched_text,
+                output,
+                pending.cursor_offset,
+            )
         } else {
-            output
+            (output, pending.cursor_offset)
         };
         insert.set_clipboard_content_class(clipboard_class);
         Ok(ExpansionResult {
@@ -1030,7 +1051,7 @@ impl ExpansionEngine {
             trigger: pending.trigger,
             matched_text: pending.matched_text,
             insert,
-            cursor_offset: pending.cursor_offset,
+            cursor_offset,
             reinsert_after: pending.reinsert_after,
             command_backed,
             undoable: pending.undoable,
@@ -1167,6 +1188,7 @@ impl ExpansionEngine {
             command: pending.command.clone(),
             context: Box::new(self.template_context()),
             title: pending.trigger.to_string(),
+            propagate_case: pending.propagate_case,
             origin,
             result: ExpansionResult {
                 snippet_id: pending.snippet_id,
@@ -1230,11 +1252,12 @@ impl ExpansionEngine {
     }
 
     /// Restore a deferred trigger when its result will not be injected. The
-    /// trigger is put back before any later input so matcher order remains the
-    /// same as the non-exclusive application's input stream.
+    /// trigger is put back before any later input (such as the delimiter that
+    /// completed it) so matcher order remains the same as the non-exclusive
+    /// application's input stream.
     pub fn restore_deferred_match(&mut self, matched_text: &str) {
-        if self.take_deferred_reservation(matched_text).is_some() {
-            self.restore_buffered(matched_text);
+        if let Some(epoch) = self.take_deferred_reservation(matched_text) {
+            self.restore_reserved(matched_text, epoch);
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
     }
@@ -1242,7 +1265,7 @@ impl ExpansionEngine {
     /// Remove the reservation represented by a result. Evdev may absorb one
     /// delimiter into `matched_text` after the reservation was created, so a
     /// result can be the reserved trigger plus exactly one scalar.
-    fn take_deferred_reservation(&mut self, matched_text: &str) -> Option<()> {
+    fn take_deferred_reservation(&mut self, matched_text: &str) -> Option<u64> {
         let index = self.deferred_matches.iter().position(|reservation| {
             reservation.matched_text == matched_text
                 || matched_text
@@ -1251,7 +1274,7 @@ impl ExpansionEngine {
         })?;
         let mut reservation = self.deferred_matches.remove(index);
         reservation.matched_text.zeroize();
-        Some(())
+        Some(reservation.buffer_epoch)
     }
 
     /// The text this result reserved when it was matched, before a host folded
@@ -1274,22 +1297,27 @@ impl ExpansionEngine {
     /// Restore a deferred result that will not be injected, including any
     /// characters a host folded into it: they are already in the target.
     pub fn restore_deferred_result(&mut self, result: &ExpansionResult) {
-        if self
-            .take_deferred_reservation(Self::reserved_text(result))
-            .is_some()
-        {
+        if let Some(epoch) = self.take_deferred_reservation(Self::reserved_text(result)) {
             // A matched result may have staged undo text before its host
             // attempted output. Restoring the trigger means that text was not
             // applied, so its provisional undo must not survive this result.
             self.discard_undo();
-            self.restore_buffered(&result.matched_text);
+            if result.folded_suffix_chars > 0 && epoch == self.buffer_epoch {
+                // The folded characters already include the delimiter the
+                // buffer holds.
+                self.clear_buffer();
+                self.buffer_truncated = true;
+                self.restore_buffered(&result.matched_text);
+            } else {
+                self.restore_reserved(&result.matched_text, epoch);
+            }
         }
     }
 
     fn restore_deferred_matches(&mut self) {
-        let reservations = std::mem::take(&mut self.deferred_matches);
-        for mut reservation in reservations {
-            self.restore_buffered_as_context(&reservation.matched_text);
+        // Newest first: each is put in front of what followed it.
+        while let Some(mut reservation) = self.deferred_matches.pop() {
+            self.restore_reserved_as_context(&reservation.matched_text, reservation.buffer_epoch);
             reservation.matched_text.zeroize();
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
@@ -1301,16 +1329,15 @@ impl ExpansionEngine {
     /// second time. Static deferred results remain reserved until their
     /// caller applies them.
     fn restore_stale_command_reservations(&mut self) {
-        let mut retained = Vec::with_capacity(self.deferred_matches.len());
-        for mut reservation in std::mem::take(&mut self.deferred_matches) {
-            if reservation.command_backed {
-                self.restore_buffered_as_context(&reservation.matched_text);
-                reservation.matched_text.zeroize();
-            } else {
-                retained.push(reservation);
-            }
+        while let Some(index) = self
+            .deferred_matches
+            .iter()
+            .rposition(|reservation| reservation.command_backed)
+        {
+            let mut reservation = self.deferred_matches.remove(index);
+            self.restore_reserved_as_context(&reservation.matched_text, reservation.buffer_epoch);
+            reservation.matched_text.zeroize();
         }
-        self.deferred_matches = retained;
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
     }
 
@@ -1329,24 +1356,58 @@ impl ExpansionEngine {
         }
     }
 
+    /// Put a reserved trigger back in front of what was typed after it, as
+    /// the document has it. A delimiter that already follows it therefore
+    /// keeps it from completing again: erasing the trigger and the next
+    /// delimiter would take the wrong characters. Returns whether the
+    /// trigger now ends the buffer.
+    ///
+    /// If the buffer was cleared since (a later match or a context change),
+    /// the text between is unknown, so the trigger is put back only when
+    /// nothing later is known either.
+    fn restore_reserved(&mut self, text: &str, epoch: u64) -> bool {
+        let current = self.buffer_epoch;
+        if epoch != current
+            && (!self.buffer.is_empty()
+                || self
+                    .deferred_matches
+                    .iter()
+                    .any(|reservation| reservation.buffer_epoch > epoch))
+        {
+            return false;
+        }
+        let following = Zeroizing::new(self.buffer.iter().copied().collect::<Vec<char>>());
+        let typed_under = self.eligibility_when_typed.take();
+        let truncated = self.buffer_truncated;
+        self.clear_buffer();
+        self.buffer_epoch = current;
+        self.buffer_truncated = truncated;
+        self.restore_buffered(text);
+        for character in following.iter() {
+            self.push_buffered(*character);
+        }
+        if !following.is_empty() {
+            self.eligibility_when_typed = typed_under;
+        }
+        following.is_empty()
+    }
+
     /// Restore a trigger that already matched as context only: the next
     /// character cannot complete it again. Used where a retry would be wrong
     /// -- the result went stale because later input arrived, or its command
     /// failed -- because matching again would rerun the command or erase the
     /// user's newer text. Known not-applied injections use the plain restore,
     /// so the next keystroke retries them.
-    fn restore_buffered_as_context(&mut self, text: &str) {
-        let restored = self.restored_reservation_chars;
-        self.restore_buffered(text);
-        self.restored_reservation_chars = restored
-            .saturating_add(text.chars().count())
-            .min(self.buffer.len());
+    fn restore_reserved_as_context(&mut self, text: &str, epoch: u64) {
+        if self.restore_reserved(text, epoch) {
+            self.restored_reservation_chars = text.chars().count().min(self.buffer.len());
+        }
     }
 
     /// Restore a discarded command completion's trigger as context only.
     fn restore_failed_command_match(&mut self, matched_text: &str) {
-        if self.take_deferred_reservation(matched_text).is_some() {
-            self.restore_buffered_as_context(matched_text);
+        if let Some(epoch) = self.take_deferred_reservation(matched_text) {
+            self.restore_reserved_as_context(matched_text, epoch);
         }
     }
 
@@ -1419,12 +1480,12 @@ impl ExpansionEngine {
     /// the trigger and matched text move straight into the result instead of
     /// being copied out of a plan that is dropped on the next line.
     fn commit_expansion(&mut self, plan: MatchPlan, insert: SensitiveText) -> ExpansionResult {
-        // Cow keeps this already-owned rendered String in place for the
-        // common lower/mixed-case paths; transformed casing creates new text.
-        let mut final_insert = if plan.propagate_case {
-            matching::apply_case_style_sensitive(&plan.matched_text, insert)
+        // The common lower/mixed-case paths keep this already-owned rendered
+        // text in place; transformed casing creates new text.
+        let (mut final_insert, cursor_offset) = if plan.propagate_case {
+            matching::apply_case_style_with_cursor(&plan.matched_text, insert, plan.cursor_offset)
         } else {
-            insert
+            (insert, plan.cursor_offset)
         };
         final_insert.set_clipboard_content_class(plan.replacement_text.clipboard_content_class());
 
@@ -1451,7 +1512,7 @@ impl ExpansionEngine {
             trigger: plan.trigger_config,
             matched_text: plan.matched_text,
             insert: final_insert,
-            cursor_offset: plan.cursor_offset,
+            cursor_offset,
             reinsert_after,
             undoable: true,
             folded_suffix_chars: 0,
@@ -1585,6 +1646,7 @@ impl ExpansionEngine {
         self.deferred_matches.push(DeferredMatchReservation {
             matched_text: plan.matched_text.clone(),
             command_backed: plan.command.is_some(),
+            buffer_epoch: self.buffer_epoch,
         });
 
         Some(PendingExpansionResult {
@@ -1788,6 +1850,7 @@ impl ExpansionEngine {
     /// `buffer_truncated`, since a fresh boundary means whatever preceded it
     /// is no longer relevant to word-boundary checks.
     fn clear_buffer(&mut self) {
+        self.buffer_epoch = self.buffer_epoch.wrapping_add(1);
         self.eligibility_when_typed = None;
         self.zeroize_buffer_contents();
         self.buffer.clear();

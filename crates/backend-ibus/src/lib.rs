@@ -2618,6 +2618,41 @@ replacement = "sigtext"
         )
     }
 
+    /// The character that completes a word-boundary trigger can be a trigger
+    /// itself; each key still types one replacement.
+    #[test]
+    fn a_boundary_character_that_is_a_trigger_does_not_type_past_itself() {
+        let config = Config::parse(
+            "[[expansion]]\ntrigger = 'brb'\nreplacement = 'back'\n\
+             match_mode = 'word-boundary'\n\
+             [[expansion]]\ntrigger = '~'\nreplacement = 'approx'\n",
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut document = String::new();
+        for character in "brb~ ".chars() {
+            let result = adapter.process_key_event(character as u32, 0, 0);
+            adapter.output_succeeded();
+            for action in &result.actions {
+                match action {
+                    IbusAction::DeleteSurroundingText { nchars } => {
+                        for _ in 0..*nchars {
+                            document.pop();
+                        }
+                    }
+                    IbusAction::CommitText(text) => document.push_str(text),
+                    IbusAction::UpdatePreedit(_) => unreachable!(),
+                }
+            }
+            if !result.handled {
+                document.push(character);
+            }
+        }
+        assert_eq!(document, "backapprox ");
+    }
+
     #[test]
     fn administrator_absolute_command_policy_rejects_relative_programs() {
         let config = Config::parse(

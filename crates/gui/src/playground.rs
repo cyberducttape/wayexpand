@@ -5,6 +5,7 @@
 //! portals, keyboard layouts, pass-through, sensitive fields, or real client
 //! insertion.
 
+use unicode_segmentation::UnicodeSegmentation;
 use wayexpand_core::{
     form_fields, Config, ExpansionEngine, ExpansionResult, Explanation, InputEvent, WindowContext,
 };
@@ -202,11 +203,21 @@ fn apply(text: &mut String, result: &ExpansionResult) -> Option<Option<usize>> {
     }
     text.truncate(text.len() - erase.len());
     text.push_str(&insert);
+    // Real output moves left one grapheme cluster per step, and over the
+    // reinserted delimiter; the field's caret counts characters.
     let back = result
         .cursor_offset
-        .filter(|offset| *offset > 0)
-        .map(|offset| offset + usize::from(result.reinsert_after.is_some()));
-    Some(back.map(|back| text.chars().count().saturating_sub(back)))
+        .map(|offset| offset + usize::from(result.reinsert_after.is_some()))
+        .filter(|back| *back > 0);
+    Some(back.map(|back| {
+        let after: usize = text
+            .graphemes(true)
+            .rev()
+            .take(back)
+            .map(|cluster| cluster.chars().count())
+            .sum();
+        text.chars().count() - after
+    }))
 }
 
 #[cfg(test)]
@@ -288,6 +299,24 @@ mod tests {
         let caret = type_text(&mut playground, &config, ";tag");
         assert_eq!(playground.text, "v!");
         assert_eq!(caret, Some(1));
+    }
+
+    #[test]
+    fn the_caret_lands_where_real_output_leaves_it() {
+        let config = Config::parse(
+            "[[expansion]]\ntrigger = ';dev'\nreplacement = 'a{{cursor}}\u{1F469}\u{200d}\u{1F4BB}b'\n\
+             [[expansion]]\ntrigger = 'brb'\nreplacement = 'back{{cursor}}'\n\
+             match_mode = 'word-boundary'\n",
+        )
+        .unwrap();
+        let mut playground = Playground::default();
+        // One step left crosses the whole emoji, which is three characters.
+        assert_eq!(type_text(&mut playground, &config, ";dev"), Some(1));
+
+        // The cursor goes before the delimiter typed after the trigger.
+        let mut playground = Playground::default();
+        assert_eq!(type_text(&mut playground, &config, "brb "), Some(4));
+        assert_eq!(playground.text, "back ");
     }
 
     #[test]

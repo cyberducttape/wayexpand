@@ -4990,6 +4990,7 @@ fn shutdown_cleanup_wipes_engine_owned_sensitive_state() {
     engine.deferred_matches.push(DeferredMatchReservation {
         matched_text: "reserved secret".into(),
         command_backed: true,
+        buffer_epoch: 0,
     });
     engine.cache_command_output(0, 5_000, "cached secret output".into());
 
@@ -10380,4 +10381,299 @@ fn a_broker_that_stops_reading_cannot_hold_the_form_gate() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(result.is_err(), "a request the broker never read succeeded");
     drop(environment);
+}
+
+#[test]
+fn recasing_keeps_the_cursor_where_the_marker_was() {
+    for (replacement, typed, expected, cursor) in [
+        ("{{cursor}}straße", ":STR", "STRASSE", 7),
+        ("straße{{cursor}} 1", ":STR", "STRASSE 1", 2),
+        ("a{{cursor}}ﬁn", ":STR", "AFIN", 3),
+        ("{{cursor}}ßa", ":Str", "SSa", 3),
+        ("a{{cursor}}ßa", ":Str", "Aßa", 2),
+        ("{{cursor}}straße", ":str", "straße", 6),
+    ] {
+        let config = format!(
+            "[[expansion]]\ntrigger = ':str'\nreplacement = '{replacement}'\npropagate_case = true"
+        );
+        let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+        let results = engine.process(InputEvent::Text(typed.into()));
+        assert_eq!(results[0].insert, expected, "{replacement}");
+        assert_eq!(results[0].cursor_offset, Some(cursor), "{replacement}");
+
+        let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+        let pending = engine.process_deferred(InputEvent::Text(typed.into()));
+        let Ok(PendingExpansionDispatch::Ready(result)) =
+            engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0)
+        else {
+            panic!("a static snippet is ready at once");
+        };
+        assert_eq!(result.insert, expected, "{replacement}");
+        assert_eq!(result.cursor_offset, Some(cursor), "{replacement}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_form_snippet_follows_the_case_its_trigger_was_typed_in() {
+    let _helper = FakeFormHelper::new(
+        "case",
+        // The preview is told the casing too, so it shows what is inserted.
+        r#"case "$2" in *'"case_from":":TK"'*) ;; *) exit 1;; esac
+printf '%s' '{"field:name":"Groß"}'"#,
+    );
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = ':tk'\nreplacement = 'Hi {{cursor}}{{field:name}}'\n\
+         propagate_case = true",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    assert!(engine.enable_async_commands());
+    engine.set_form_replacement_guarantee(crate::ReplacementGuarantee::VerifiedSurroundingText);
+    engine.set_current_window(Some(WindowContext {
+        app_id: Some("org.example.Mail".into()),
+        title: None,
+        instance_id: Some("toplevel-mail-1".into()),
+    }));
+    let pending = engine.process_deferred(InputEvent::Text(":TK".into()));
+    assert_eq!(
+        engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0),
+        Ok(PendingExpansionDispatch::Queued)
+    );
+    let results = wait_for_completion(&mut engine);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "HI GROSS");
+    assert_eq!(
+        crate::recase_like_trigger(":TK", "Hi Groß".into()),
+        "HI GROSS"
+    );
+    assert_eq!(results[0].cursor_offset, Some(5));
+}
+
+/// Apply `result` the way output does: erase before the caret, insert, then
+/// move the caret back. Returns the new caret position, in characters.
+fn apply_at_caret(document: &mut Vec<char>, caret: usize, result: &ExpansionResult) -> usize {
+    let tail = usize::from(result.reinsert_after.is_some());
+    let erase = result.matched_text.chars().count() + tail;
+    let insert: Vec<char> = result.insert.chars().chain(result.reinsert_after).collect();
+    let start = caret - erase;
+    let end = start + insert.len();
+    document.splice(start..caret, insert);
+    end - result.cursor_offset.map_or(0, |offset| offset + tail)
+}
+
+/// The character that completes one trigger can be a trigger itself. Two
+/// replacements for one key would have the second erase at the caret the
+/// first moved, or before a command's output arrives.
+#[test]
+fn a_boundary_character_that_is_a_trigger_waits_for_the_next_key() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'ba{{cursor}}ck'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = '~'\nreplacement = 'approx'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    let mut document = Vec::new();
+    let mut caret = 0;
+    for character in "brb~".chars() {
+        document.insert(caret, character);
+        caret += 1;
+        for result in engine.process(InputEvent::TextChar(character)) {
+            caret = apply_at_caret(&mut document, caret, &result);
+        }
+    }
+    assert_eq!(document.iter().collect::<String>(), "back~");
+    assert_eq!(caret, 2);
+
+    // Without a cursor marker the waiting trigger expands on the next key.
+    let config = config.replace("{{cursor}}", "");
+    let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+    let results = engine.process(InputEvent::Text("brb~".into()));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "back");
+    let results = engine.process(InputEvent::TextChar(' '));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "approx");
+    assert_eq!(results[0].reinsert_after, Some(' '));
+}
+
+#[test]
+fn a_replacement_that_moved_the_caret_leaves_no_delimiter_to_match() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'ba{{cursor}}ck'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = '.x'\nreplacement = 'DOTX'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    assert_eq!(engine.process(InputEvent::Text("brb.".into())).len(), 1);
+    // The caret is now inside "ba|ck.", so "x" does not follow the ".".
+    assert!(engine.process(InputEvent::Text("x".into())).is_empty());
+}
+
+#[test]
+fn a_restored_trigger_goes_back_before_the_delimiter_that_completed_it() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'back'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = 'b !'\nreplacement = 'SPAN'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    for whole_result in [false, true] {
+        engine.process(InputEvent::Reset);
+        let pending = engine
+            .process_deferred(InputEvent::Text("brb ".into()))
+            .pop()
+            .unwrap();
+        if whole_result {
+            let Ok(PendingExpansionDispatch::Ready(result)) =
+                engine.dispatch_pending_with_policy(pending, 0)
+            else {
+                panic!("a static snippet is ready at once");
+            };
+            engine.restore_deferred_result(&result);
+        } else {
+            engine.restore_deferred_match(&pending.matched_text);
+        }
+        // The document reads "brb ", so a second delimiter does not complete
+        // "brb" again: erasing "brb." would take the wrong characters.
+        assert!(
+            engine.process(InputEvent::Text(".".into())).is_empty(),
+            "whole_result={whole_result}"
+        );
+    }
+}
+
+/// Type random keys into a model document the way a non-exclusive source
+/// does (the application receives each key first) and apply, refuse or
+/// delay each replacement. Whatever the engine asks to erase must be exactly
+/// what precedes the caret.
+#[test]
+fn random_typing_never_erases_text_that_is_not_the_trigger() {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    const ALPHABET: [char; 11] = [
+        'a',
+        'b',
+        'B',
+        '.',
+        ' ',
+        '~',
+        'e',
+        '\u{301}',
+        '\u{1F468}',
+        '\u{200d}',
+        '\u{1F4BB}',
+    ];
+    const TRIGGERS: [&str; 14] = [
+        "a",
+        "ab",
+        "ab.",
+        ".a",
+        "~",
+        "b~",
+        "b .",
+        "aba",
+        "é",
+        "e\u{301}b",
+        "\u{1F4BB}",
+        "bb",
+        " a",
+        "be",
+    ];
+    const REPLACEMENTS: [&str; 6] = [
+        "",
+        "ab",
+        "a{{cursor}}b",
+        "{{cursor}}e",
+        "b{{cursor}}",
+        "a\u{1F468}\u{200d}\u{1F4BB}{{cursor}}e\u{301}.",
+    ];
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as usize % bound
+    };
+    let mut applied = 0;
+    for _ in 0..3_000 {
+        let mut config = format!("[settings]\nmax_buffer_chars = {}\n", 3 + random(8));
+        let mut used = Vec::new();
+        for _ in 0..1 + random(4) {
+            let trigger = TRIGGERS[random(TRIGGERS.len())];
+            if used.contains(&trigger) {
+                continue;
+            }
+            used.push(trigger);
+            config.push_str(&format!(
+                "[[expansion]]\ntrigger = '{trigger}'\nreplacement = '{}'\n\
+                 match_mode = '{}'\npropagate_case = {}\n",
+                REPLACEMENTS[random(REPLACEMENTS.len())],
+                ["immediate", "word-boundary"][random(2)],
+                random(6) == 0,
+            ));
+        }
+        let Ok(parsed) = Config::parse(&config) else {
+            continue;
+        };
+        let Ok(mut engine) = ExpansionEngine::new(parsed) else {
+            continue;
+        };
+        let mut before = String::new();
+        let mut log = Vec::new();
+        for _ in 0..200 {
+            let pending = if random(8) == 0 {
+                let cluster = before.graphemes(true).next_back().map_or(0, str::len);
+                before.truncate(before.len() - cluster);
+                log.push("backspace".to_owned());
+                engine.process_deferred(InputEvent::Backspace)
+            } else {
+                let character = ALPHABET[random(ALPHABET.len())];
+                before.push(character);
+                log.push(format!("{character:?}"));
+                engine.process_deferred_char(character)
+            };
+            assert!(
+                pending.len() <= 1,
+                "one key, one replacement: {log:?}\n{config}"
+            );
+            for pending in pending {
+                let fate = random(4);
+                if fate == 0 {
+                    // Left reserved, as an output that never reports back.
+                    log.push("unresolved".into());
+                    continue;
+                }
+                if fate == 1 {
+                    log.push("refused".into());
+                    engine.restore_deferred_match(&pending.matched_text);
+                    continue;
+                }
+                let Ok(PendingExpansionDispatch::Ready(result)) =
+                    engine.dispatch_pending_with_policy(pending, 0)
+                else {
+                    panic!("static snippets are ready at once");
+                };
+                let mut erase = result.matched_text.to_string();
+                let mut insert = result.insert.to_string();
+                erase.extend(result.reinsert_after);
+                insert.extend(result.reinsert_after);
+                assert!(
+                    before.ends_with(&erase),
+                    "erases {erase:?} after {before:?}: {log:?}\n{config}"
+                );
+                if fate == 2 {
+                    log.push("not applied".into());
+                    engine.restore_deferred_result(&result);
+                    continue;
+                }
+                log.push("applied".into());
+                applied += 1;
+                before.truncate(before.len() - erase.len());
+                before.push_str(&insert);
+                let back = result.cursor_offset.map_or(0, |offset| {
+                    offset + usize::from(result.reinsert_after.is_some())
+                });
+                let after: usize = before.graphemes(true).rev().take(back).map(str::len).sum();
+                before.truncate(before.len() - after);
+                engine.commit_emitted_unverified_expansion(&result);
+            }
+        }
+    }
+    assert!(applied > 5_000, "only {applied} replacements exercised");
 }

@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroizing;
 
 use super::{input_generation_matches, ExpansionEngine, MatchPlan, SensitiveText};
 use crate::config::capitalize_first_letter;
@@ -282,6 +284,38 @@ pub(super) fn apply_case_style_sensitive(typed: &str, text: SensitiveText) -> Se
             transformed.into()
         }
     }
+}
+
+/// [`apply_case_style_sensitive`] for text with a `{{cursor}}` position,
+/// given in grapheme clusters from the end. Recasing can change how many
+/// clusters follow the cursor (`ß` becomes `SS`), so the distance is counted
+/// again in the recased text.
+pub(super) fn apply_case_style_with_cursor(
+    typed: &str,
+    text: SensitiveText,
+    cursor_offset: Option<usize>,
+) -> (SensitiveText, Option<usize>) {
+    let moved = cursor_offset.map(|offset| {
+        let tail_bytes: usize = text.graphemes(true).rev().take(offset).map(str::len).sum();
+        let (head, tail) = text.split_at(text.len() - tail_bytes);
+        let recased = match CaseStyle::classify(typed) {
+            CaseStyle::Upper => Zeroizing::new(tail.to_uppercase()),
+            // Only the first letter changes, and only if the cursor is
+            // before it.
+            CaseStyle::Title if !head.chars().any(char::is_alphabetic) => {
+                Zeroizing::new(capitalize_first_letter(tail))
+            }
+            _ => return offset,
+        };
+        recased.graphemes(true).count()
+    });
+    (apply_case_style_sensitive(typed, text), moved)
+}
+
+/// The text a `propagate_case` snippet inserts when its trigger was typed as
+/// `typed`, for a form's preview.
+pub fn recase_like_trigger(typed: &str, text: String) -> String {
+    apply_case_style_sensitive(typed, text.into()).into_string()
 }
 
 /// The casing shape of the alphabetic characters in a typed trigger.

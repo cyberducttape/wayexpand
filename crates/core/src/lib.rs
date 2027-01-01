@@ -100,6 +100,7 @@ pub use daemon_status::{DaemonRouteState, DaemonStatus};
 pub use effective_library::{
     candidate_regresses, serves_standard_layers, Candidate, EffectiveLibrary, EffectiveLibraryError,
 };
+pub use engine::recase_like_trigger;
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
