@@ -17,6 +17,16 @@ active, the library belongs to no profile; it is saved first as a new profile
 named `unsaved-<time>` (unless a profile already holds exactly the same
 content), so its only copy is never replaced.
 
+The checkpoint replaces the profile's file in `profiles/`. wayexpand records
+what that file held when it last wrote or activated it
+(`profiles/.checkpoint-base`). If something else changed the file since (a
+sync tool, a second editor), that version is kept first as a new profile
+named `<profile>-edited-<time>`, and `switch` or `create` says so; nothing
+is merged, so compare the two and copy across what you want. If that copy
+cannot be saved, nothing is changed. A profile activated by an older release
+has no record, so an outside edit to its file is not recognised until it is
+activated again.
+
 The profiles directory belongs to one library: the one whose profiles they are.
 `profiles/active` records that library's file name (the name beside
 `profiles/`, not a link's target, so a symlinked library that an editor

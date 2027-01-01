@@ -206,7 +206,7 @@ pub fn expansion_paused() -> bool {
 }
 
 /// The writers' lock, held while it lives.
-struct WriterLock(#[allow(dead_code)] File);
+struct WriterLock(File);
 
 impl WriterLock {
     fn acquire(path: &Path, timeout: Duration) -> io::Result<Self> {
@@ -244,6 +244,18 @@ impl WriterLock {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // An flock belongs to the open file description. A process spawned
+        // by another thread while the lock is held keeps a copy of it until
+        // it execs, so closing this descriptor alone could leave the lock
+        // held. LOCK_UN releases it for every copy.
+        // SAFETY: flock on a descriptor this lock owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -463,8 +475,25 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A copy of the lock's descriptor, as a process being spawned holds
+    /// until it execs, does not keep the lock held once its owner is done.
+    #[test]
+    fn a_finished_writer_releases_the_lock_despite_a_copied_descriptor() {
+        let dir = directory();
+        let path = dir.join("wayexpand.sock.paused");
+        let lock = WriterLock::acquire(&path, Duration::ZERO).unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        assert!(WriterLock::acquire(&path, Duration::ZERO).is_err());
+        drop(lock);
+        assert!(WriterLock::acquire(&path, Duration::ZERO).is_ok());
+        drop(copy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Concurrent writers each get their own operation: no revision is
-    /// handed out twice and none is lost.
+    /// handed out twice and none is lost. The wait is far longer than
+    /// `LOCK_TIMEOUT`, since a slow machine can need more than that to get
+    /// through all 80 operations; the timeout is not what this tests.
     #[test]
     fn concurrent_writers_get_distinct_revisions() {
         let dir = directory();
@@ -477,7 +506,14 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait();
                     (0..10)
-                        .map(|_| record_expansion_pause_at(&path, index % 2 == 0).unwrap())
+                        .map(|_| {
+                            record_expansion_pause_within(
+                                &path,
+                                index % 2 == 0,
+                                Duration::from_secs(60),
+                            )
+                            .unwrap()
+                        })
                         .collect::<Vec<_>>()
                 })
             })
