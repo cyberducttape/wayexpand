@@ -488,7 +488,7 @@ fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
         if fault == "edit-then-rollback-fails" {
             assert_eq!(
                 kept_before,
-                [edited.clone()],
+                std::slice::from_ref(&edited),
                 "{fault}: the displaced edit was lost"
             );
         } else {
