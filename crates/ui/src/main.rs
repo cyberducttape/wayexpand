@@ -39,6 +39,10 @@ enum DaemonState {
     Stopped,
 }
 
+/// Most text an input takes, by paste or from the external editor: what a
+/// replacement may hold.
+const MAX_INPUT_BYTES: usize = wayexpand_core::limits::MAX_REPLACEMENT_BYTES;
+
 struct App {
     path: PathBuf,
     config: Config,
@@ -175,17 +179,33 @@ impl App {
             self.prompt,
             Some(Prompt::EditReplacement { .. } | Prompt::NewReplacement { .. })
         );
-        let text = text.chars().filter_map(|character| match character {
-            '\n' if !multiline => Some(' '),
-            '\n' | '\t' => Some(character),
-            _ => (!character.is_control()).then_some(character),
-        });
-        if self.prompt.is_some() {
-            for character in text {
-                self.insert_at_cursor(character);
-            }
+        let text: String = text
+            .chars()
+            .filter_map(|character| match character {
+                '\n' if !multiline => Some(' '),
+                '\n' | '\t' => Some(character),
+                _ => (!character.is_control()).then_some(character),
+            })
+            .collect();
+        let held = if self.prompt.is_some() {
+            self.input.len()
+        } else {
+            self.query.len()
+        };
+        if (self.prompt.is_some() || self.searching)
+            && held.saturating_add(text.len()) > MAX_INPUT_BYTES
+        {
+            // All or nothing: a part of it would look like the whole.
+            self.say(
+                Tone::Warning,
+                "Pasted text was ignored; the text would be longer than 1 MiB".into(),
+            );
+        } else if self.prompt.is_some() {
+            let at = byte_offset(&self.input, self.cursor);
+            self.cursor += text.chars().count();
+            self.input.insert_str(at, &text);
         } else if self.searching {
-            self.query.extend(text);
+            self.query.push_str(&text);
             self.selected = 0;
         } else {
             self.say(
@@ -1099,9 +1119,9 @@ fn edit_with_external_editor(stdout: &mut io::Stdout, app: &mut App) -> Result<(
         }
         let mut contents = Vec::new();
         std::fs::File::open(&temp)?
-            .take(1_048_577)
+            .take(MAX_INPUT_BYTES as u64 + 1)
             .read_to_end(&mut contents)?;
-        if contents.len() > 1_048_576 {
+        if contents.len() > MAX_INPUT_BYTES {
             anyhow::bail!("replacement exceeds 1 MiB");
         }
         let replacement = String::from_utf8(contents).context("editor file is not UTF-8")?;

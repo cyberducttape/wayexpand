@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: pasting a long text into the terminal interface (`wayexpand-ui`)
+  could freeze it: the time grew with the square of the length. Text that
+  would exceed 1 MiB, the most a replacement may hold, is now refused as a
+  whole with a message.
 - Fix: while an interrupted profile switch needed `wayexpand profile
   recover`, or another library owned the profiles directory, the GUI still
   offered Switch, Create and the app assignments, which then failed, and
