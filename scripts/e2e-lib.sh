@@ -2687,6 +2687,45 @@ EOF
     printf '%s restarts; every snippet arrived and every stop restored the spare keycodes' "$spare_restarts"
 }
 
+# The ninth character reuses the first one's spare keycode. A client that
+# stalls for a moment reads the first key late, and must still find the
+# character it was typed for.
+scenario_unicode_spare_keys_outlast_a_stalled_client() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";nine"
+replacement = "漢字日本語中文韓国"
+EOF
+    start_input_method_case start_sink || return 2
+    user_types e2e-a ";nine" ";nine" || return 2
+    stalled_pid=$(sink_pid e2e-a)
+    kill -STOP "$stalled_pid" || return 2
+    daemon_sees ";nine"
+    sleep 0.6
+    kill -CONT "$stalled_pid" || return 2
+    wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
+# Enough distinct characters that waiting for spare keycodes takes longer
+# than the output deadline of an unpaced backend (5 s).
+scenario_unicode_long_snippet_completes() {
+    long_text="一二三四五六七八九十百千万上下左右大小山川田人口手足目耳火水木金土日月年春夏秋冬東西南北京都府県市町村道駅車電話空海花鳥"
+    write_config <<EOF
+[[expansion]]
+trigger = ";long"
+replacement = "$long_text"
+EOF
+    start_input_method_case start_sink || return 2
+    expand_in e2e-a "" ";long" || return 2
+    wait_until 250 sink_text_is e2e-a "$long_text"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
 scenario_word_boundary_reinserts_delimiter() {
     write_config <<'EOF'
 [[expansion]]

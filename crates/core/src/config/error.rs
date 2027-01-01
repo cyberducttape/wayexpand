@@ -186,6 +186,31 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// The expansion this error is about, when it is about exactly one.
+    pub(crate) fn expansion_index(&self) -> Option<usize> {
+        match self {
+            Self::EmptyTrigger { index, .. }
+            | Self::InvalidExpansionId { index, .. }
+            | Self::NulCharacter { index, .. }
+            | Self::TriggerTooLong { index, .. }
+            | Self::TooManyAliases { index, .. }
+            | Self::ReplacementTooLarge { index, .. }
+            | Self::DescriptionTooLong { index, .. }
+            | Self::InvalidTags { index, .. }
+            | Self::InvalidAppFilter { index, .. }
+            | Self::InvalidCategory { index, .. }
+            | Self::InvalidGroup { index, .. }
+            | Self::InvalidOutputFile { index, .. }
+            | Self::InvalidRegexTrigger { index, .. }
+            | Self::InvalidHtml { index, .. }
+            | Self::InvalidCommand { index, .. }
+            | Self::InvalidDelivery { index, .. }
+            | Self::TriggerLongerThanBuffer { index, .. }
+            | Self::InvalidTemplate { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
     /// Whether a write failed only because this process may not modify the
     /// target (permissions, a read-only mount, or a root-owned file).
     /// The configuration changed while it was being saved, whether or not

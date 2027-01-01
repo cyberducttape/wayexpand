@@ -58,7 +58,20 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], crash: Option<&str>) -> std::process::Output {
+        self.run_with(args, crash, None)
+    }
+
+    fn run_with(
+        &self,
+        args: &[&str],
+        crash: Option<&str>,
+        storage_fault: Option<&str>,
+    ) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command.env_remove("WAYEXPAND_TEST_STORAGE_FAULT");
+        if let Some(fault) = storage_fault {
+            command.env("WAYEXPAND_TEST_STORAGE_FAULT", fault);
+        }
         command
             .args(args)
             .arg(&self.primary)
@@ -243,4 +256,284 @@ fn an_ambiguous_interrupted_switch_keeps_every_copy() {
         assert_eq!(home.active().as_deref(), Some("work"), "{point}");
         assert_eq!(home.trigger(&home.primary), ";edited-after-crash");
     }
+}
+
+/// WX-1231G-03: `profile list --json` says whether a profile change would
+/// go ahead, without acting: `settles_first` for a pending record the next
+/// change finishes on its own, `recover_required` once the library was
+/// edited since, `ready` after recovery. Listing changes nothing.
+#[test]
+fn list_reports_whether_a_change_would_go_ahead() {
+    let home = Home::new("list-changes");
+    let changes = |home: &Home| {
+        let listed = home.run(&["profile", "list", "--json"], None);
+        assert!(listed.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        (
+            json["changes"].as_str().unwrap().to_owned(),
+            json["interrupted_switch"].as_bool().unwrap(),
+            json["notes"].to_string(),
+        )
+    };
+    assert_eq!(changes(&home).0, "ready");
+    home.crash_switch_to_work("after-primary");
+    let journal = fs::read(home.profiles.join("switch-journal")).unwrap();
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("settles_first", true));
+    assert!(notes.contains("finishes or undoes it"), "{notes}");
+    assert_eq!(
+        fs::read(home.profiles.join("switch-journal")).unwrap(),
+        journal
+    );
+    private_file(&home.primary, &snippet(";edited-after-crash"));
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("recover_required", true));
+    assert!(notes.contains("every profile change refuses"), "{notes}");
+    // The verdict matches what a change does.
+    assert!(!home
+        .run(&["profile", "switch", "home"], None)
+        .status
+        .success());
+    assert!(home
+        .run(&["profile", "recover", "work"], None)
+        .status
+        .success());
+    assert_eq!(changes(&home), ("ready".to_owned(), false, "[]".to_owned()));
+}
+
+/// WX-1231G-03: whatever `list` reads, a change to it while the profiles
+/// are judged makes every state `unknown`, in the text as in the JSON, and
+/// says no profile change is known to go ahead. A quiet listing keeps its
+/// states, and listing never writes.
+#[test]
+fn a_list_judged_across_a_change_is_unknown() {
+    let list = |home: &Home, json: bool, edit: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command.args(["profile", "list"]);
+        if json {
+            command.arg("--json");
+        }
+        command
+            .arg(&home.primary)
+            .env("HOME", &home.home)
+            .env("XDG_CONFIG_HOME", home.home.join("config"))
+            .env("XDG_DATA_HOME", home.home.join("data"))
+            .env("XDG_STATE_HOME", home.home.join("state"))
+            .env("XDG_RUNTIME_DIR", home.home.join("runtime"))
+            .env_remove("WAYEXPAND_SOCKET")
+            .env_remove("WAYEXPAND_TEST_PROFILE_LIST_EDIT");
+        if let Some(path) = edit {
+            command.env("WAYEXPAND_TEST_PROFILE_LIST_EDIT", path);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The standard library, and one elsewhere, which is served without the
+    // standard layers but still with the `snippets.d` beside it.
+    for (place, standard) in [("standard", true), ("elsewhere", false)] {
+        for source in ["library", "layer", "assignments", "marker", "profile"] {
+            for json in [true, false] {
+                let label = format!("{place}/{source}/json={json}");
+                let mut home = Home::new("list-across-change");
+                if standard {
+                    private_dir(&home.home.join("config"));
+                    let library = home.home.join("config/wayexpand");
+                    fs::rename(home.primary.parent().unwrap(), &library).unwrap();
+                    home.primary = library.join("expansions.toml");
+                    home.profiles = library.join("profiles");
+                }
+                let layers = home.primary.parent().unwrap().join("snippets.d");
+                private_dir(&layers);
+                let quiet = list(&home, json, None);
+                assert!(quiet.contains("valid"), "{label}: {quiet}");
+                assert!(!quiet.contains("unknown"), "{label}: {quiet}");
+                let edited = match source {
+                    "library" => home.primary.clone(),
+                    "layer" => layers.join("new.toml"),
+                    "assignments" => home.profiles.join("applications.toml"),
+                    "marker" => home.profiles.join("active"),
+                    _ => home.profiles.join("work.toml"),
+                };
+                let untouched: Vec<_> = [
+                    home.primary.clone(),
+                    home.profiles.join("home.toml"),
+                    home.profiles.join("work.toml"),
+                    home.profiles.join("active"),
+                ]
+                .into_iter()
+                .filter(|path| *path != edited)
+                .map(|path| (fs::read(&path).unwrap(), path))
+                .collect();
+                let output = list(&home, json, Some(&edited));
+                assert!(
+                    output.contains("changed while they were read"),
+                    "{label}: {output}"
+                );
+                if json {
+                    let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(output["changes"], "unknown", "{label}");
+                    let rows = output["profiles"].as_array().unwrap();
+                    assert_eq!(rows.len(), 2, "{label}");
+                    assert!(
+                        rows.iter().all(|row| row["state"] == "unknown"),
+                        "{label}: {output}"
+                    );
+                } else {
+                    assert_eq!(
+                        output.matches(" [unknown: ").count(),
+                        2,
+                        "{label}: {output}"
+                    );
+                    assert!(
+                        !output.contains("[valid]") && !output.contains("[invalid"),
+                        "{label}: {output}"
+                    );
+                }
+                for (bytes, path) in untouched {
+                    assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// WX-1231G-02: the real commit path (core's conditional replacement)
+/// failing in each way a switch must tell apart, then a fresh process
+/// settling it. Nothing replaced: the record goes and `home` stays.
+/// Rolled back (an outside edit won): nothing activated, the edit kept as
+/// the library. Committed but unsynced, or a failed rollback: the record
+/// stays, the next switch finishes it, and a displaced edit survives as a
+/// conflict file.
+#[test]
+fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
+    const EDIT: &[u8] = b"\n# outside edit\n";
+    let conflict_files = |home: &Home| -> Vec<Vec<u8>> {
+        fs::read_dir(home.primary.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_file() && entry.path() != home.primary)
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter(|bytes| bytes.ends_with(EDIT))
+            .collect()
+    };
+    for fault in [
+        "exchange-fails",
+        "edit-then-rollback",
+        "sync-after-commit",
+        "edit-then-rollback-fails",
+    ] {
+        let home = Home::new(fault);
+        // A round trip first, so both libraries carry snippet IDs and the
+        // fault meets the switch's own save, not an ID migration's.
+        for name in ["work", "home"] {
+            assert!(home
+                .run(&["profile", "switch", name], None)
+                .status
+                .success());
+        }
+        // An edit in the live copy only, so a stale copy of `home` is told
+        // from this one; every later comparison is of whole files.
+        private_file(&home.primary, &snippet(";home-live"));
+        assert!(home
+            .run(&["profile", "switch", "work"], None)
+            .status
+            .success());
+        let work_live = fs::read(&home.primary).unwrap();
+        assert!(home
+            .run(&["profile", "switch", "home"], None)
+            .status
+            .success());
+        let home_live = fs::read(&home.primary).unwrap();
+        let work_saved = fs::read(home.profiles.join("work.toml")).unwrap();
+        let edited = [home_live.as_slice(), EDIT].concat();
+        let temporaries = home.temporaries();
+        let switched = home.run_with(&["profile", "switch", "work"], None, Some(fault));
+        let stderr = String::from_utf8_lossy(&switched.stderr).into_owned();
+        assert!(!switched.status.success(), "{fault}: {stderr}");
+        assert_eq!(
+            fs::read(home.profiles.join("work.toml")).unwrap(),
+            work_saved,
+            "{fault}"
+        );
+        assert_eq!(home.active().as_deref(), Some("home"), "{fault}");
+        let library = fs::read(&home.primary).unwrap();
+        match fault {
+            "exchange-fails" => {
+                assert!(!home.journal_exists(), "{fault}: {stderr}");
+                assert_eq!(library, home_live, "{fault}");
+            }
+            "edit-then-rollback" => {
+                assert!(
+                    stderr.contains("nothing was activated"),
+                    "{fault}: {stderr}"
+                );
+                assert!(!home.journal_exists(), "{fault}");
+                assert_eq!(library, edited, "{fault}");
+            }
+            _ => {
+                assert!(
+                    stderr.contains("may already hold profile work"),
+                    "{fault}: {stderr}"
+                );
+                assert!(home.journal_exists(), "{fault}");
+                assert_eq!(library, work_live, "{fault}");
+            }
+        }
+        let kept_before = conflict_files(&home);
+        if fault == "edit-then-rollback-fails" {
+            assert_eq!(
+                kept_before,
+                std::slice::from_ref(&edited),
+                "{fault}: the displaced edit was lost"
+            );
+        } else {
+            assert!(kept_before.is_empty(), "{fault}");
+        }
+        // A fresh process settles whatever was left, without the fault.
+        let next = home.run(&["profile", "switch", "home"], None);
+        assert!(
+            next.status.success(),
+            "{fault}: {}",
+            String::from_utf8_lossy(&next.stderr)
+        );
+        assert!(!home.journal_exists(), "{fault}");
+        assert_eq!(home.active().as_deref(), Some("home"), "{fault}");
+        assert_eq!(
+            home.trigger(&home.profiles.join("work.toml")),
+            ";work",
+            "{fault}"
+        );
+        let settled = if fault == "edit-then-rollback" {
+            &edited
+        } else {
+            &home_live
+        };
+        assert_eq!(&fs::read(&home.primary).unwrap(), settled, "{fault}");
+        assert_eq!(conflict_files(&home), kept_before, "{fault}");
+        // Settling is idempotent and leaves no staging file behind.
+        let again = home.run(&["profile", "switch", "home"], None);
+        assert!(
+            again.status.success(),
+            "{fault}: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(&fs::read(&home.primary).unwrap(), settled, "{fault}");
+        assert_eq!(conflict_files(&home), kept_before, "{fault}");
+        // (The kept conflict file is compared above.)
+        let mut left = home.temporaries();
+        left.retain(|name| !name.contains(".conflict-"));
+        assert_eq!(left, temporaries, "{fault}");
+    }
+    // A fault the hook does not know fails the save instead of passing for
+    // an ordinary one.
+    let home = Home::new("unknown-fault");
+    let refused = home.run_with(&["profile", "switch", "work"], None, Some("no-such-fault"));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown WAYEXPAND_TEST_STORAGE"));
+    assert_eq!(home.trigger(&home.primary), ";home-live");
 }

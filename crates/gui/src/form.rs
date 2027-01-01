@@ -83,6 +83,8 @@ pub(crate) struct FormApp {
     error: Option<String>,
     date_months: Vec<Option<(i32, u32)>>,
     preview_template: Option<CompiledTemplate>,
+    /// Whether Cancel had the keyboard focus in the last frame.
+    cancel_focused: bool,
 }
 
 impl FormApp {
@@ -108,6 +110,7 @@ impl FormApp {
             error: None,
             date_months,
             preview_template,
+            cancel_focused: false,
         })
     }
 
@@ -209,11 +212,15 @@ impl FormApp {
                 input.key_pressed(egui::Key::Escape),
             )
         });
-        if escape {
+        // An open choice list or calendar takes these keys itself: Enter
+        // picks the highlighted entry and Escape closes it. Handled here,
+        // Enter would submit the value shown before the pick.
+        let popup_open = egui::Popup::is_any_open(&ctx);
+        if (escape && !popup_open) || (enter && self.cancel_focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if enter {
+        if enter && !popup_open {
             self.submit(&ctx);
             return;
         }
@@ -257,11 +264,18 @@ impl FormApp {
                                         .width(320.0)
                                         .show_ui(ui, |ui| {
                                             for option in options {
-                                                ui.selectable_value(
-                                                    value,
-                                                    option.clone(),
-                                                    option.as_str(),
-                                                );
+                                                let picked = ui
+                                                    .selectable_value(
+                                                        value,
+                                                        option.clone(),
+                                                        option.as_str(),
+                                                    )
+                                                    .clicked();
+                                                // egui closes the list only
+                                                // for a mouse click.
+                                                if picked {
+                                                    ui.close();
+                                                }
                                             }
                                         });
                                 }
@@ -315,7 +329,9 @@ impl FormApp {
                     if theme::primary_button(ui, &palette, "Insert").clicked() {
                         self.submit(&ctx);
                     }
-                    if theme::secondary_button(ui, &palette, "Cancel").clicked() {
+                    let cancel = theme::secondary_button(ui, &palette, "Cancel");
+                    self.cancel_focused = cancel.has_focus();
+                    if cancel.clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.label(
