@@ -208,11 +208,13 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             // and the IBus engine merge on top. Read-only.
             // Never `.ok()`: an unreadable primary makes every profile
             // `unknown`, not `valid` (WX-1230F-06).
-            let current = Config::load_read_only(&config_path);
             let mut layers = LayerContext::new(&config_path);
             // WX-1231G-03: every row is judged against one state of the
-            // library and the layers, or the batch says it is not.
+            // library and the layers, or the batch says it is not. Taken
+            // before the library is loaded, so an edit landing between the
+            // two is caught too.
             let sources_before = layers.sources_signature(&config_path);
+            let current = Config::load_read_only(&config_path);
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
             {
