@@ -411,13 +411,14 @@ fn a_list_judged_across_a_change_is_unknown() {
 /// conflict file.
 #[test]
 fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
-    let conflict_files = |home: &Home| -> Vec<String> {
+    const EDIT: &[u8] = b"\n# outside edit\n";
+    let conflict_files = |home: &Home| -> Vec<Vec<u8>> {
         fs::read_dir(home.primary.parent().unwrap())
             .unwrap()
             .flatten()
             .filter(|entry| entry.path().is_file() && entry.path() != home.primary)
-            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-            .filter(|text| text.contains("# outside edit"))
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter(|bytes| bytes.ends_with(EDIT))
             .collect()
     };
     for fault in [
@@ -435,19 +436,36 @@ fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
                 .status
                 .success());
         }
+        // An edit in the live copy only, so a stale copy of `home` is told
+        // from this one; every later comparison is of whole files.
+        private_file(&home.primary, &snippet(";home-live"));
+        assert!(home
+            .run(&["profile", "switch", "work"], None)
+            .status
+            .success());
+        let work_live = fs::read(&home.primary).unwrap();
+        assert!(home
+            .run(&["profile", "switch", "home"], None)
+            .status
+            .success());
+        let home_live = fs::read(&home.primary).unwrap();
+        let work_saved = fs::read(home.profiles.join("work.toml")).unwrap();
+        let edited = [home_live.as_slice(), EDIT].concat();
+        let temporaries = home.temporaries();
         let switched = home.run_with(&["profile", "switch", "work"], None, Some(fault));
         let stderr = String::from_utf8_lossy(&switched.stderr).into_owned();
         assert!(!switched.status.success(), "{fault}: {stderr}");
         assert_eq!(
-            home.trigger(&home.profiles.join("work.toml")),
-            ";work",
+            fs::read(home.profiles.join("work.toml")).unwrap(),
+            work_saved,
             "{fault}"
         );
         assert_eq!(home.active().as_deref(), Some("home"), "{fault}");
+        let library = fs::read(&home.primary).unwrap();
         match fault {
             "exchange-fails" => {
                 assert!(!home.journal_exists(), "{fault}: {stderr}");
-                assert_eq!(home.trigger(&home.primary), ";home-live");
+                assert_eq!(library, home_live, "{fault}");
             }
             "edit-then-rollback" => {
                 assert!(
@@ -455,9 +473,7 @@ fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
                     "{fault}: {stderr}"
                 );
                 assert!(!home.journal_exists(), "{fault}");
-                let library = fs::read_to_string(&home.primary).unwrap();
-                assert!(library.contains("# outside edit"), "{fault}: {library}");
-                assert_eq!(home.trigger(&home.primary), ";home-live");
+                assert_eq!(library, edited, "{fault}");
             }
             _ => {
                 assert!(
@@ -465,15 +481,18 @@ fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
                     "{fault}: {stderr}"
                 );
                 assert!(home.journal_exists(), "{fault}");
-                assert_eq!(home.trigger(&home.primary), ";work", "{fault}");
+                assert_eq!(library, work_live, "{fault}");
             }
         }
         let kept_before = conflict_files(&home);
         if fault == "edit-then-rollback-fails" {
-            assert_eq!(kept_before.len(), 1, "{fault}: the displaced edit was lost");
-            assert!(kept_before[0].contains(";home-live"), "{fault}");
+            assert_eq!(
+                kept_before,
+                [edited.clone()],
+                "{fault}: the displaced edit was lost"
+            );
         } else {
-            assert!(kept_before.is_empty(), "{fault}: {kept_before:?}");
+            assert!(kept_before.is_empty(), "{fault}");
         }
         // A fresh process settles whatever was left, without the fault.
         let next = home.run(&["profile", "switch", "home"], None);
@@ -489,7 +508,32 @@ fn a_switch_whose_commit_fails_is_told_apart_and_settled() {
             ";work",
             "{fault}"
         );
-        assert_eq!(home.trigger(&home.primary), ";home-live", "{fault}");
+        let settled = if fault == "edit-then-rollback" {
+            &edited
+        } else {
+            &home_live
+        };
+        assert_eq!(&fs::read(&home.primary).unwrap(), settled, "{fault}");
         assert_eq!(conflict_files(&home), kept_before, "{fault}");
+        // Settling is idempotent and leaves no staging file behind.
+        let again = home.run(&["profile", "switch", "home"], None);
+        assert!(
+            again.status.success(),
+            "{fault}: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(&fs::read(&home.primary).unwrap(), settled, "{fault}");
+        assert_eq!(conflict_files(&home), kept_before, "{fault}");
+        // (The kept conflict file is compared above.)
+        let mut left = home.temporaries();
+        left.retain(|name| !name.contains(".conflict-"));
+        assert_eq!(left, temporaries, "{fault}");
     }
+    // A fault the hook does not know fails the save instead of passing for
+    // an ordinary one.
+    let home = Home::new("unknown-fault");
+    let refused = home.run_with(&["profile", "switch", "work"], None, Some("no-such-fault"));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown WAYEXPAND_TEST_STORAGE"));
+    assert_eq!(home.trigger(&home.primary), ";home-live");
 }

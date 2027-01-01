@@ -64,6 +64,18 @@ fn save_with_test_fault(
     expected: &ConfigRevision,
     fault: &str,
 ) -> Result<(), ConfigError> {
+    // A misspelt fault, or an edit that could not be made, must not pass for
+    // a save that met its fault.
+    assert!(
+        [
+            "sync-after-commit",
+            "exchange-fails",
+            "edit-then-rollback",
+            "edit-then-rollback-fails",
+        ]
+        .contains(&fault),
+        "unknown WAYEXPAND_TEST_STORAGE_FAULT {fault:?}"
+    );
     let mut exchanges = 0u32;
     let mut exchange = |parent: &fs::File, from: &str, to: &str| {
         exchanges += 1;
@@ -82,10 +94,11 @@ fn save_with_test_fault(
     let mut before_commit = || {
         if fault.starts_with("edit-then-rollback") {
             use std::io::Write;
-            let _ = fs::OpenOptions::new()
+            fs::OpenOptions::new()
                 .append(true)
                 .open(resolved)
-                .and_then(|mut file| file.write_all(b"\n# outside edit\n"));
+                .and_then(|mut file| file.write_all(b"\n# outside edit\n"))
+                .expect("the outside edit of a storage fault test");
         }
     };
     save_with_commit_ops(
