@@ -128,7 +128,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shellexpand",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tokio",
  "toml",
  "tracing",
@@ -193,7 +193,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -1203,7 +1203,7 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "type-map",
  "web-time",
  "wgpu",
@@ -2064,7 +2064,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -2208,7 +2208,7 @@ checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2444,7 +2444,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "unicode-ident",
 ]
 
@@ -3412,7 +3412,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -3671,9 +3671,9 @@ dependencies = [
 
 [[package]]
 name = "signal-hook"
-version = "0.4.6"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+checksum = "e172ce136889b21a5488cfe8601c0a2c97cff11816705e9ab91943b4778efb07"
 dependencies = [
  "libc",
  "signal-hook-registry",
@@ -3798,7 +3798,7 @@ dependencies = [
  "log",
  "memmap2",
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -3958,11 +3958,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.30",
 ]
 
 [[package]]
@@ -3978,13 +3978,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -4047,9 +4048,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -4317,7 +4318,7 @@ dependencies = [
  "log",
  "peniko",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -4453,7 +4454,7 @@ name = "wayexpand-backend-cosmic-window"
 version = "1.3.8"
 dependencies = [
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayexpand-core",
  "wayland-client",
  "wayland-protocols",
@@ -4468,7 +4469,7 @@ dependencies = [
  "evdev",
  "libc",
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "wayexpand-backend-input-method",
  "wayexpand-core",
@@ -4484,7 +4485,7 @@ dependencies = [
  "futures-lite",
  "rustix 1.1.7",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayexpand-core",
  "zbus 5.19.3",
 ]
@@ -4498,7 +4499,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -4517,7 +4518,7 @@ name = "wayexpand-backend-input-method"
 version = "1.3.8"
 dependencies = [
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unicode-segmentation",
  "wayexpand-core",
@@ -4536,7 +4537,7 @@ version = "1.3.8"
 dependencies = [
  "libc",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayexpand-core",
 ]
 
@@ -4548,7 +4549,7 @@ dependencies = [
  "futures-lite",
  "getrandom 0.4.4",
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "wayexpand-core",
  "zbus 5.19.3",
@@ -4564,7 +4565,7 @@ dependencies = [
  "libc",
  "reis",
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tokio",
  "unicode-segmentation",
  "wayexpand-core",
@@ -4594,7 +4595,7 @@ name = "wayexpand-backend-toplevel-window"
 version = "1.3.8"
 dependencies = [
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayexpand-core",
  "wayland-client",
  "wayland-protocols-wlr",
@@ -4606,7 +4607,7 @@ version = "1.3.8"
 dependencies = [
  "anyhow",
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "unicode-segmentation",
  "wayexpand-core",
  "wayland-client",
@@ -4619,7 +4620,7 @@ name = "wayexpand-backend-x11"
 version = "1.3.8"
 dependencies = [
  "rustix 1.1.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unicode-segmentation",
  "wayexpand-core",
@@ -4634,7 +4635,7 @@ version = "1.3.8"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wayexpand-broker-protocol",
  "zeroize",
 ]
@@ -4671,7 +4672,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "toml",
  "toml_edit",
  "unicode-general-category",
@@ -4697,7 +4698,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
- "signal-hook 0.4.6",
+ "signal-hook 0.4.7",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
@@ -4732,7 +4733,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
- "signal-hook 0.4.6",
+ "signal-hook 0.4.7",
  "wayexpand-backend-cosmic-window",
  "wayexpand-backend-gnome-window",
  "wayexpand-backend-ibus",
@@ -5050,7 +5051,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -5082,7 +5083,7 @@ dependencies = [
  "portable-atomic-util",
  "raw-window-handle",
  "renderdoc-sys",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wgpu-naga-bridge",
  "wgpu-types",
 ]
