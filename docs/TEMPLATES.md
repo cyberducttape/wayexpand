@@ -46,6 +46,11 @@ trigger = ":ts"
 replacement = "{{local_datetime:%F %H:%M %:z}}"     # 2026-10-09 08:05 -06:00
 ```
 
+When clocks go back, a `d` or `w` offset can land on a clock time that is
+shown twice: it means the first of the two. When they go forward, it can land
+on one that is skipped: it moves on by the skipped time, so 02:30 becomes
+03:30. Use `{{local_datetime+24h}}` for exactly 24 hours from now.
+
 ### Time zones
 
 Add `@` and an IANA time zone name to `date`, `time` or `datetime`, after

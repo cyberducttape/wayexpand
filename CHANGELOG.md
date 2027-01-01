@@ -28,7 +28,9 @@ All notable changes to WayExpand are documented here.
 - Fix: `d` and `w` offsets in local and named time zones (`{{local_date+1d}}`,
   `{{date+90d@Europe/Berlin}}`) were 24-hour steps, so around midnight a
   date across a daylight saving change could be one day off. They are now
-  calendar days at the same clock time; `h` and `m` stay elapsed time.
+  calendar days at the same clock time; `h` and `m` stay elapsed time. A
+  clock time that is shown twice as clocks go back means the first, and one
+  that is skipped as they go forward moves on by what was skipped.
 - Fix: the GUI's matcher preview placed the cursor inside emoji made of
   several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile
