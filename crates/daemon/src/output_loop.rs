@@ -1428,6 +1428,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         }
     }
 
@@ -1781,6 +1782,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let transaction = submitter.submit(result).unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -1825,6 +1827,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let transaction = submitter.submit(result).unwrap();
         thread::sleep(Duration::from_millis(25));
@@ -1892,6 +1895,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let second = ExpansionResult {
             insert: "done".into(),
@@ -2183,6 +2187,7 @@ mod tests {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         // Four Backspaces and five characters (counted as scalars, not bytes).
         assert_eq!(transaction_keystrokes(&result), 9);

@@ -205,10 +205,7 @@ fn apply(text: &mut String, result: &ExpansionResult) -> Option<Option<usize>> {
     text.push_str(&insert);
     // Real output moves left one grapheme cluster per step, and over the
     // reinserted delimiter; the field's caret counts characters.
-    let back = result
-        .cursor_offset
-        .map(|offset| offset + usize::from(result.reinsert_after.is_some()))
-        .filter(|back| *back > 0);
+    let back = result.cursor_steps().filter(|back| *back > 0);
     Some(back.map(|back| {
         let after: usize = text
             .graphemes(true)

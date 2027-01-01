@@ -234,6 +234,13 @@ pub(crate) fn dispatch_pending_results_with_pending_buffer(
 ) {
     results.clear();
     for pending_result in pending.drain(..) {
+        if pending_result.is_superseded() {
+            // One key can type several characters (a Compose sequence), and
+            // the application has them all: erasing a match in the middle
+            // would take what follows it.
+            engine.restore_superseded_match(pending_result.reservation());
+            continue;
+        }
         let has_command = pending_result.command.is_some();
 
         if let Some(command) = &pending_result.command {
@@ -245,7 +252,7 @@ pub(crate) fn dispatch_pending_results_with_pending_buffer(
                             active_backend,
                             "blocked by command policy",
                         );
-                        engine.restore_deferred_match(&pending_result.matched_text);
+                        engine.restore_deferred_match(pending_result.reservation());
                         continue;
                     }
                 }
@@ -264,7 +271,7 @@ pub(crate) fn dispatch_pending_results_with_pending_buffer(
                 active_backend,
                 "blocked by organization policy",
             );
-            engine.restore_deferred_match(&pending_result.matched_text);
+            engine.restore_deferred_match(pending_result.reservation());
             continue;
         }
 
@@ -1002,6 +1009,7 @@ mod tests {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         engine.commit_applied_expansion(&result);
         let undo_chord = wayexpand_core::KeyChord::parse("Ctrl+Z").unwrap();

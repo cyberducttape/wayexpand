@@ -983,6 +983,7 @@ impl ExpansionEngine {
                     // The replacement has rendered; captured text must not
                     // outlive it.
                     self.regex_captures = Default::default();
+                    let refused = taken.is_none();
                     if let Some(output) = taken {
                         let bytes = P::output_bytes(&output);
                         if result_bytes.saturating_add(bytes) > MAX_RESULT_BYTES_PER_EVENT {
@@ -994,7 +995,11 @@ impl ExpansionEngine {
                     }
                     // Do not allow a replacement to combine with following
                     // input and accidentally trigger again.
-                    self.consume_matched_text();
+                    // Taking it did so already; clearing again would count
+                    // as a change of context.
+                    if refused {
+                        self.consume_matched_text();
+                    }
                 }
             }
         }

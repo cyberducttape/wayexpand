@@ -500,11 +500,7 @@ impl ExpansionEngine {
             }
         }
         let delivery = injector.replacement_delivery();
-        let trailing_offset = usize::from(result.reinsert_after.is_some());
-        let cursor_offset = result
-            .cursor_offset
-            .map(|offset| offset.saturating_add(trailing_offset))
-            .filter(|offset| *offset > 0);
+        let cursor_offset = result.cursor_steps().filter(|steps| *steps > 0);
         if delivery == crate::ReplacementDelivery::ClipboardTransferObserved
             && cursor_offset.is_some()
         {

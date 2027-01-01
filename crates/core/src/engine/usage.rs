@@ -9,11 +9,19 @@ impl ExpansionEngine {
     /// a later undo must not erase unrelated target text. This does not
     /// record usage or create undo state.
     pub fn discard_deferred_result(&mut self, result: &ExpansionResult) {
-        if self
-            .take_deferred_reservation(Self::reserved_text(result))
-            .is_some()
+        let Some(reserved) = result
+            .reservation
+            .and_then(|id| self.take_deferred_reservation(id))
+        else {
+            return;
+        };
+        self.discard_undo();
+        // Whether the folded keys or the caret are where they would be after
+        // the replacement is as uncertain as the replacement itself.
+        if reserved.buffer_epoch == self.buffer_epoch
+            && (result.folded_suffix_chars > 0 || result.moves_caret())
         {
-            self.discard_undo();
+            self.consume_matched_text();
         }
     }
 
@@ -22,8 +30,7 @@ impl ExpansionEngine {
     /// callers that only know output was emitted must use
     /// [`Self::commit_emitted_unverified_expansion`].
     pub fn commit_applied_expansion(&mut self, result: &ExpansionResult) {
-        self.release_deferred_match_for_result(result);
-        self.forget_superseded_context(result);
+        self.settle_context(result);
         self.record_usage(result);
         if result.undoable && result.cursor_offset.is_none() && self.validated.undo_chord.is_some()
         {
@@ -49,20 +56,36 @@ impl ExpansionEngine {
     /// the text that record describes. Never create undo state from an
     /// unverified application result.
     pub fn commit_emitted_unverified_expansion(&mut self, result: &ExpansionResult) {
-        self.release_deferred_match_for_result(result);
-        self.forget_superseded_context(result);
+        self.settle_context(result);
         self.record_usage(result);
         self.discard_undo();
     }
 
+    /// Release the match and bring the buffer in line with the document.
+    ///
     /// `{{cursor}}` put the caret inside the replacement: a delimiter typed
     /// after the trigger no longer precedes it, and must not become part of
     /// the next trigger or its erasure. An inserted snippet (the picker,
     /// `wayexpand insert`) replaces nothing, so it stands between what was
-    /// typed before it and what is typed next.
-    fn forget_superseded_context(&mut self, result: &ExpansionResult) {
+    /// typed before it and what is typed next. Keys a host folded into the
+    /// result never reached the matcher, but they now precede the caret.
+    fn settle_context(&mut self, result: &ExpansionResult) {
+        let reserved = result
+            .reservation
+            .and_then(|id| self.take_deferred_reservation(id));
         if result.moves_caret() || result.matched_text.is_empty() {
             self.consume_matched_text();
+        } else if result.folded_suffix_chars > 0
+            && reserved.is_some_and(|reserved| reserved.buffer_epoch == self.buffer_epoch)
+        {
+            let start = result
+                .matched_text
+                .char_indices()
+                .rev()
+                .nth(result.folded_suffix_chars - 1)
+                .map_or(0, |(index, _)| index);
+            self.consume_matched_text();
+            self.restore_buffered(&result.matched_text[start..]);
         }
     }
 

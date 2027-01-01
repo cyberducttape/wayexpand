@@ -21,6 +21,17 @@ All notable changes to WayExpand are documented here.
   - Inserting a snippet with the picker or `wayexpand insert` in the middle
     of a typed trigger did not break the trigger, so finishing it erased the
     end of the inserted text.
+  - Keys typed while a replacement waited for the trigger key's release were
+    not remembered as the text before the cursor, so the next trigger could
+    match without them and erase the wrong characters.
+  - When one key typed several characters (a Compose sequence), a trigger in
+    the middle of them was replaced although it no longer ended the text.
+    Only a trigger at the end is replaced now.
+  - A command that finished after its trigger had been typed again settled
+    the new trigger instead of its own.
+- Fix: `max_replacement_size` and the administrator's limit now apply to the
+  text that is inserted. With `propagate_case`, upper-casing can lengthen
+  some letters, and such text could exceed the limit.
 - Fix: with `propagate_case`, `{{cursor}}` ended up one place off when
   upper-casing changed the length of the text (`ß` becomes `SS`), and
   snippets that open a form ignored the setting. The form's preview now

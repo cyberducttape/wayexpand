@@ -100,7 +100,6 @@ pub use daemon_status::{DaemonRouteState, DaemonStatus};
 pub use effective_library::{
     candidate_regresses, serves_standard_layers, Candidate, EffectiveLibrary, EffectiveLibraryError,
 };
-pub use engine::recase_like_trigger;
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
@@ -112,6 +111,7 @@ pub use engine::{
     SensitiveText, TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
 };
+pub use engine::{CaseStyle, ReservationId};
 pub use espanso_hub::{
     convert_espanso_hub_package, espanso_hub_pack_id, find_espanso_hub_package, is_espanso_hub,
     is_valid_espanso_hub_name, list_espanso_hub, EspansoHubConversion, EspansoHubError,

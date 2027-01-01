@@ -23,7 +23,8 @@ pub use commands::{
 pub use explain::{CheckStatus, ExplainCheck, Explanation, RouteFit};
 pub use hotkeys::{KeyBinding, KeyResolution};
 pub use insertion::InsertError;
-pub use matching::recase_like_trigger;
+pub use matching::CaseStyle;
+pub use state::ReservationId;
 pub use state::{
     ExpansionResult, InputEvent, MatchPlan, PendingExpansionDispatch, PendingExpansionResult,
     SensitiveText, WindowContext,
@@ -116,6 +117,7 @@ pub(crate) const fn input_generation_matches(expected: u64, current: u64) -> boo
 }
 
 struct DeferredMatchReservation {
+    id: ReservationId,
     matched_text: SensitiveText,
     command_backed: bool,
     /// [`ExpansionEngine::buffer_epoch`] once the match was consumed: while
@@ -854,7 +856,7 @@ impl ExpansionEngine {
                     Ok(output) => output,
                     Err(error) => {
                         self.remember_command_failure(error.kind());
-                        self.restore_failed_command_match(&completion.result.matched_text);
+                        self.restore_failed_command_match(completion.result.reservation);
                         continue;
                     }
                 };
@@ -866,41 +868,41 @@ impl ExpansionEngine {
                     window.app_id == origin.app_id
                         && window.instance_id.as_deref() == Some(origin.instance_id.as_str())
                 });
-                let limit = self.config.organization.max_replacement_size;
                 let target_verifiable = self.form_target_verifiable();
-                let exceeds_limit = (limit > 0 && output.len() > limit)
-                    || (completion.additional_max_size > 0
-                        && output.len() > completion.additional_max_size);
                 let revoked =
                     origin.authorization != self.form_authorization.load(Ordering::Acquire);
                 let failure_kind = if self.sensitive_focus || self.user_paused || revoked {
                     Some(CommandErrorKind::UnsafeContext)
                 } else if !returned_to_origin || !target_verifiable {
                     Some(CommandErrorKind::WindowIdentity)
-                } else if exceeds_limit {
-                    Some(CommandErrorKind::OutputTooLarge)
                 } else {
                     None
                 };
                 if let Some(kind) = failure_kind {
                     self.remember_command_failure(kind);
-                    self.restore_failed_command_match(&completion.result.matched_text);
+                    self.restore_failed_command_match(completion.result.reservation);
                     continue;
                 }
                 let mut result = completion.result;
-                let (mut output, cursor_offset) =
-                    if self.config.expansion[completion.config_index].propagate_case {
-                        matching::apply_case_style_with_cursor(
-                            &result.matched_text,
-                            output,
-                            result.cursor_offset,
-                        )
-                    } else {
-                        (output, result.cursor_offset)
-                    };
+                let (output, cursor_offset) = match finalize_output(
+                    &result.matched_text,
+                    output,
+                    result.cursor_offset,
+                    self.config.expansion[completion.config_index].propagate_case,
+                    [
+                        self.config.organization.max_replacement_size,
+                        completion.additional_max_size,
+                    ],
+                ) {
+                    Ok(finalized) => finalized,
+                    Err(error) => {
+                        self.remember_command_failure(error.kind());
+                        self.restore_failed_command_match(result.reservation);
+                        continue;
+                    }
+                };
                 result.cursor_offset = cursor_offset;
-                output.set_clipboard_content_class(result.insert.clipboard_content_class());
-                result.insert = output;
+                result.set_output(output);
                 results.push(result);
                 continue;
             }
@@ -908,64 +910,52 @@ impl ExpansionEngine {
                 Ok(output) => output,
                 Err(error) => {
                     self.remember_command_failure(error.kind());
-                    self.restore_failed_command_match(&completion.result.matched_text);
+                    self.restore_failed_command_match(completion.result.reservation);
                     continue;
                 }
             };
 
             // Postflight policy: the output must still belong to the current
-            // input generation, fit the configured limit, and the session must
-            // not have become paused or sensitive while the command ran. This
-            // used to rebuild a whole `MatchPlan` from the configuration --
-            // deep-copying the trigger, the replacement, and the command on
-            // every completion -- although the check reads none of those.
-            if !self.postflight_allows(completion.generation, &output) {
-                let kind = if self.config.organization.max_replacement_size > 0
-                    && output.len() > self.config.organization.max_replacement_size
-                {
-                    CommandErrorKind::OutputTooLarge
-                } else if self.sensitive_focus || self.user_paused {
+            // input generation, and the session must not have become paused
+            // or sensitive while the command ran.
+            if !self.postflight_allows(completion.generation) {
+                let kind = if self.sensitive_focus || self.user_paused {
                     CommandErrorKind::UnsafeContext
                 } else {
                     CommandErrorKind::StaleInput
                 };
                 self.remember_command_failure(kind);
-                self.restore_failed_command_match(&completion.result.matched_text);
+                self.restore_failed_command_match(completion.result.reservation);
                 continue;
             }
-            let validated_output = output;
-            if completion.additional_max_size > 0
-                && validated_output.len() > completion.additional_max_size
-            {
-                self.remember_command_failure(CommandErrorKind::OutputTooLarge);
-                self.restore_failed_command_match(&completion.result.matched_text);
-                continue;
-            }
-
-            // Update cache before case propagation (cache stores original command output)
-            if completion.cache_ms > 0 {
+            let limits = [
+                self.config.organization.max_replacement_size,
+                completion.additional_max_size,
+            ];
+            // The cache keeps the command's own output: each use applies the
+            // casing its trigger was typed in, and checks that result.
+            if completion.cache_ms > 0 && within_size_limits(output.len(), limits).is_ok() {
                 self.cache_command_output(
                     completion.config_index,
                     completion.cache_ms,
-                    validated_output.clone(),
+                    output.clone(),
                 );
             }
-
-            // Apply case propagation
-            let final_output = if self.config.expansion[completion.config_index].propagate_case {
-                matching::apply_case_style_sensitive(
-                    &completion.result.matched_text,
-                    validated_output,
-                )
-            } else {
-                validated_output
-            };
-
-            // Build final result
             let mut result = completion.result;
-            let mut final_output = final_output;
-            final_output.set_clipboard_content_class(result.insert.clipboard_content_class());
-            result.insert = final_output;
+            match finalize_output(
+                &result.matched_text,
+                output,
+                None,
+                self.config.expansion[completion.config_index].propagate_case,
+                limits,
+            ) {
+                Ok((output, _)) => result.set_output(output),
+                Err(error) => {
+                    self.remember_command_failure(error.kind());
+                    self.restore_failed_command_match(result.reservation);
+                    continue;
+                }
+            }
             results.push(result);
         }
         results
@@ -1023,28 +1013,21 @@ impl ExpansionEngine {
             pending.template_text
         };
 
-        for limit in [pending.max_replacement_size, additional_max_size] {
-            if limit > 0 && output.len() > limit {
-                return Err(CommandError::PolicyOutputTooLarge {
-                    size: output.len(),
-                    limit,
-                });
-            }
-        }
-
-        if command_backed && pending.cache_ms > 0 {
+        let limits = [pending.max_replacement_size, additional_max_size];
+        if command_backed
+            && pending.cache_ms > 0
+            && within_size_limits(output.len(), limits).is_ok()
+        {
             self.cache_command_output(pending.config_index, pending.cache_ms, output.clone());
         }
 
-        let (mut insert, cursor_offset) = if pending.propagate_case {
-            matching::apply_case_style_with_cursor(
-                &pending.matched_text,
-                output,
-                pending.cursor_offset,
-            )
-        } else {
-            (output, pending.cursor_offset)
-        };
+        let (mut insert, cursor_offset) = finalize_output(
+            &pending.matched_text,
+            output,
+            pending.cursor_offset,
+            pending.propagate_case,
+            limits,
+        )?;
         insert.set_clipboard_content_class(clipboard_class);
         Ok(ExpansionResult {
             snippet_id: pending.snippet_id,
@@ -1056,6 +1039,7 @@ impl ExpansionEngine {
             command_backed,
             undoable: pending.undoable,
             folded_suffix_chars: 0,
+            reservation: Some(pending.reservation),
         })
     }
 
@@ -1067,16 +1051,16 @@ impl ExpansionEngine {
         pending: PendingExpansionResult,
         additional_max_size: usize,
     ) -> Result<PendingExpansionDispatch, CommandError> {
-        let matched_text = pending.matched_text.clone();
+        let reservation = pending.reservation;
         if (pending.command.is_some() && pending.generation != self.input_generation)
             || self.user_paused
             || self.sensitive_focus
             || (pending.command.is_some() && pending.captured_window != self.current_window)
         {
             if pending.command.is_some() {
-                self.restore_failed_command_match(&matched_text);
+                self.restore_failed_command_match(Some(reservation));
             } else {
-                self.restore_deferred_match(&matched_text);
+                self.restore_deferred_match(reservation);
             }
             return Err(CommandError::StaleInput);
         }
@@ -1085,7 +1069,7 @@ impl ExpansionEngine {
             .as_ref()
             .is_some_and(|command| self.command_execution_disabled(command))
         {
-            self.restore_failed_command_match(&matched_text);
+            self.restore_failed_command_match(Some(reservation));
             return Err(CommandError::PolicyBlocked);
         }
         if let Some(fields) = pending.form.clone() {
@@ -1096,7 +1080,7 @@ impl ExpansionEngine {
             return match self.execute_pending_inline(pending, additional_max_size) {
                 Ok(result) => Ok(PendingExpansionDispatch::Ready(result)),
                 Err(error) => {
-                    self.restore_deferred_match(&matched_text);
+                    self.restore_deferred_match(reservation);
                     Err(error)
                 }
             };
@@ -1105,14 +1089,14 @@ impl ExpansionEngine {
             return match self.execute_pending_inline(pending, additional_max_size) {
                 Ok(result) => Ok(PendingExpansionDispatch::Ready(result)),
                 Err(error) => {
-                    self.restore_deferred_match(&matched_text);
+                    self.restore_deferred_match(reservation);
                     Err(error)
                 }
             };
         }
 
         let Some(runtime) = self.async_commands.as_ref() else {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(CommandError::WorkerUnavailable);
         };
         let mut placeholder = SensitiveText::default();
@@ -1127,6 +1111,7 @@ impl ExpansionEngine {
             command_backed: true,
             undoable: pending.undoable,
             folded_suffix_chars: 0,
+            reservation: Some(pending.reservation),
         };
         let job = AsyncCommandJob::Expansion {
             config_index: pending.config_index,
@@ -1136,7 +1121,7 @@ impl ExpansionEngine {
             result,
         };
         if let Err(error) = runtime.try_send_command(job) {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(match error {
                 QueueSendError::Full => CommandError::QueueFull,
                 QueueSendError::Unavailable => CommandError::WorkerUnavailable,
@@ -1151,9 +1136,9 @@ impl ExpansionEngine {
         fields: Arc<Vec<crate::FormField>>,
         additional_max_size: usize,
     ) -> Result<PendingExpansionDispatch, CommandError> {
-        let matched_text = pending.matched_text.clone();
+        let reservation = pending.reservation;
         if self.form_active || pending.generation != self.input_generation {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(CommandError::StaleInput);
         }
         let authorization = self.form_authorization.load(Ordering::Acquire);
@@ -1168,15 +1153,15 @@ impl ExpansionEngine {
             )
         });
         let Some(origin) = origin else {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(CommandError::WindowIdentityUnavailable);
         };
         if !self.form_target_verifiable() {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(CommandError::FormTargetUnverifiable);
         }
         let Some(runtime) = self.async_commands.as_ref() else {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(CommandError::WorkerUnavailable);
         };
         let command_backed = pending.command.is_some();
@@ -1188,7 +1173,9 @@ impl ExpansionEngine {
             command: pending.command.clone(),
             context: Box::new(self.template_context()),
             title: pending.trigger.to_string(),
-            propagate_case: pending.propagate_case,
+            case_style: pending
+                .propagate_case
+                .then(|| CaseStyle::classify(&pending.matched_text)),
             origin,
             result: ExpansionResult {
                 snippet_id: pending.snippet_id,
@@ -1206,10 +1193,11 @@ impl ExpansionEngine {
                 command_backed,
                 undoable: pending.undoable,
                 folded_suffix_chars: 0,
+                reservation: Some(pending.reservation),
             },
         };
         if let Err(error) = runtime.try_send_command(job) {
-            self.restore_deferred_match(&matched_text);
+            self.restore_deferred_match(reservation);
             return Err(match error {
                 QueueSendError::Full => CommandError::QueueFull,
                 QueueSendError::Unavailable => CommandError::WorkerUnavailable,
@@ -1254,71 +1242,52 @@ impl ExpansionEngine {
     /// Restore a deferred trigger when its result will not be injected. The
     /// trigger is put back before any later input (such as the delimiter that
     /// completed it) so matcher order remains the same as the non-exclusive
-    /// application's input stream.
-    pub fn restore_deferred_match(&mut self, matched_text: &str) {
-        if let Some(epoch) = self.take_deferred_reservation(matched_text) {
-            self.restore_reserved(matched_text, epoch);
+    /// application's input stream. Does nothing for a match that is already
+    /// settled.
+    pub fn restore_deferred_match(&mut self, reservation: ReservationId) {
+        if let Some(reserved) = self.take_deferred_reservation(reservation) {
+            self.restore_reserved(&reserved.matched_text, reserved.buffer_epoch);
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
     }
 
-    /// Remove the reservation represented by a result. Evdev may absorb one
-    /// delimiter into `matched_text` after the reservation was created, so a
-    /// result can be the reserved trigger plus exactly one scalar.
-    fn take_deferred_reservation(&mut self, matched_text: &str) -> Option<u64> {
-        let index = self.deferred_matches.iter().position(|reservation| {
-            reservation.matched_text == matched_text
-                || matched_text
-                    .strip_prefix(reservation.matched_text.as_str())
-                    .is_some_and(|suffix| suffix.chars().count() == 1)
-        })?;
-        let mut reservation = self.deferred_matches.remove(index);
-        reservation.matched_text.zeroize();
-        Some(reservation.buffer_epoch)
-    }
-
-    /// The text this result reserved when it was matched, before a host folded
-    /// any later-typed characters into it.
-    fn reserved_text(result: &ExpansionResult) -> &str {
-        let end = result
-            .matched_text
-            .char_indices()
-            .rev()
-            .nth(result.folded_suffix_chars.saturating_sub(1))
-            .filter(|_| result.folded_suffix_chars > 0)
-            .map_or(result.matched_text.len(), |(index, _)| index);
-        &result.matched_text[..end]
-    }
-
-    fn release_deferred_match_for_result(&mut self, result: &ExpansionResult) {
-        self.take_deferred_reservation(Self::reserved_text(result));
+    fn take_deferred_reservation(&mut self, id: ReservationId) -> Option<DeferredMatchReservation> {
+        let index = self
+            .deferred_matches
+            .iter()
+            .position(|reservation| reservation.id == id)?;
+        Some(self.deferred_matches.remove(index))
     }
 
     /// Restore a deferred result that will not be injected, including any
     /// characters a host folded into it: they are already in the target.
     pub fn restore_deferred_result(&mut self, result: &ExpansionResult) {
-        if let Some(epoch) = self.take_deferred_reservation(Self::reserved_text(result)) {
-            // A matched result may have staged undo text before its host
-            // attempted output. Restoring the trigger means that text was not
-            // applied, so its provisional undo must not survive this result.
-            self.discard_undo();
-            if result.folded_suffix_chars > 0 && epoch == self.buffer_epoch {
+        let Some(reserved) = result
+            .reservation
+            .and_then(|id| self.take_deferred_reservation(id))
+        else {
+            return;
+        };
+        // A matched result may have staged undo text before its host
+        // attempted output. Restoring the trigger means that text was not
+        // applied, so its provisional undo must not survive this result.
+        self.discard_undo();
+        if result.folded_suffix_chars > 0 {
+            if reserved.buffer_epoch == self.buffer_epoch {
                 // The folded characters already include the delimiter the
                 // buffer holds.
-                self.clear_buffer();
-                self.buffer_truncated = true;
+                self.consume_matched_text();
                 self.restore_buffered(&result.matched_text);
-            } else {
-                self.restore_reserved(&result.matched_text, epoch);
             }
+        } else {
+            self.restore_reserved(&reserved.matched_text, reserved.buffer_epoch);
         }
     }
 
     fn restore_deferred_matches(&mut self) {
         // Newest first: each is put in front of what followed it.
-        while let Some(mut reservation) = self.deferred_matches.pop() {
+        while let Some(reservation) = self.deferred_matches.pop() {
             self.restore_reserved_as_context(&reservation.matched_text, reservation.buffer_epoch);
-            reservation.matched_text.zeroize();
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
     }
@@ -1334,9 +1303,8 @@ impl ExpansionEngine {
             .iter()
             .rposition(|reservation| reservation.command_backed)
         {
-            let mut reservation = self.deferred_matches.remove(index);
+            let reservation = self.deferred_matches.remove(index);
             self.restore_reserved_as_context(&reservation.matched_text, reservation.buffer_epoch);
-            reservation.matched_text.zeroize();
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
     }
@@ -1362,25 +1330,18 @@ impl ExpansionEngine {
     /// delimiter would take the wrong characters. Returns whether the
     /// trigger now ends the buffer.
     ///
-    /// If the buffer was cleared since (a later match or a context change),
-    /// the text between is unknown, so the trigger is put back only when
-    /// nothing later is known either.
+    /// If the buffer was cleared since (a later match, a reset, another
+    /// window or field, a pause), what follows the trigger is unknown or
+    /// belongs to another context, and the trigger stays out.
     fn restore_reserved(&mut self, text: &str, epoch: u64) -> bool {
-        let current = self.buffer_epoch;
-        if epoch != current
-            && (!self.buffer.is_empty()
-                || self
-                    .deferred_matches
-                    .iter()
-                    .any(|reservation| reservation.buffer_epoch > epoch))
-        {
+        if epoch != self.buffer_epoch {
             return false;
         }
         let following = Zeroizing::new(self.buffer.iter().copied().collect::<Vec<char>>());
         let typed_under = self.eligibility_when_typed.take();
         let truncated = self.buffer_truncated;
         self.clear_buffer();
-        self.buffer_epoch = current;
+        self.buffer_epoch = epoch;
         self.buffer_truncated = truncated;
         self.restore_buffered(text);
         for character in following.iter() {
@@ -1404,10 +1365,17 @@ impl ExpansionEngine {
         }
     }
 
+    /// Put back, as context only, a match that later text of the same event
+    /// overtook (see [`PendingExpansionResult::is_superseded`]).
+    pub fn restore_superseded_match(&mut self, reservation: ReservationId) {
+        self.restore_failed_command_match(Some(reservation));
+        debug_assert!(self.buffer.len() <= self.max_buffer_chars);
+    }
+
     /// Restore a discarded command completion's trigger as context only.
-    fn restore_failed_command_match(&mut self, matched_text: &str) {
-        if let Some(epoch) = self.take_deferred_reservation(matched_text) {
-            self.restore_reserved_as_context(matched_text, epoch);
+    fn restore_failed_command_match(&mut self, reservation: Option<ReservationId>) {
+        if let Some(reserved) = reservation.and_then(|id| self.take_deferred_reservation(id)) {
+            self.restore_reserved_as_context(&reserved.matched_text, reserved.buffer_epoch);
         }
     }
 
@@ -1479,14 +1447,21 @@ impl ExpansionEngine {
     /// Takes the plan by value: it is always the caller's last use of it, and
     /// the trigger and matched text move straight into the result instead of
     /// being copied out of a plan that is dropped on the next line.
-    fn commit_expansion(&mut self, plan: MatchPlan, insert: SensitiveText) -> ExpansionResult {
-        // The common lower/mixed-case paths keep this already-owned rendered
-        // text in place; transformed casing creates new text.
-        let (mut final_insert, cursor_offset) = if plan.propagate_case {
-            matching::apply_case_style_with_cursor(&plan.matched_text, insert, plan.cursor_offset)
-        } else {
-            (insert, plan.cursor_offset)
-        };
+    ///
+    /// `None` if the final text is over the organization's size limit.
+    fn commit_expansion(
+        &mut self,
+        plan: MatchPlan,
+        insert: SensitiveText,
+    ) -> Option<ExpansionResult> {
+        let (mut final_insert, cursor_offset) = finalize_output(
+            &plan.matched_text,
+            insert,
+            plan.cursor_offset,
+            plan.propagate_case,
+            [self.config.organization.max_replacement_size, 0],
+        )
+        .ok()?;
         final_insert.set_clipboard_content_class(plan.replacement_text.clipboard_content_class());
 
         let reinsert_after = plan.terminating_char.filter(|_| self.reinsert_terminators);
@@ -1506,7 +1481,7 @@ impl ExpansionEngine {
         }
 
         let command_backed = plan.is_command_backed();
-        ExpansionResult {
+        Some(ExpansionResult {
             snippet_id: plan.snippet_id,
             command_backed,
             trigger: plan.trigger_config,
@@ -1516,7 +1491,8 @@ impl ExpansionEngine {
             reinsert_after,
             undoable: true,
             folded_suffix_chars: 0,
-        }
+            reservation: None,
+        })
     }
 
     fn take_match(
@@ -1551,7 +1527,7 @@ impl ExpansionEngine {
         if let Some(cached_value) = cached_command {
             self.consume_matched_text();
             // Commit with cached value (already cached, no re-caching needed)
-            return Some(self.commit_expansion(plan, cached_value));
+            return self.commit_expansion(plan, cached_value);
         }
 
         let expansion = &self.config.expansion[config_index];
@@ -1578,6 +1554,7 @@ impl ExpansionEngine {
                         command_backed: true,
                         undoable: true,
                         folded_suffix_chars: 0,
+                        reservation: None,
                     },
                 };
                 if let Err(error) = runtime.try_send_command(job) {
@@ -1611,7 +1588,7 @@ impl ExpansionEngine {
         plan.replacement_text
             .set_clipboard_content_class(clipboard_class);
         self.consume_matched_text();
-        Some(self.commit_expansion(plan, insert))
+        self.commit_expansion(plan, insert)
     }
 
     /// Deferred execution variant: returns pending results without executing commands.
@@ -1643,13 +1620,16 @@ impl ExpansionEngine {
 
         // Consume buffer
         self.consume_matched_text();
+        let reservation = ReservationId::next();
         self.deferred_matches.push(DeferredMatchReservation {
+            id: reservation,
             matched_text: plan.matched_text.clone(),
             command_backed: plan.command.is_some(),
             buffer_epoch: self.buffer_epoch,
         });
 
         Some(PendingExpansionResult {
+            reservation,
             snippet_id: plan.snippet_id,
             trigger: plan.trigger_config,
             matched_text: plan.matched_text,
@@ -1950,6 +1930,39 @@ fn pop_back_zeroized(buffer: &mut VecDeque<char>) -> Option<char> {
 mod tests;
 
 /// A regional indicator symbol: two in a row form one flag.
+/// Check `length` bytes against the size limits that apply; zero is none.
+fn within_size_limits(length: usize, limits: [usize; 2]) -> Result<(), CommandError> {
+    match limits
+        .into_iter()
+        .find(|limit| *limit > 0 && length > *limit)
+    {
+        Some(limit) => Err(CommandError::PolicyOutputTooLarge {
+            size: length,
+            limit,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Turn a rendered replacement into the text that is inserted, and hold that
+/// to the size limits. Every path ends here: upper-casing can make text
+/// longer, so a check before it would admit what the limit forbids.
+fn finalize_output(
+    typed: &str,
+    output: SensitiveText,
+    cursor_offset: Option<usize>,
+    propagate_case: bool,
+    limits: [usize; 2],
+) -> Result<(SensitiveText, Option<usize>), CommandError> {
+    let (output, cursor_offset) = if propagate_case {
+        matching::apply_case_style_with_cursor(typed, output, cursor_offset)
+    } else {
+        (output, cursor_offset)
+    };
+    within_size_limits(output.len(), limits)?;
+    Ok((output, cursor_offset))
+}
+
 pub(super) fn is_regional_indicator(character: char) -> bool {
     ('\u{1f1e6}'..='\u{1f1ff}').contains(&character)
 }

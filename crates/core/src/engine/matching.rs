@@ -271,19 +271,7 @@ pub(super) fn apply_case_style<'a>(typed: &str, text: Cow<'a, str>) -> Cow<'a, s
 /// Apply case propagation to an owned sensitive output without allowing an
 /// intermediate plaintext `String` to be dropped unwiped.
 pub(super) fn apply_case_style_sensitive(typed: &str, text: SensitiveText) -> SensitiveText {
-    match CaseStyle::classify(typed) {
-        CaseStyle::Lower | CaseStyle::Mixed => text,
-        CaseStyle::Upper => {
-            let transformed = text.to_uppercase();
-            drop(text);
-            transformed.into()
-        }
-        CaseStyle::Title => {
-            let transformed = capitalize_first_letter(&text);
-            drop(text);
-            transformed.into()
-        }
-    }
+    CaseStyle::classify(typed).apply(text)
 }
 
 /// [`apply_case_style_sensitive`] for text with a `{{cursor}}` position,
@@ -312,18 +300,13 @@ pub(super) fn apply_case_style_with_cursor(
     (apply_case_style_sensitive(typed, text), moved)
 }
 
-/// The text a `propagate_case` snippet inserts when its trigger was typed as
-/// `typed`, for a form's preview.
-pub fn recase_like_trigger(typed: &str, text: String) -> String {
-    apply_case_style_sensitive(typed, text.into()).into_string()
-}
-
 /// The casing shape of the alphabetic characters in a typed trigger.
 ///
 /// Mixed-case names are deliberately kept unchanged: a trigger such as
 /// `iPhone` or `PowerShell` does not communicate a reliable recasing rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaseStyle {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStyle {
     Lower,
     Upper,
     Title,
@@ -331,7 +314,17 @@ enum CaseStyle {
 }
 
 impl CaseStyle {
-    fn classify(value: &str) -> Self {
+    /// `text` as a `propagate_case` snippet whose trigger was typed in this
+    /// style inserts it.
+    pub fn apply(self, text: SensitiveText) -> SensitiveText {
+        match self {
+            Self::Lower | Self::Mixed => text,
+            Self::Upper => text.to_uppercase().into(),
+            Self::Title => capitalize_first_letter(&text).into(),
+        }
+    }
+
+    pub(super) fn classify(value: &str) -> Self {
         let mut first = None;
         let mut letter_count = 0usize;
         let mut all_lowercase = true;
@@ -439,16 +432,12 @@ impl ExpansionEngine {
     ///
     /// `generation` is the input generation the command was queued against.
     /// The session must not have entered a paused or sensitive state while the
-    /// command was running, and the output must fit the configured limit.
-    pub(super) fn postflight_allows(&self, generation: u64, output: &str) -> bool {
-        let max_size = self.config.organization.max_replacement_size;
-        if max_size > 0 && output.len() > max_size {
-            return false;
-        }
-        if !input_generation_matches(generation, self.input_generation) {
-            return false;
-        }
-        !self.sensitive_focus && !self.user_paused
+    /// command was running. The size limit is checked on the finished text
+    /// (see `finalize_output`).
+    pub(super) fn postflight_allows(&self, generation: u64) -> bool {
+        input_generation_matches(generation, self.input_generation)
+            && !self.sensitive_focus
+            && !self.user_paused
     }
 
     /// Build the side-effect-free plan shared by immediate and deferred paths.
