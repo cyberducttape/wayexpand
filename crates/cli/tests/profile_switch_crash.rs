@@ -287,3 +287,45 @@ fn list_reports_whether_a_change_would_go_ahead() {
         .success());
     assert_eq!(changes(&home), ("ready".to_owned(), false, "[]".to_owned()));
 }
+
+/// WX-1231G-03: rows judged while the library changed are not reported
+/// as valid or invalid: the batch becomes `unknown`, with a note to list
+/// again; a quiet listing keeps its states.
+#[test]
+fn a_list_judged_across_a_change_is_unknown() {
+    let home = Home::new("list-across-change");
+    let list = |home: &Home, edit: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command
+            .args(["profile", "list", "--json"])
+            .arg(&home.primary)
+            .env("HOME", &home.home)
+            .env("XDG_CONFIG_HOME", home.home.join("config"))
+            .env("XDG_DATA_HOME", home.home.join("data"))
+            .env("XDG_STATE_HOME", home.home.join("state"))
+            .env("XDG_RUNTIME_DIR", home.home.join("runtime"))
+            .env_remove("WAYEXPAND_SOCKET")
+            .env_remove("WAYEXPAND_TEST_PROFILE_LIST_EDIT");
+        if edit {
+            command.env("WAYEXPAND_TEST_PROFILE_LIST_EDIT", "1");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let states: Vec<String> = json["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["state"].as_str().unwrap().to_owned())
+            .collect();
+        (states, json["notes"].to_string())
+    };
+    let (states, notes) = list(&home, false);
+    assert_eq!(states, ["valid", "valid"], "{notes}");
+    let (states, notes) = list(&home, true);
+    assert_eq!(states, ["unknown", "unknown"], "{notes}");
+    assert!(
+        notes.contains("changed while the profiles were judged"),
+        "{notes}"
+    );
+}

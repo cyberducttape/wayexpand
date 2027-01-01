@@ -11,7 +11,10 @@ All notable changes to WayExpand are documented here.
   would refuse. `profile list --json` now reports `changes` (`ready`,
   `settles_first`, `recover_required` or `not_owner`), judged without
   changing anything, its note says which applies, and the GUI disables
-  profile changes while they would refuse (WX-1231G-03).
+  profile changes while they would refuse (WX-1231G-03). If the library or
+  the snippet layers change while `list` judges the profiles, every row is
+  reported `unknown` with a note to list again, instead of a mix of states
+  judged against different versions.
 - Fix: a profile switch (or `profile create`) replaced the outgoing
   profile's saved file with the current library even if a sync tool or a
   second editor had changed that file since it was activated, losing that

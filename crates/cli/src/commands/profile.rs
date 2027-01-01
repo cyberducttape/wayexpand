@@ -210,6 +210,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             // `unknown`, not `valid` (WX-1230F-06).
             let current = Config::load_read_only(&config_path);
             let mut layers = LayerContext::new(&config_path);
+            // WX-1231G-03: every row is judged against one state of the
+            // library and the layers, or the batch says it is not.
+            let sources_before = layers.sources_signature(&config_path);
             for entry in std::fs::read_dir(&root)
                 .map_err(|error| config_error(format!("could not list profiles: {error}")))?
             {
@@ -242,6 +245,19 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                         );
                     }
                     list.rows.push((profile.to_owned(), state));
+                    #[cfg(debug_assertions)]
+                    if list.rows.len() == 1
+                        && std::env::var_os("WAYEXPAND_TEST_PROFILE_LIST_EDIT").is_some()
+                    {
+                        // Integration tests: the library changes while the
+                        // profiles are judged. Debug builds only.
+                        use std::io::Write;
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&config_path)
+                            .and_then(|mut file| file.write_all(b"\n# edited while listing\n"))
+                            .map_err(|error| config_error(format!("test edit: {error}")))?;
+                    }
                 }
             }
             if !json {
@@ -292,6 +308,17 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                     "note: the served library does not load with the other snippet layers ({}); {remedy}",
                     error.safe_summary()
                 ));
+            }
+            // Sources unreadable both times already make the rows
+            // `unknown` with their reason.
+            if layers.sources_signature(&config_path) != sources_before {
+                for (_, state) in &mut list.rows {
+                    *state = "unknown: the library or the snippet layers changed while the profiles were judged; list again".to_owned();
+                }
+                list.note(
+                    "note: the library or the snippet layers changed while the profiles were judged, so the states above may not hold; run `wayexpand profile list` again"
+                        .to_owned(),
+                );
             }
             if json {
                 let assigned: Vec<_> = assignments.applications.iter().collect();
@@ -876,6 +903,19 @@ impl LayerContext {
             policy: None,
             current: None,
         }
+    }
+
+    /// What the rows are judged against: the primary library's bytes and,
+    /// when layers are served, the layer sources. `None` when either
+    /// cannot be read.
+    fn sources_signature(&mut self, config_path: &Path) -> Option<(String, u64)> {
+        let primary = read_primary_snapshot(config_path).ok()?;
+        let layers = if self.layered {
+            wayexpand_core::FleetConfig::standard_source_signature_for_policy(&self.policy().ok()?)
+        } else {
+            0
+        };
+        Some((library_digest(&primary), layers))
     }
 
     /// The organization policy, read once.
