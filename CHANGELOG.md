@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: on X11, a snippet with more than eight different characters that the
+  keyboard layout lacks (CJK text, for example) could arrive with a wrong
+  character, without an error, when the application stalled for over 250 ms:
+  the keycode borrowed for an early character had already been given to a
+  later one. A borrowed keycode now keeps its character for 1 second after
+  its last use. Such a snippet pauses for up to 1 second each time the
+  borrowed keycodes run out, and the daemon allows a long one the time it
+  needs; stopping the daemon within a second of typing such characters can
+  take up to 1 second.
 - Fix: a profile switch (or `profile create`) replaced the outgoing
   profile's saved file with the current library even if a sync tool or a
   second editor had changed that file since it was activated, losing that

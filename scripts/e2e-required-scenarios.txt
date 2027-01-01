@@ -237,6 +237,8 @@ x11 keystroke-route-refuses-without-consent
 x11 app-filter-follows-focus
 x11 unicode-spare-keys-are-reused
 x11 unicode-spare-keys-survive-restarts
+x11 unicode-spare-keys-outlast-a-stalled-client
+x11 unicode-long-snippet-completes
 x11 x11-clipboard-variable
 x11 x11-clipboard-incremental-transfer
 x11 x11-clipboard-empty-fails-closed

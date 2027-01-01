@@ -37,8 +37,10 @@ use crate::{
 pub const BACKEND_NAME: &str = "xtest";
 const MAX_TEXT_CHARS: usize = 512;
 /// How long a spare keycode keeps its character after its last use before
-/// it may be given another one.
-const SPARE_REUSE_DELAY: Duration = Duration::from_millis(250);
+/// it may be given another one. X11 does not report when a client has read a
+/// key, so this is also how long a client may stall and still see the right
+/// character; 250 ms was too short for a briefly busy one.
+const SPARE_REUSE_DELAY: Duration = Duration::from_secs(1);
 const SPARE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Wait for the server after this many keys, so output never runs far
 /// ahead of what it has delivered.
@@ -607,6 +609,13 @@ fn with_server_grabbed<T>(
     }
 }
 
+/// Characters per second when every one needs a spare remapped for it;
+/// `None` without spares, when such text is refused.
+fn spare_chars_per_sec(spares: usize) -> Option<u32> {
+    let per_sec = spares as u128 * 1_000 / SPARE_REUSE_DELAY.as_millis();
+    u32::try_from(per_sec).ok().filter(|rate| *rate > 0)
+}
+
 /// Keycodes with no symbol in the server's mapping.
 fn spare_keycodes(conn: &RustConnection) -> Result<Vec<Spare>, X11Error> {
     let setup = conn.setup();
@@ -800,6 +809,10 @@ impl TextInjector for XTestInjector {
             full_unicode: !self.spares.is_empty(),
             layout_checked_text: true,
             cursor_reposition: true,
+            // The slowest text needs a spare for every character, each spare
+            // once per reuse delay. The caller's completion deadline must
+            // allow for that, or it gives up partway through a long snippet.
+            expected_throughput_chars_per_sec: spare_chars_per_sec(self.spares.len()),
             ..Default::default()
         }
     }
@@ -1021,6 +1034,19 @@ mod tests {
         assert_eq!(keysym_for('a'), 0x61);
         assert_eq!(keysym_for('é'), 0xe9);
         assert_eq!(keysym_for('東'), 0x0100_6771);
+    }
+
+    /// The advertised rate covers the reuse waits of the longest text that
+    /// needs a spare for every character.
+    #[test]
+    fn the_advertised_rate_allows_for_every_reuse_wait() {
+        assert_eq!(spare_chars_per_sec(0), None);
+        for spares in 1..=8 {
+            let rate = spare_chars_per_sec(spares).unwrap();
+            let allowed = Duration::from_secs(MAX_TEXT_CHARS as u64) / rate;
+            let waits = (MAX_TEXT_CHARS - 1) / spares;
+            assert!(allowed >= SPARE_REUSE_DELAY * waits as u32, "{spares}");
+        }
     }
 
     #[test]

@@ -733,7 +733,10 @@ and level and checks the Shift/Level3 modifier assignments. If the published
 names do not describe the live server keymap, setup and output refuse rather
 than guessing. Characters not on the layout
 are typed through up to eight spare keycodes, which WayExpand remaps for
-further characters once a short reuse delay has passed. Before each remap it
+further characters one second after their last use. Text with more than eight
+different such characters therefore pauses for up to a second each time the
+spares run out, and an application that stalls for longer than that can
+receive a later character in place of an earlier one. Before each remap it
 checks, with the X server briefly grabbed, that the keycode is still empty or
 still holds WayExpand's own mapping, so no other client can change it between
 the check and the change; it remembers the original mapping and restores it
