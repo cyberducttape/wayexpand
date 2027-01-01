@@ -1664,6 +1664,32 @@ impl Config {
         Ok(source == expected.0.as_ref())
     }
 
+    /// The text the first writable load of `source` at `path` would write
+    /// back: its legacy snippets given the IDs they are served with
+    /// (deterministic for a path and source). `None` when there is nothing
+    /// to migrate or the migration would not be written. Lets a caller
+    /// that recorded a file's bytes recognise that migration as its own
+    /// rewrite rather than an edit (WX-1231G-02).
+    pub fn legacy_id_migration_text(source: &str, path: &Path) -> Option<String> {
+        if !source_has_legacy_expansion_ids(source) {
+            return None;
+        }
+        let resolved = resolve_config_target(path).ok()?;
+        let mut config = Self::parse(source).ok()?;
+        config.validate().ok()?;
+        assign_read_only_legacy_ids(&mut config, source, &resolved);
+        let migrated = add_missing_expansion_ids(source, &config).ok()?;
+        Self::parse(&migrated)
+            .is_ok_and(|parsed| {
+                parsed
+                    .expansion
+                    .iter()
+                    .map(|expansion| &expansion.id)
+                    .eq(config.expansion.iter().map(|expansion| &expansion.id))
+            })
+            .then_some(migrated)
+    }
+
     fn persist_legacy_id_migration(path: &Path) -> Result<LoadedConfig, ConfigError> {
         let resolved = resolve_config_target(path)?;
         validate_parent_directories(&resolved)?;

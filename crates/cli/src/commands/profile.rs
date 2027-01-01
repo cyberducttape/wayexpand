@@ -334,6 +334,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &format!("profile {name}"),
             )?;
             write_profile_active(&active_path, &config_path, Some(name))?;
+            if let Err(error) = record_checkpoint_base(&root, name, current.source().as_bytes()) {
+                eprintln!("warning: profile {name} is active, but what its saved copy holds could not be recorded, so an outside edit to it will not be recognised: {error:#}");
+            }
             println!("created and activated profile {name}");
         }
         "switch" => {
@@ -455,6 +458,9 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Err(profile_rollback_error(error, restored, marker, name));
             }
             fault_point("after-marker")?;
+            if let Err(error) = record_checkpoint_base(&root, name, selected.source().as_bytes()) {
+                eprintln!("warning: profile {name} is active, but what its saved copy holds could not be recorded, so an outside edit to it will not be recognised: {error:#}");
+            }
             if let Err(error) = remove_switch_journal(&root) {
                 // The switch itself is complete; the record is settled (as
                 // finished) by the next profile change.
@@ -1363,38 +1369,42 @@ fn journal_primary(config_path: &Path) -> Result<String> {
 /// read: recovery hashes bytes, not a parsed library. Any failure is a
 /// refusal to settle, never taken for an edited library.
 fn read_primary_snapshot(config_path: &Path) -> Result<Vec<u8>> {
+    read_regular_snapshot(config_path, "library", 0)
+}
+
+/// [`read_primary_snapshot`] for any file: `what` names it in errors and
+/// `flags` adds open flags (`O_NOFOLLOW` for a profile member, never read
+/// through a link).
+fn read_regular_snapshot(config_path: &Path, what: &str, flags: i32) -> Result<Vec<u8>> {
     let limit = wayexpand_core::limits::MAX_CONFIG_BYTES as u64;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | flags)
         .open(config_path)
         .map_err(|error| {
             config_error(format!(
-                "the library {} could not be opened: {error}",
+                "the {what} {} could not be opened: {error}",
                 config_path.display()
             ))
         })?;
     let metadata = file.metadata().map_err(|error| {
         config_error(format!(
-            "the library {} could not be inspected: {error}",
+            "the {what} {} could not be inspected: {error}",
             config_path.display()
         ))
     })?;
     if !metadata.file_type().is_file() {
-        bail!(
-            "the library {} is not a regular file",
-            config_path.display()
-        );
+        bail!("the {what} {} is not a regular file", config_path.display());
     }
     if metadata.uid() != unsafe { libc::geteuid() } {
         bail!(
-            "the library {} is not owned by this user",
+            "the {what} {} is not owned by this user",
             config_path.display()
         );
     }
     if metadata.len() > limit {
         bail!(
-            "the library {} is larger than a library may be",
+            "the {what} {} is larger than a library may be",
             config_path.display()
         );
     }
@@ -1403,13 +1413,13 @@ fn read_primary_snapshot(config_path: &Path) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(|error| {
             config_error(format!(
-                "the library {} could not be read: {error}",
+                "the {what} {} could not be read: {error}",
                 config_path.display()
             ))
         })?;
     if bytes.len() as u64 > limit {
         bail!(
-            "the library {} is larger than a library may be",
+            "the {what} {} is larger than a library may be",
             config_path.display()
         );
     }
@@ -1884,18 +1894,63 @@ fn profile_member_exists(path: &Path) -> Result<bool> {
 fn checkpoint_profile(root: &Path, profile: &str, source: &str) -> Result<()> {
     validate_profile_name(profile)?;
     let target = root.join(format!("{profile}.toml"));
-    profile_member_exists(&target)?;
+    let exists = profile_member_exists(&target)?;
     Config::parse(source).map_err(|error| {
         config_error(format!(
             "could not checkpoint active profile: {}",
             error.safe_summary()
         ))
     })?;
+    if exists {
+        preserve_outside_checkpoint_edit(root, profile, &target, source)?;
+    }
     // Not `Config::save_atomic_text`, which resolves links (the primary may
     // be one): a private file renamed onto the profile's own name replaces
     // a link swapped in after the check above instead of writing through it
     // (WX-1230F-07). Called under the profiles lock.
-    write_private_file(&target, source.as_bytes(), "profile checkpoint")
+    write_private_file(&target, source.as_bytes(), "profile checkpoint")?;
+    record_checkpoint_base(root, profile, source.as_bytes())
+}
+
+/// WX-1231G-02: the active profile's saved copy is about to be replaced by
+/// the current library. If something other than wayexpand changed that
+/// file since wayexpand last wrote or activated it, keep that version as a
+/// new profile first, so neither edit is lost. Nothing is merged. With no
+/// record for this profile (an older release activated it) an outside
+/// edit cannot be told from the checkpoint's normal lag behind the
+/// library, and the checkpoint is replaced as before.
+fn preserve_outside_checkpoint_edit(
+    root: &Path,
+    profile: &str,
+    target: &Path,
+    source: &str,
+) -> Result<()> {
+    let Some((recorded, digests)) = read_checkpoint_base(root) else {
+        return Ok(());
+    };
+    if recorded != profile {
+        return Ok(());
+    }
+    let saved = read_regular_snapshot(target, "profile", libc::O_NOFOLLOW).map_err(|error| {
+        error.context(format!(
+            "profile {profile}'s saved copy could not be read to check it for outside edits; nothing was changed"
+        ))
+    })?;
+    if digests.contains(&library_digest(&saved)) || saved == source.as_bytes() {
+        return Ok(());
+    }
+    let copy = fault_point("before-edit-copy")
+        .and_then(|()| create_profile_copy(root, &format!("{profile}-edited"), &saved))
+        .map_err(|error| {
+        error.context(format!(
+            "profile {profile}'s saved copy was changed outside wayexpand, and that version could not be kept; nothing was changed. Copy {} somewhere safe, then try again",
+            target.display()
+        ))
+    })?;
+    eprintln!(
+        "note: profile {profile}'s saved copy was changed outside wayexpand since it was activated; that version was kept as profile {copy}, and {profile} now holds the current library"
+    );
+    Ok(())
 }
 
 /// What the `profiles/active` marker names.
@@ -1925,23 +1980,105 @@ fn preserve_unsaved_library(root: &Path, source: &str) -> Result<Option<String>>
             return Ok(None);
         }
     }
+    create_profile_copy(root, "unsaved", source.as_bytes())
+        .map(Some)
+        .map_err(|error| {
+            error.context("could not save the library without a profile; nothing was changed")
+        })
+}
+
+/// Create a new profile `<prefix>-<seconds>` (a counter added if that is
+/// taken) holding `bytes`, never replacing anything. `prefix` is cut so
+/// the name stays within the profile-name limit. Returns its name.
+fn create_profile_copy(root: &Path, prefix: &str, bytes: &[u8]) -> Result<String> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
+    // 32 characters: the prefix, "-", up to 20 digits of seconds, "-99".
+    let room = 32usize.saturating_sub(format!("-{seconds}-99").len());
+    let prefix = prefix[..prefix.len().min(room)].trim_end_matches('-');
     for attempt in 0..100u32 {
         let name = if attempt == 0 {
-            format!("unsaved-{seconds}")
+            format!("{prefix}-{seconds}")
         } else {
-            format!("unsaved-{seconds}-{attempt}")
+            format!("{prefix}-{seconds}-{attempt}")
         };
+        validate_profile_name(&name)?;
         let path = root.join(format!("{name}.toml"));
         if std::fs::symlink_metadata(&path).is_ok() {
             continue;
         }
-        create_private_file(&path, source.as_bytes(), &format!("profile {name}"))?;
-        return Ok(Some(name));
+        create_private_file(&path, bytes, &format!("profile {name}"))?;
+        return Ok(name);
     }
-    bail!("could not choose a name to save the library without a profile; nothing was changed")
+    bail!("no free profile name was found")
+}
+
+/// Records what the active profile's saved copy held when wayexpand last
+/// wrote or activated it (WX-1231G-02), so a later checkpoint can tell
+/// an edit made to that file by something else (a sync tool, a second
+/// editor) from its own earlier write.
+const CHECKPOINT_BASE_FILE: &str = ".checkpoint-base";
+const CHECKPOINT_BASE_HEADER: &str = "wayexpand-checkpoint-base 1";
+
+/// A loader's first read of a profile without snippet IDs writes them in
+/// (the daemon's and the IBus engine's for an assigned profile); that
+/// rewrite is recorded too, as `migrated=`, so it is not taken for an
+/// outside edit.
+fn record_checkpoint_base(root: &Path, profile: &str, bytes: &[u8]) -> Result<()> {
+    let migrated = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|source| {
+            Config::legacy_id_migration_text(source, &root.join(format!("{profile}.toml")))
+        })
+        .map(|text| library_digest(text.as_bytes()))
+        .unwrap_or_default();
+    write_private_file(
+        &root.join(CHECKPOINT_BASE_FILE),
+        format!(
+            "{CHECKPOINT_BASE_HEADER}\nprofile={profile}\nsha256={}\nmigrated={migrated}\n",
+            library_digest(bytes)
+        )
+        .as_bytes(),
+        "profile checkpoint record",
+    )
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The recorded profile and digest; `None` when there is no usable record
+/// (none yet, written by nothing this release knows, unreadable), which
+/// only means an outside edit cannot be recognised.
+fn read_checkpoint_base(root: &Path) -> Option<(String, Vec<String>)> {
+    let bytes = read_regular_snapshot(
+        &root.join(CHECKPOINT_BASE_FILE),
+        "profile checkpoint record",
+        libc::O_NOFOLLOW,
+    )
+    .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rest = text
+        .strip_prefix(CHECKPOINT_BASE_HEADER)?
+        .strip_prefix('\n')?
+        .strip_suffix('\n')?;
+    let mut lines = rest.split('\n');
+    let profile = lines.next()?.strip_prefix("profile=")?;
+    let digest = lines.next()?.strip_prefix("sha256=")?;
+    let migrated = lines.next()?.strip_prefix("migrated=")?;
+    if lines.next().is_some()
+        || wayexpand_core::profile_name_problem(profile).is_some()
+        || !is_digest(digest)
+        || !(migrated.is_empty() || is_digest(migrated))
+    {
+        return None;
+    }
+    let mut digests = vec![digest.to_owned()];
+    if !migrated.is_empty() {
+        digests.push(migrated.to_owned());
+    }
+    Some((profile.to_owned(), digests))
 }
 
 /// Read the marker (owner-bound or legacy) through core's guarded read
@@ -2981,6 +3118,124 @@ mod profile_tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("unsaved-"))
             .count();
         assert_eq!(count, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The one trigger a test library holds (loading adds snippet IDs, so
+    /// the text itself changes).
+    fn trigger_in(path: impl AsRef<Path>) -> String {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.lines()
+            .find_map(|line| line.strip_prefix("trigger = '"))
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap()
+            .to_owned()
+    }
+
+    fn edited_copies(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("-edited-") && name.ends_with(".toml"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// WX-1231G-02: a switch replaces the outgoing profile's saved copy
+    /// with the current library. A version of that file written by
+    /// something else since wayexpand last wrote or activated it is kept as
+    /// a new profile first; the checkpoint's ordinary lag behind the
+    /// library, a missing checkpoint and an outside edit identical to the
+    /// library keep nothing extra. If the copy cannot be kept, nothing is
+    /// changed.
+    #[test]
+    fn an_outside_edit_to_the_active_checkpoint_is_kept() {
+        // Ordinary lag: `home.toml` still holds what `create` saved.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        run_profile(&config, &["switch", "work"]).unwrap();
+        assert!(edited_copies(&root).is_empty());
+        assert_eq!(trigger_in(root.join("home.toml")), ";home-edited");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // An outside edit, then a second one after the round trip.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        private_write(&root.join("home.toml"), &snippet(";synced"));
+        run_profile(&config, &["switch", "work"]).unwrap();
+        let copies = edited_copies(&root);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copies[0].starts_with("home-edited-"), "{copies:?}");
+        assert_eq!(trigger_in(root.join(&copies[0])), ";synced");
+        assert_eq!(trigger_in(root.join("home.toml")), ";home-edited");
+        assert_eq!(active_of(&root), "work");
+        assert_eq!(trigger_in(&config), ";work");
+        // Back to home: the switch to work recorded work's saved copy, and
+        // home's is what the switch wrote, so nothing more is kept.
+        run_profile(&config, &["switch", "home"]).unwrap();
+        assert_eq!(edited_copies(&root).len(), 1);
+        assert_eq!(trigger_in(&config), ";home-edited");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        private_write(&root.join("home.toml"), &snippet(";synced-again"));
+        run_profile(&config, &["switch", "work"]).unwrap();
+        let copies = edited_copies(&root);
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        let kept: Vec<String> = copies
+            .iter()
+            .map(|name| trigger_in(root.join(name)))
+            .collect();
+        assert!(kept.contains(&";synced".to_owned()), "{kept:?}");
+        assert!(kept.contains(&";synced-again".to_owned()), "{kept:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A loader's ID migration of the saved copy (an assigned profile's
+        // first load) is wayexpand's own rewrite, not an outside edit.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        run_profile(&config, &["switch", "work"]).unwrap();
+        let before = std::fs::read(root.join("work.toml")).unwrap();
+        Config::load(root.join("work.toml")).unwrap();
+        assert_ne!(std::fs::read(root.join("work.toml")).unwrap(), before);
+        run_profile(&config, &["switch", "home"]).unwrap();
+        assert!(edited_copies(&root).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // An outside edit identical to the library, and a missing
+        // checkpoint: nothing extra.
+        for case in ["identical", "missing"] {
+            let (dir, config) = two_profiles();
+            let root = dir.join("profiles");
+            if case == "identical" {
+                // After a round trip, so the library holds the snippet IDs
+                // a first load adds.
+                run_profile(&config, &["switch", "work"]).unwrap();
+                run_profile(&config, &["switch", "home"]).unwrap();
+                std::fs::copy(&config, root.join("home.toml")).unwrap();
+            } else {
+                std::fs::remove_file(root.join("home.toml")).unwrap();
+            }
+            run_profile(&config, &["switch", "work"]).unwrap();
+            assert!(edited_copies(&root).is_empty(), "{case}");
+            assert_eq!(trigger_in(root.join("home.toml")), ";home-edited", "{case}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // The copy cannot be kept: nothing is changed.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        private_write(&root.join("home.toml"), &snippet(";synced"));
+        PROFILE_FAULT.with(|fault| *fault.borrow_mut() = Some("before-edit-copy"));
+        let result = run_profile(&config, &["switch", "work"]);
+        PROFILE_FAULT.with(|fault| *fault.borrow_mut() = None);
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("could not be kept"), "{message}");
+        assert_eq!(trigger_in(root.join("home.toml")), ";synced");
+        assert_eq!(trigger_in(&config), ";home-edited");
+        assert_eq!(active_of(&root), "home");
+        assert!(edited_copies(&root).is_empty());
+        assert!(!root.join("switch-journal").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
