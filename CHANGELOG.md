@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many
+  levels of symbolic links" when `expansions.toml` is a symlink, as dotfile
+  managers make it. They now copy the file it points to.
+- Fix: an AutoKey phrase that presses keys (`user<tab>pass<enter>`) was
+  reported as imported but typed those names as text. Such phrases are now
+  left out with the reason. Phrases AutoKey pastes keep such text. The import
+  summary also counted each phrase left out twice under "need review".
 - An Espanso import that fails now names the match or the file to fix. It
   gave numbers of converted snippets ("expansions 1 and 2"), a random ID, or
   a line number without saying which file of a directory it was in.
