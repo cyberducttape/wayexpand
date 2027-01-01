@@ -22,18 +22,18 @@ fn snippet(trigger: &str) -> String {
     format!("[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n")
 }
 
-#[test]
-fn a_switch_killed_at_any_step_never_overwrites_a_profile() {
-    for point in [
-        "after-checkpoint",
-        "after-journal",
-        "activation-refused",
-        "activation-uncertain",
-        "after-primary",
-        "after-marker",
-    ] {
+/// A private home with profiles `home` (active, edited since its
+/// checkpoint) and `work`, and a runner for `wayexpand` inside it.
+struct Home {
+    home: std::path::PathBuf,
+    primary: std::path::PathBuf,
+    profiles: std::path::PathBuf,
+}
+
+impl Home {
+    fn new(label: &str) -> Self {
         let home = std::env::temp_dir().join(format!(
-            "wayexpand-profile-crash-{}-{point}-{}",
+            "wayexpand-profile-crash-{}-{label}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -50,48 +50,197 @@ fn a_switch_killed_at_any_step_never_overwrites_a_profile() {
         private_file(&profiles.join("home.toml"), &snippet(";home-old"));
         private_file(&profiles.join("work.toml"), &snippet(";work"));
         private_file(&profiles.join("active"), "home");
-        let run = |args: &[&str], crash: Option<&str>| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
-            command
-                .args(args)
-                .arg(&primary)
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", home.join("config"))
-                .env("XDG_DATA_HOME", home.join("data"))
-                .env("XDG_STATE_HOME", home.join("state"))
-                .env("XDG_RUNTIME_DIR", home.join("runtime"))
-                .env_remove("WAYEXPAND_SOCKET")
-                .env_remove("WAYEXPAND_TEST_PROFILE_CRASH");
-            if let Some(point) = crash {
-                command.env("WAYEXPAND_TEST_PROFILE_CRASH", point);
-            }
-            command.output().unwrap()
-        };
-        let crashed = run(&["profile", "switch", "work"], Some(point));
-        assert!(
-            !crashed.status.success(),
-            "{point}: the switch was not killed"
+        Self {
+            home,
+            primary,
+            profiles,
+        }
+    }
+
+    fn run(&self, args: &[&str], crash: Option<&str>) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command
+            .args(args)
+            .arg(&self.primary)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_DATA_HOME", self.home.join("data"))
+            .env("XDG_STATE_HOME", self.home.join("state"))
+            .env("XDG_RUNTIME_DIR", self.home.join("runtime"))
+            .env_remove("WAYEXPAND_SOCKET")
+            .env_remove("WAYEXPAND_TEST_PROFILE_CRASH");
+        if let Some(point) = crash {
+            command.env("WAYEXPAND_TEST_PROFILE_CRASH", point);
+        }
+        command.output().unwrap()
+    }
+
+    /// `profile switch work` killed at `point`, witnessed: it died of
+    /// SIGABRT (the crash hook), not of a parse or setup failure.
+    fn crash_switch_to_work(&self, point: &str) {
+        use std::os::unix::process::ExitStatusExt;
+        let crashed = self.run(&["profile", "switch", "work"], Some(point));
+        assert_eq!(
+            crashed.status.signal(),
+            Some(libc_sigabrt()),
+            "{point}: the switch was not killed at its crash point: {:?} {}",
+            crashed.status,
+            String::from_utf8_lossy(&crashed.stderr)
         );
-        // The next change, whatever the crash left, keeps both libraries.
-        let next = run(&["profile", "switch", "home"], None);
-        let read = |path: &Path| fs::read_to_string(path).unwrap();
+    }
+
+    /// The one trigger a library file holds.
+    fn trigger(&self, path: &Path) -> String {
+        let text = fs::read_to_string(path).unwrap();
+        let triggers: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("trigger = \""))
+            .filter_map(|rest| rest.strip_suffix('"'))
+            .collect();
+        assert_eq!(triggers.len(), 1, "{}: {text}", path.display());
+        triggers[0].to_owned()
+    }
+
+    fn active(&self) -> Option<String> {
+        wayexpand_core::read_profile_marker(&self.profiles.join("active"))
+            .unwrap()
+            .and_then(|marker| marker.profile)
+    }
+
+    fn journal_exists(&self) -> bool {
+        self.profiles.join("switch-journal").exists()
+    }
+
+    /// Leftovers of an interrupted write: temporary files in the library
+    /// or profiles directory. The crash may leave one (abort runs no
+    /// cleanup); a completed later command must not add any.
+    fn temporaries(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for directory in [self.primary.parent().unwrap(), self.profiles.as_path()] {
+            for entry in fs::read_dir(directory).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let expected = matches!(
+                    name.as_str(),
+                    "expansions.toml"
+                        | "profiles"
+                        | "active"
+                        | "switch-journal"
+                        | ".checkpoint-base"
+                ) || name.ends_with(".lock")
+                    || (name.ends_with(".toml") && !name.starts_with('.'));
+                if !expected {
+                    found.push(name);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn libc_sigabrt() -> i32 {
+    6
+}
+
+/// Every crash point is unambiguous here (the library is not edited
+/// after the crash), so the next profile change, a fresh process, must
+/// succeed: it finishes or undoes the interrupted switch, then switches
+/// back to `home`. Both libraries are kept exactly, the marker names
+/// `home`, the switch record is gone, and no temporary file is added.
+#[test]
+fn a_switch_killed_at_any_step_never_overwrites_a_profile() {
+    for point in [
+        "after-checkpoint",
+        "after-journal",
+        "activation-refused",
+        "activation-uncertain",
+        "after-primary",
+        "after-marker",
+    ] {
+        let home = Home::new(point);
+        home.crash_switch_to_work(point);
+        let left_by_crash = home.temporaries();
+        let next = home.run(&["profile", "switch", "home"], None);
         assert!(
-            read(&profiles.join("work.toml")).contains(";work"),
-            "{point}: work was overwritten: {}",
+            next.status.success(),
+            "{point}: the next switch did not settle the interrupted one: {}",
             String::from_utf8_lossy(&next.stderr)
         );
-        let home_profile = read(&profiles.join("home.toml"));
-        assert!(
-            home_profile.contains(";home-live") || home_profile.contains(";home-old"),
-            "{point}: home holds another profile's library"
+        assert_eq!(
+            home.trigger(&home.profiles.join("work.toml")),
+            ";work",
+            "{point}"
         );
-        if next.status.success() {
-            assert!(read(&primary).contains(";home-live"), "{point}");
-            let marker = wayexpand_core::read_profile_marker(&profiles.join("active"))
-                .unwrap()
-                .unwrap();
-            assert_eq!(marker.profile.as_deref(), Some("home"), "{point}");
+        assert_eq!(home.trigger(&home.primary), ";home-live", "{point}");
+        assert_eq!(
+            home.trigger(&home.profiles.join("home.toml")),
+            ";home-live",
+            "{point}: home's edits were not checkpointed"
+        );
+        assert_eq!(home.active().as_deref(), Some("home"), "{point}");
+        assert!(!home.journal_exists(), "{point}: the switch record remains");
+        let after = home.temporaries();
+        assert!(
+            after.iter().all(|name| left_by_crash.contains(name)),
+            "{point}: temporary files added: {after:?} (the crash left {left_by_crash:?})"
+        );
+        // Settling is idempotent: another command finds nothing to do.
+        let again = home.run(&["profile", "switch", "home"], None);
+        assert!(again.status.success(), "{point}");
+        assert!(
+            String::from_utf8_lossy(&again.stdout).contains("already active"),
+            "{point}"
+        );
+    }
+}
+
+/// Ambiguous: the library was replaced by the interrupted switch and then
+/// edited, so whose edits they are cannot be told. The next change must
+/// refuse, changing nothing: the switch record, the edited library and
+/// both profiles stay exactly as they were, across repeated attempts.
+#[test]
+fn an_ambiguous_interrupted_switch_keeps_every_copy() {
+    for point in ["activation-uncertain", "after-primary"] {
+        let home = Home::new(point);
+        home.crash_switch_to_work(point);
+        assert!(home.journal_exists(), "{point}");
+        private_file(&home.primary, &snippet(";edited-after-crash"));
+        let snapshot = |home: &Home| {
+            [
+                fs::read(&home.primary).unwrap(),
+                fs::read(home.profiles.join("home.toml")).unwrap(),
+                fs::read(home.profiles.join("work.toml")).unwrap(),
+                fs::read(home.profiles.join("switch-journal")).unwrap(),
+                fs::read(home.profiles.join("active")).unwrap(),
+            ]
+        };
+        let before = snapshot(&home);
+        for attempt in 0..2 {
+            let next = home.run(&["profile", "switch", "home"], None);
+            assert!(!next.status.success(), "{point} #{attempt}");
+            let stderr = String::from_utf8_lossy(&next.stderr);
+            assert!(
+                stderr.contains("has been edited since") && stderr.contains("profile recover"),
+                "{point} #{attempt}: {stderr}"
+            );
+            assert_eq!(snapshot(&home), before, "{point} #{attempt}");
         }
-        fs::remove_dir_all(&home).unwrap();
+        assert_eq!(home.trigger(&home.profiles.join("work.toml")), ";work");
+        // The user's word settles it, keeping the edited library.
+        let recover = home.run(&["profile", "recover", "work"], None);
+        assert!(
+            recover.status.success(),
+            "{point}: {}",
+            String::from_utf8_lossy(&recover.stderr)
+        );
+        assert!(!home.journal_exists(), "{point}");
+        assert_eq!(home.active().as_deref(), Some("work"), "{point}");
+        assert_eq!(home.trigger(&home.primary), ";edited-after-crash");
     }
 }
