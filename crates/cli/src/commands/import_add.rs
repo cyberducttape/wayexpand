@@ -220,8 +220,7 @@ fn smoke_test_imported(merged: &Config, imported: &[ExpansionConfig]) -> Result<
                 } else {
                     engine.process(InputEvent::Reset);
                     bail!(
-                        "import smoke test failed for expansion {}: its trigger did not produce a match",
-                        expansion.id
+                        "import smoke test failed for trigger {trigger:?}: typing it did not produce a match",
                     );
                 }
             } else if expansion.command.is_some() {

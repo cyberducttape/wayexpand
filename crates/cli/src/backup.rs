@@ -44,10 +44,18 @@ fn create_backup_with_hooks(
     // Inspect the opened file, not the path, so the size checked below
     // belongs to the same file that is copied. O_NONBLOCK keeps a FIFO from
     // blocking the open before the regular-file check can reject it.
+    // A library may be a symlink (dotfile managers): copy the file it names,
+    // as loading and saving do, and check below that it still names it.
+    let linked = fs::symlink_metadata(source)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        .then(|| fs::canonicalize(source))
+        .transpose()
+        .with_context(|| format!("resolving configuration {}", source.display()))?;
+    let file_path = linked.as_deref().unwrap_or(source);
     let mut source_file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(source)
+        .open(file_path)
         .with_context(|| format!("opening configuration {}", source.display()))?;
     let metadata = source_file
         .metadata()
@@ -85,7 +93,8 @@ fn create_backup_with_hooks(
         }
         let final_metadata = source_file.metadata()?;
         if source_changed_during_backup(&metadata, &final_metadata)
-            || !source_path_matches_open_file(source, &metadata)?
+            || !source_path_matches_open_file(file_path, &metadata)?
+            || (linked.is_some() && fs::canonicalize(source)? != file_path)
         {
             return Err(io::Error::other(
                 "configuration changed during backup; refusing to keep a possibly inconsistent copy",
@@ -252,8 +261,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_source_is_rejected_without_creating_a_backup() {
-        use std::os::unix::fs::symlink;
+    fn a_symlinked_library_is_backed_up_as_a_private_copy_of_its_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -270,9 +279,33 @@ mod tests {
         fs::write(&target, b"configuration").unwrap();
         symlink(&target, &source).unwrap();
 
-        assert!(create_backup(&source, &destination).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"configuration");
-        assert!(!destination.exists());
+        create_backup(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"configuration");
+        let copy = fs::symlink_metadata(&destination).unwrap();
+        assert!(copy.file_type().is_file());
+        assert_eq!(copy.permissions().mode() & 0o777, 0o600);
+        assert!(fs::symlink_metadata(&source).unwrap().is_symlink());
+
+        // Pointed at another file meanwhile: the copy is not kept.
+        let other = directory.join("other.toml");
+        fs::write(&other, b"other").unwrap();
+        let second = directory.join("source.toml.bak.2");
+        let error = create_backup_with_hooks(
+            &source,
+            &second,
+            || {
+                fs::remove_file(&source).unwrap();
+                symlink(&other, &source).unwrap();
+            },
+            |directory| directory.sync_all(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("changed during backup"));
+        assert!(!second.exists());
+
+        fs::remove_file(&other).unwrap();
+        assert!(create_backup(&source, &second).is_err());
+        assert!(!second.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 }
