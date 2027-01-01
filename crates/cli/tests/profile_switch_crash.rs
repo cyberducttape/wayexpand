@@ -244,3 +244,147 @@ fn an_ambiguous_interrupted_switch_keeps_every_copy() {
         assert_eq!(home.trigger(&home.primary), ";edited-after-crash");
     }
 }
+
+/// WX-1231G-03: `profile list --json` says whether a profile change would
+/// go ahead, without acting: `settles_first` for a pending record the next
+/// change finishes on its own, `recover_required` once the library was
+/// edited since, `ready` after recovery. Listing changes nothing.
+#[test]
+fn list_reports_whether_a_change_would_go_ahead() {
+    let home = Home::new("list-changes");
+    let changes = |home: &Home| {
+        let listed = home.run(&["profile", "list", "--json"], None);
+        assert!(listed.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        (
+            json["changes"].as_str().unwrap().to_owned(),
+            json["interrupted_switch"].as_bool().unwrap(),
+            json["notes"].to_string(),
+        )
+    };
+    assert_eq!(changes(&home).0, "ready");
+    home.crash_switch_to_work("after-primary");
+    let journal = fs::read(home.profiles.join("switch-journal")).unwrap();
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("settles_first", true));
+    assert!(notes.contains("finishes or undoes it"), "{notes}");
+    assert_eq!(
+        fs::read(home.profiles.join("switch-journal")).unwrap(),
+        journal
+    );
+    private_file(&home.primary, &snippet(";edited-after-crash"));
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("recover_required", true));
+    assert!(notes.contains("every profile change refuses"), "{notes}");
+    // The verdict matches what a change does.
+    assert!(!home
+        .run(&["profile", "switch", "home"], None)
+        .status
+        .success());
+    assert!(home
+        .run(&["profile", "recover", "work"], None)
+        .status
+        .success());
+    assert_eq!(changes(&home), ("ready".to_owned(), false, "[]".to_owned()));
+}
+
+/// WX-1231G-03: whatever `list` reads, a change to it while the profiles
+/// are judged makes every state `unknown`, in the text as in the JSON, and
+/// says no profile change is known to go ahead. A quiet listing keeps its
+/// states, and listing never writes.
+#[test]
+fn a_list_judged_across_a_change_is_unknown() {
+    let list = |home: &Home, json: bool, edit: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wayexpand"));
+        command.args(["profile", "list"]);
+        if json {
+            command.arg("--json");
+        }
+        command
+            .arg(&home.primary)
+            .env("HOME", &home.home)
+            .env("XDG_CONFIG_HOME", home.home.join("config"))
+            .env("XDG_DATA_HOME", home.home.join("data"))
+            .env("XDG_STATE_HOME", home.home.join("state"))
+            .env("XDG_RUNTIME_DIR", home.home.join("runtime"))
+            .env_remove("WAYEXPAND_SOCKET")
+            .env_remove("WAYEXPAND_TEST_PROFILE_LIST_EDIT");
+        if let Some(path) = edit {
+            command.env("WAYEXPAND_TEST_PROFILE_LIST_EDIT", path);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The standard library, and one elsewhere, which is served without the
+    // standard layers but still with the `snippets.d` beside it.
+    for (place, standard) in [("standard", true), ("elsewhere", false)] {
+        for source in ["library", "layer", "assignments", "marker", "profile"] {
+            for json in [true, false] {
+                let label = format!("{place}/{source}/json={json}");
+                let mut home = Home::new("list-across-change");
+                if standard {
+                    private_dir(&home.home.join("config"));
+                    let library = home.home.join("config/wayexpand");
+                    fs::rename(home.primary.parent().unwrap(), &library).unwrap();
+                    home.primary = library.join("expansions.toml");
+                    home.profiles = library.join("profiles");
+                }
+                let layers = home.primary.parent().unwrap().join("snippets.d");
+                private_dir(&layers);
+                let quiet = list(&home, json, None);
+                assert!(quiet.contains("valid"), "{label}: {quiet}");
+                assert!(!quiet.contains("unknown"), "{label}: {quiet}");
+                let edited = match source {
+                    "library" => home.primary.clone(),
+                    "layer" => layers.join("new.toml"),
+                    "assignments" => home.profiles.join("applications.toml"),
+                    "marker" => home.profiles.join("active"),
+                    _ => home.profiles.join("work.toml"),
+                };
+                let untouched: Vec<_> = [
+                    home.primary.clone(),
+                    home.profiles.join("home.toml"),
+                    home.profiles.join("work.toml"),
+                    home.profiles.join("active"),
+                ]
+                .into_iter()
+                .filter(|path| *path != edited)
+                .map(|path| (fs::read(&path).unwrap(), path))
+                .collect();
+                let output = list(&home, json, Some(&edited));
+                assert!(
+                    output.contains("changed while they were read"),
+                    "{label}: {output}"
+                );
+                if json {
+                    let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(output["changes"], "unknown", "{label}");
+                    let rows = output["profiles"].as_array().unwrap();
+                    assert_eq!(rows.len(), 2, "{label}");
+                    assert!(
+                        rows.iter().all(|row| row["state"] == "unknown"),
+                        "{label}: {output}"
+                    );
+                } else {
+                    assert_eq!(
+                        output.matches(" [unknown: ").count(),
+                        2,
+                        "{label}: {output}"
+                    );
+                    assert!(
+                        !output.contains("[valid]") && !output.contains("[invalid"),
+                        "{label}: {output}"
+                    );
+                }
+                for (bytes, path) in untouched {
+                    assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+                }
+            }
+        }
+    }
+}
