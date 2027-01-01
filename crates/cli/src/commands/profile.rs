@@ -355,6 +355,11 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             let current = Config::load_versioned(&config_path)
                 .map_err(|error| config_load_error(&config_path, error))?;
+            // WX-1231G-02: what the profile's own file holds, read before it
+            // is judged: `selected` carries the primary's installation
+            // settings and is not the file's bytes. An edit landing after
+            // this read is then kept by the next checkpoint, never missed.
+            let saved_copy = read_regular_snapshot(&target, "profile", libc::O_NOFOLLOW)?;
             let selected = match switch_candidate(
                 &config_path,
                 &current,
@@ -458,7 +463,7 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Err(profile_rollback_error(error, restored, marker, name));
             }
             fault_point("after-marker")?;
-            if let Err(error) = record_checkpoint_base(&root, name, selected.source().as_bytes()) {
+            if let Err(error) = record_checkpoint_base(&root, name, &saved_copy) {
                 eprintln!("warning: profile {name} is active, but what its saved copy holds could not be recorded, so an outside edit to it will not be recognised: {error:#}");
             }
             if let Err(error) = remove_switch_journal(&root) {
@@ -3200,6 +3205,24 @@ mod profile_tests {
         assert_ne!(std::fs::read(root.join("work.toml")).unwrap(), before);
         run_profile(&config, &["switch", "home"]).unwrap();
         assert!(edited_copies(&root).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // The library's installation settings are carried into the profile
+        // it switches to; that carried text is not the file's bytes, so it
+        // must not be recorded as what the file held.
+        let (dir, config) = two_profiles();
+        let root = dir.join("profiles");
+        let mut library = std::fs::read_to_string(&config).unwrap();
+        library.push_str("\n[settings]\nkeystroke_max_chars = 12\n");
+        private_write(&config, &library);
+        run_profile(&config, &["switch", "work"]).unwrap();
+        private_write(&config, &snippet(";work-edited"));
+        run_profile(&config, &["switch", "home"]).unwrap();
+        assert!(
+            edited_copies(&root).is_empty(),
+            "{:?}",
+            edited_copies(&root)
+        );
         std::fs::remove_dir_all(dir).unwrap();
 
         // An outside edit identical to the library, and a missing
