@@ -385,10 +385,7 @@ impl Daemon {
                 (None, outcome, None)
             }
             Err(mpsc::TryRecvError::Empty) => {
-                let remaining = pending
-                    .transaction
-                    .deadline
-                    .saturating_duration_since(Instant::now());
+                let remaining = pending.transaction.deadline.remaining(Instant::now());
                 if !remaining.is_zero() {
                     if self.watches_non_atomic_output_for_input() {
                         let wait = remaining.min(NON_ATOMIC_INPUT_POLL_INTERVAL);
@@ -2505,7 +2502,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .transaction
-            .deadline = Instant::now();
+            .deadline = output_loop::CompletionDeadline::expired();
         harness.daemon.service_pending_output().unwrap();
         assert!(harness.daemon.pending_output.is_none());
         // An insert failure is never fatal; the stalled worker is retired

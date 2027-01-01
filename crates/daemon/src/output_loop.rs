@@ -11,12 +11,12 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{info, warn};
 use wayexpand_backend_libei::{LibeiInjector, LibeiOptions};
@@ -67,6 +67,86 @@ fn completion_deadline(capabilities: &InjectorCapabilities, chars: usize) -> Dur
             Duration::from_millis((chars as u64).saturating_mul(2_000) / u64::from(rate))
         });
     OUTPUT_COMPLETION_BASE.saturating_add(paced)
+}
+
+/// Longest wait for a backend whose checkpoints show progress, however
+/// steady that progress is. Such a backend bounds its operations well below
+/// this; the cap only keeps a faulty one from holding up input for good.
+const PROGRESSING_OUTPUT_MAX: Duration = Duration::from_secs(120);
+
+/// When a backend last ran its output checkpoint.
+#[derive(Debug)]
+struct ProgressClock {
+    epoch: Instant,
+    last_ms: AtomicU64,
+}
+
+impl ProgressClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn note(&self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.epoch).as_millis();
+        self.last_ms
+            .fetch_max(elapsed.try_into().unwrap_or(u64::MAX), Ordering::AcqRel);
+    }
+
+    fn last(&self) -> Instant {
+        self.epoch + Duration::from_millis(self.last_ms.load(Ordering::Acquire))
+    }
+}
+
+/// When to give up on an operation that was not acknowledged.
+#[derive(Debug, Clone)]
+pub struct CompletionDeadline {
+    at: Instant,
+    /// For a backend whose checkpoints show progress: its clock. Each
+    /// checkpoint then moves the deadline on, up to `at`.
+    progress: Option<(Instant, Arc<ProgressClock>)>,
+}
+
+impl CompletionDeadline {
+    fn new(
+        capabilities: &InjectorCapabilities,
+        chars: usize,
+        clock: &Arc<ProgressClock>,
+        now: Instant,
+    ) -> Self {
+        if capabilities.checkpoints_show_progress {
+            Self {
+                at: now + PROGRESSING_OUTPUT_MAX,
+                progress: Some((now, Arc::clone(clock))),
+            }
+        } else {
+            Self {
+                at: now + completion_deadline(capabilities, chars),
+                progress: None,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expired() -> Self {
+        Self {
+            at: Instant::now(),
+            progress: None,
+        }
+    }
+
+    /// Time left as things stand at `now`; later progress may extend it.
+    pub fn remaining(&self, now: Instant) -> Duration {
+        let at = match &self.progress {
+            Some((submitted, clock)) => self
+                .at
+                .min(clock.last().max(*submitted) + OUTPUT_COMPLETION_BASE),
+            None => self.at,
+        };
+        at.saturating_duration_since(now)
+    }
 }
 
 /// Keystrokes `ExpansionEngine::apply` sends for `result`: the erased text
@@ -351,13 +431,14 @@ pub struct TransactionSubmitter {
     transaction_cancel: Arc<AtomicBool>,
     failure_sender: SyncSender<OutputFailure>,
     capabilities: InjectorCapabilities,
+    progress_clock: Arc<ProgressClock>,
     name: &'static str,
 }
 
 /// A transaction accepted by the worker, awaiting its outcome.
 pub struct SubmittedTransaction {
     pub outcome: Receiver<(ExpansionResult, TransactionOutcome, String)>,
-    pub deadline: std::time::Instant,
+    pub deadline: CompletionDeadline,
 }
 
 impl TransactionSubmitter {
@@ -391,7 +472,12 @@ impl TransactionSubmitter {
         }
         Ok(SubmittedTransaction {
             outcome,
-            deadline: std::time::Instant::now() + completion_deadline(&self.capabilities, chars),
+            deadline: CompletionDeadline::new(
+                &self.capabilities,
+                chars,
+                &self.progress_clock,
+                Instant::now(),
+            ),
         })
     }
 
@@ -431,6 +517,7 @@ struct AsyncInjector {
     transaction_cancel: Arc<AtomicBool>,
     failure_sender: SyncSender<OutputFailure>,
     capabilities: InjectorCapabilities,
+    progress_clock: Arc<ProgressClock>,
     paced_synthetic_output: bool,
     output_checkpoint: wayexpand_core::OutputCheckpoint,
     replace_error_may_have_applied: bool,
@@ -457,8 +544,18 @@ impl AsyncInjector {
         self.transaction_cancel.store(false, Ordering::Release);
         let (completion_sender, completion) = sync_channel(1);
         enqueue_command(&self.sender, command(completion_sender), self.name)?;
-        let deadline = completion_deadline(&self.capabilities, chars);
-        match completion.recv_timeout(deadline) {
+        let submitted = Instant::now();
+        let deadline =
+            CompletionDeadline::new(&self.capabilities, chars, &self.progress_clock, submitted);
+        let outcome = loop {
+            match completion.recv_timeout(deadline.remaining(Instant::now())) {
+                // Progress since this wait began moved the deadline on.
+                Err(RecvTimeoutError::Timeout) if !deadline.remaining(Instant::now()).is_zero() => {
+                }
+                outcome => break outcome,
+            }
+        };
+        match outcome {
             Ok(result) => result,
             Err(RecvTimeoutError::Disconnected) => Err(InjectorError {
                 backend: self.name,
@@ -472,7 +569,7 @@ impl AsyncInjector {
                 self.worker_stop.store(true, Ordering::Release);
                 let message = format!(
                     "output backend did not acknowledge the operation within {}ms",
-                    deadline.as_millis()
+                    submitted.elapsed().as_millis()
                 );
                 let _ = self.failure_sender.try_send(OutputFailure {
                     message: message.clone(),
@@ -540,7 +637,10 @@ pub(crate) fn spawn_async_injector_with_stdin_monitor(
     let checkpoint_cancel = Arc::clone(&worker_stop);
     let checkpoint_transaction_cancel = Arc::clone(&transaction_cancel);
     let checkpoint_stdin_monitor = stdin_monitor;
+    let progress_clock = Arc::new(ProgressClock::new());
+    let checkpoint_clock = Arc::clone(&progress_clock);
     let output_checkpoint = wayexpand_core::OutputCheckpoint::new(move || {
+        checkpoint_clock.note(Instant::now());
         if checkpoint_cancel.load(Ordering::Acquire)
             || checkpoint_transaction_cancel.load(Ordering::Acquire)
         {
@@ -561,6 +661,7 @@ pub(crate) fn spawn_async_injector_with_stdin_monitor(
         transaction_cancel: Arc::clone(&transaction_cancel),
         failure_sender: failure_sender.clone(),
         capabilities,
+        progress_clock: Arc::clone(&progress_clock),
         name,
     };
     let worker_state = OutputWorkerState {
@@ -695,6 +796,7 @@ pub(crate) fn spawn_async_injector_with_stdin_monitor(
         transaction_cancel,
         failure_sender,
         capabilities,
+        progress_clock,
         paced_synthetic_output,
         output_checkpoint,
         replace_error_may_have_applied,
@@ -2091,6 +2193,37 @@ mod tests {
         // A zero offset with a delimiter still moves back over the delimiter.
         result.cursor_offset = Some(0);
         assert_eq!(transaction_keystrokes(&result), 5 + 6 + 1);
+    }
+
+    /// A backend that shows progress is waited for while it does, given up
+    /// on soon after it stops, and never waited for past the cap; the length
+    /// of the text plays no part.
+    #[test]
+    fn a_progressing_backend_is_waited_for_until_it_stalls() {
+        let capabilities = InjectorCapabilities {
+            checkpoints_show_progress: true,
+            ..InjectorCapabilities::default()
+        };
+        let clock = Arc::new(ProgressClock::new());
+        let start = clock.epoch + Duration::from_secs(1_000);
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let deadline = CompletionDeadline::new(&capabilities, 100_000, &clock, start);
+        // Progress from before this operation does not count for or against.
+        assert_eq!(deadline.remaining(start), OUTPUT_COMPLETION_BASE);
+        assert!(deadline.remaining(after(5)).is_zero());
+        for second in 1..=100 {
+            clock.note(after(second));
+            assert_eq!(deadline.remaining(after(second)), OUTPUT_COMPLETION_BASE);
+        }
+        assert!(deadline.remaining(after(105)).is_zero());
+        clock.note(after(119));
+        assert_eq!(deadline.remaining(after(119)), Duration::from_secs(1));
+        assert!(deadline.remaining(after(120)).is_zero());
+        // Checkpoints of any other backend prove nothing.
+        let fixed =
+            CompletionDeadline::new(&InjectorCapabilities::default(), 10, &clock, after(119));
+        clock.note(after(123));
+        assert!(fixed.remaining(after(124)).is_zero());
     }
 
     #[test]
