@@ -37,8 +37,17 @@ use crate::{
 pub const BACKEND_NAME: &str = "xtest";
 const MAX_TEXT_CHARS: usize = 512;
 /// How long a spare keycode keeps its character after its last use before
-/// it may be given another one.
-const SPARE_REUSE_DELAY: Duration = Duration::from_millis(250);
+/// it may be given another one. X11 does not report when a client has read a
+/// key, so this is also how long a client may stall and still see the right
+/// character; 250 ms was too short for a briefly busy one.
+const SPARE_REUSE_DELAY: Duration = Duration::from_secs(1);
+/// Text whose characters would wait longer than this in all for spares is
+/// refused before anything is erased.
+const MAX_REUSE_WAIT: Duration = Duration::from_secs(60);
+/// Text being typed stops past this: spares were lost since it was accepted.
+/// The margin covers timing overhead and spares still resting from an earlier
+/// text, so accepted text is not stopped for those.
+const REUSE_WAIT_STOP: Duration = Duration::from_secs(75);
 const SPARE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Wait for the server after this many keys, so output never runs far
 /// ahead of what it has delivered.
@@ -75,6 +84,10 @@ struct Spare {
     ch: Option<char>,
     assigned_mapping: Option<[u32; 2]>,
     last_used: Option<Instant>,
+    /// Typed with since the server last confirmed the output; `last_used`
+    /// moves to that confirmation, so a slow server does not use up the
+    /// time meant for the client.
+    unconfirmed: bool,
     available: bool,
 }
 
@@ -93,6 +106,8 @@ pub struct XTestInjector {
     /// sync shows every request they made succeeded.
     submitted_units: Vec<(OutputUnit, usize)>,
     unsynced: usize,
+    /// Time the current text has waited for spares.
+    reuse_waited: Duration,
     /// Caps Lock changed after the character map was planned (seen from
     /// an XKB state event; no round trip per character).
     caps_lock_changed: bool,
@@ -138,6 +153,7 @@ impl XTestInjector {
             progress: 0,
             submitted_units: Vec::new(),
             unsynced: 0,
+            reuse_waited: Duration::ZERO,
             caps_lock_changed: false,
         })
     }
@@ -241,6 +257,12 @@ impl XTestInjector {
             .reply()
             .map_err(protocol)?;
         self.unsynced = 0;
+        let confirmed = Instant::now();
+        for spare in &mut self.spares {
+            if std::mem::take(&mut spare.unconfirmed) {
+                spare.last_used = Some(confirmed);
+            }
+        }
         let mut first_error = None;
         for (index, sequence) in self.pending_xtest.drain(..).enumerate() {
             if let Err(error) = self.conn.check_for_error(sequence) {
@@ -334,6 +356,7 @@ impl XTestInjector {
                 current_keysyms(&self.conn, self.spares[index].keycode).map_err(protocol)?;
             if mapping_is_owned(&current, expected) {
                 self.spares[index].last_used = Some(Instant::now());
+                self.spares[index].unconfirmed = true;
                 return Ok(self.spares[index].keycode);
             }
             // A layout manager or another client changed this keycode. Never
@@ -356,17 +379,29 @@ impl XTestInjector {
                     ch as u32
                 )));
             };
+            if self.spares[index].unconfirmed {
+                self.sync()?;
+            }
             if let Some(last_used) = self.spares[index].last_used {
                 let free_at = last_used + SPARE_REUSE_DELAY;
-                let now = Instant::now();
-                if free_at > now {
-                    self.sync()?;
-                    while Instant::now() < free_at {
-                        self.check_generation(generation)?;
-                        std::thread::sleep(
-                            (free_at - Instant::now()).min(SPARE_WAIT_POLL_INTERVAL),
-                        );
+                let started = Instant::now();
+                if free_at > started {
+                    // Other clients may have claimed spares since preflight.
+                    if self.reuse_waited + (free_at - started) > REUSE_WAIT_STOP {
+                        return Err(error(
+                            "too few X server keycodes are left to type the remaining text; it was stopped",
+                        ));
                     }
+                    self.sync()?;
+                    loop {
+                        let left = free_at.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        self.check_generation(generation)?;
+                        std::thread::sleep(left.min(SPARE_WAIT_POLL_INTERVAL));
+                    }
+                    self.reuse_waited += started.elapsed();
                 }
             }
 
@@ -409,6 +444,7 @@ impl XTestInjector {
             spare.ch = Some(ch);
             spare.assigned_mapping = Some(assigned);
             spare.last_used = Some(Instant::now());
+            spare.unconfirmed = true;
             return Ok(keycode);
         }
     }
@@ -463,6 +499,7 @@ impl XTestInjector {
             return Err(error("text exceeds the XTest output limit"));
         }
         let generation = self.layout().generation;
+        self.reuse_waited = Duration::ZERO;
         for ch in text.chars() {
             self.check_generation(generation)?;
             if ch.is_control() && ch != '\n' && ch != '\t' {
@@ -607,6 +644,28 @@ fn with_server_grabbed<T>(
     }
 }
 
+/// How long typing characters that need `mappings`, in order, waits for
+/// spares to become reusable, with `spares` of them.
+fn reuse_wait(mappings: &[[u32; 2]], spares: usize) -> Duration {
+    // Each spare in use: its mapping and when it was last typed, oldest
+    // first. Time passes only by waiting.
+    let mut in_use: Vec<([u32; 2], Duration)> = Vec::with_capacity(spares);
+    let mut now = Duration::ZERO;
+    for mapping in mappings {
+        if let Some(index) = in_use.iter().position(|(used, _)| used == mapping) {
+            in_use.remove(index);
+        } else if in_use.len() >= spares {
+            if in_use.is_empty() {
+                return Duration::MAX;
+            }
+            let (_, last_used) = in_use.remove(0);
+            now = now.max(last_used + SPARE_REUSE_DELAY);
+        }
+        in_use.push((*mapping, now));
+    }
+    now
+}
+
 /// Keycodes with no symbol in the server's mapping.
 fn spare_keycodes(conn: &RustConnection) -> Result<Vec<Spare>, X11Error> {
     let setup = conn.setup();
@@ -624,6 +683,7 @@ fn spare_keycodes(conn: &RustConnection) -> Result<Vec<Spare>, X11Error> {
             ch: None,
             assigned_mapping: None,
             last_used: None,
+            unconfirmed: false,
             available: true,
         })
         // Keep a few for other tools (xdotool picks the same way).
@@ -800,6 +860,9 @@ impl TextInjector for XTestInjector {
             full_unicode: !self.spares.is_empty(),
             layout_checked_text: true,
             cursor_reposition: true,
+            // Every character and every poll while waiting for a spare runs
+            // the checkpoint; MAX_REUSE_WAIT bounds the whole.
+            checkpoints_show_progress: true,
             ..Default::default()
         }
     }
@@ -823,9 +886,13 @@ impl TextInjector for XTestInjector {
         {
             return Err(error("text contains a control character"));
         }
-        let has_unsupported = text
+        let layout = self.layout();
+        let unsupported: Vec<[u32; 2]> = text
             .chars()
-            .any(|ch| !self.layout().chars.contains_key(&ch));
+            .filter(|ch| !layout.chars.contains_key(ch))
+            .map(|ch| spare_mapping(ch, layout.caps_lock).0)
+            .collect();
+        let has_unsupported = !unsupported.is_empty();
         if has_unsupported {
             self.refresh_spare_states()?;
         }
@@ -836,6 +903,12 @@ impl TextInjector for XTestInjector {
             return Err(error(
                 "text contains a character unavailable on the active layout and no unclaimed X server keycode is available",
             ));
+        }
+        let available = self.spares.iter().filter(|spare| spare.available).count();
+        if has_unsupported && reuse_wait(&unsupported, available) > MAX_REUSE_WAIT {
+            return Err(error(format!(
+                "text has too many characters unavailable on the active layout for the {available} unclaimed X server keycodes",
+            )));
         }
         Ok(())
     }
@@ -1021,6 +1094,24 @@ mod tests {
         assert_eq!(keysym_for('a'), 0x61);
         assert_eq!(keysym_for('é'), 0xe9);
         assert_eq!(keysym_for('東'), 0x0100_6771);
+    }
+
+    #[test]
+    fn reuse_waits_are_counted_per_exhausted_set_of_spares() {
+        let distinct: Vec<[u32; 2]> = (0..60).map(|index| [index, index]).collect();
+        let seconds = |mappings: &[[u32; 2]], spares| {
+            reuse_wait(mappings, spares).as_secs() / SPARE_REUSE_DELAY.as_secs()
+        };
+        assert_eq!(seconds(&distinct[..8], 8), 0);
+        assert_eq!(seconds(&distinct[..9], 8), 1);
+        assert_eq!(seconds(&distinct, 8), 7);
+        assert_eq!(seconds(&distinct, 1), 59);
+        // A character still on its spare needs no wait.
+        assert_eq!(seconds(&[distinct[0]; 60], 1), 0);
+        let alternating: Vec<_> = (0..60).map(|index| distinct[index % 8]).collect();
+        assert_eq!(seconds(&alternating, 8), 0);
+        assert_eq!(seconds(&[], 0), 0);
+        assert_eq!(reuse_wait(&distinct, 0), Duration::MAX);
     }
 
     #[test]
@@ -1277,6 +1368,54 @@ mod tests {
         injector.preflight_text(&more).unwrap();
         injector.insert(&more).unwrap();
         assert!(injector.spares.iter().all(|spare| spare.available));
+    }
+
+    /// Text that would wait too long for its spares is refused before any
+    /// output, and a text already started stops with exact progress.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_text_needing_too_many_reuse_waits_is_refused() {
+        let mut injector = xvfb_injector();
+        injector.spares.truncate(1);
+        let seconds = MAX_REUSE_WAIT.as_secs() as u32;
+        let long: String = (0..seconds + 2)
+            .map(|index| char::from_u32(0x4e00 + index).unwrap())
+            .collect();
+        let error = injector.preflight_text(&long).unwrap_err();
+        assert!(error.message.contains("too many characters"), "{error}");
+        injector
+            .preflight_text(&long.chars().take(seconds as usize).collect::<String>())
+            .unwrap();
+        // Repeats need no wait, however many.
+        injector.preflight_text(&"漢".repeat(200)).unwrap();
+        // The budget is spent, as after losing spares partway.
+        injector.insert(&unsupported(1)).unwrap();
+        injector.reset_output_progress();
+        injector.reuse_waited = REUSE_WAIT_STOP;
+        let generation = injector.layout().generation;
+        let (mapping, _) = spare_mapping('字', false);
+        let error = injector.spare_for('字', mapping, generation).unwrap_err();
+        assert!(error.message.contains("too few"), "{error}");
+    }
+
+    /// The reuse delay counts from the server's confirmation of the key.
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_the_reuse_delay_starts_once_the_server_has_the_key() {
+        let mut injector = xvfb_injector();
+        let generation = injector.layout().generation;
+        let (mapping, _) = spare_mapping('漢', false);
+        injector.spare_for('漢', mapping, generation).unwrap();
+        let assigned = injector.spares[0].last_used.unwrap();
+        assert!(injector.spares[0].unconfirmed);
+        std::thread::sleep(Duration::from_millis(50));
+        injector.sync().unwrap();
+        assert!(!injector.spares[0].unconfirmed);
+        let confirmed = injector.spares[0].last_used.unwrap();
+        assert!(confirmed >= assigned + Duration::from_millis(50));
+        // Later confirmations leave it alone.
+        injector.sync().unwrap();
+        assert_eq!(injector.spares[0].last_used, Some(confirmed));
     }
 
     #[test]

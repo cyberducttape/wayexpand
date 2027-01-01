@@ -181,6 +181,7 @@ pub fn injector_capabilities() -> InjectorCapabilities {
         layout_checked_text: false,
         cursor_reposition: false,
         key_passthrough: true,
+        checkpoints_show_progress: false,
     }
 }
 

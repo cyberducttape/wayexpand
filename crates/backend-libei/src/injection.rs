@@ -49,6 +49,7 @@ impl LibeiSession {
             layout_checked_text: matches!(self.mode, TextMode::Keysym(_)),
             cursor_reposition: true,
             key_passthrough: true,
+            checkpoints_show_progress: false,
         }
     }
 
