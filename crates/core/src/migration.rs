@@ -263,6 +263,17 @@ pub enum MigrationError {
     /// cause chain quotes snippet text.
     #[error("imported configuration is invalid: {}", .0.safe_summary())]
     Invalid(ConfigError),
+    /// [`Self::Invalid`] about particular matches, named by their triggers:
+    /// the expansion numbers of a converted library mean nothing in the
+    /// Espanso files it came from.
+    #[error("cannot import {matches}: {reason}")]
+    InvalidMatch { matches: String, reason: String },
+    /// What went wrong in one file of a directory import.
+    #[error("{error} in {path}")]
+    InFile {
+        path: String,
+        error: Box<MigrationError>,
+    },
     #[error("strict Espanso import rejected {trigger}: {details}")]
     StrictRejected { trigger: String, details: String },
 }
@@ -617,7 +628,7 @@ fn import_espanso_file_with_limit(
         if validation == Validation::DropInvalidMatches {
             validate_dropping_invalid_matches(&mut config, &mut report)?;
         } else {
-            config.validate()?;
+            validate_import(&config)?;
         }
     }
     let skipped = report.unsupported;
@@ -710,7 +721,15 @@ fn import_espanso_directory(
     for file in files {
         let remaining = MAX_CONFIG_BYTES.saturating_sub(bytes_consumed);
         let (imported, bytes_read) =
-            import_espanso_file_with_limit(&file, mode, remaining, Validation::Deferred)?;
+            import_espanso_file_with_limit(&file, mode, remaining, Validation::Deferred).map_err(
+                |error| match error {
+                    MigrationError::Parse(_) => MigrationError::InFile {
+                        path: file.display().to_string(),
+                        error: Box::new(error),
+                    },
+                    named => named,
+                },
+            )?;
         bytes_consumed = bytes_consumed.saturating_add(bytes_read);
         combined.report.fully_migrated += imported.report.fully_migrated;
         combined.report.migrated_with_warnings += imported.report.migrated_with_warnings;
@@ -735,9 +754,52 @@ fn import_espanso_directory(
         }
     }
     remove_unresolved_nested_matches(&mut combined.config, &mut combined.report);
-    combined.config.validate()?;
+    validate_import(&combined.config)?;
     combined.skipped = combined.report.unsupported;
     Ok(combined)
+}
+
+/// Validate converted matches, naming those an error is about.
+fn validate_import(config: &Config) -> Result<(), MigrationError> {
+    /// Enough of a trigger to find it, however long it is.
+    fn quoted(config: &Config, index: usize) -> Option<String> {
+        const SHOWN: usize = 40;
+        let trigger = &config.expansion.get(index)?.trigger;
+        let short: String = trigger.chars().take(SHOWN).collect();
+        let more = if trigger.chars().count() > SHOWN {
+            "..."
+        } else {
+            ""
+        };
+        Some(format!("the match with trigger {short:?}{more}"))
+    }
+    let Err(error) = config.validate() else {
+        return Ok(());
+    };
+    if let ConfigError::DuplicateTrigger { first, second, .. } = &error {
+        if let (Some(one), Some(other)) = (quoted(config, *first), quoted(config, *second)) {
+            return Err(MigrationError::InvalidMatch {
+                matches: format!("{one} and {other}"),
+                reason: "both define the same trigger (`propagate_case` also defines \
+                         capitalized forms); remove or rename one"
+                    .into(),
+            });
+        }
+    }
+    if let Some((index, matches)) = error
+        .expansion_index()
+        .and_then(|index| Some((index, quoted(config, index)?)))
+    {
+        let summary = error.safe_summary();
+        let reason = summary
+            .strip_prefix(&format!("expansion {index} "))
+            .unwrap_or(&summary);
+        return Err(MigrationError::InvalidMatch {
+            matches,
+            reason: reason.to_owned(),
+        });
+    }
+    Err(error.into())
 }
 
 /// Most removals one import makes before the remaining error is returned.
@@ -1104,7 +1166,7 @@ mod tests {
 
         assert!(matches!(
             import_espanso_with_mode(&path, EspansoImportMode::Strict),
-            Err(MigrationError::Invalid(_))
+            Err(MigrationError::InvalidMatch { .. })
         ));
         let imported = import_espanso_package_file(&path).unwrap();
         fs::remove_file(path).unwrap();
@@ -1684,5 +1746,53 @@ matches:
         ));
         fs::remove_dir_all(root).unwrap();
         fs::remove_file(outside).unwrap();
+    }
+
+    /// An import that fails says which match, and in a directory which file
+    /// could not be parsed, instead of numbering converted snippets.
+    #[test]
+    fn a_failed_import_names_the_match_or_file() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-espanso-named-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("base.yml");
+        let long = "x".repeat(400);
+        for (matches, expected) in [
+            (
+                "  - trigger: ':p'\n    replace: SECRET\n    propagate_case: true\n  - trigger: ':P'\n    replace: SECRET\n".to_owned(),
+                vec!["\":p\"", "\":P\"", "same trigger"],
+            ),
+            (
+                format!("  - trigger: ':{long}'\n    replace: SECRET\n"),
+                vec!["xxx\"...", "trigger is too long (401"],
+            ),
+            (
+                "  - trigger: ''\n    replace: SECRET\n".to_owned(),
+                vec!["empty trigger"],
+            ),
+        ] {
+            fs::write(&file, format!("matches:\n{matches}")).unwrap();
+            for source in [&file, &root] {
+                let message = import_espanso(source).unwrap_err().to_string();
+                for part in &expected {
+                    assert!(message.contains(part), "{message}");
+                }
+                assert!(!message.contains("SECRET"), "{message}");
+                assert!(!message.contains("expansion 0"), "{message}");
+                assert!(message.len() < 300, "{message}");
+            }
+        }
+        fs::write(root.join("broken.yml"), "matches:\n  - trigger: [\n").unwrap();
+        fs::write(&file, "matches: []\n").unwrap();
+        let message = import_espanso(&root).unwrap_err().to_string();
+        assert!(message.contains("broken.yml"), "{message}");
+        assert!(message.contains("line"), "{message}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -16,7 +16,7 @@ mod next_step;
 pub(crate) use next_step::{Action as NextAction, Problem};
 mod pack;
 mod profile;
-pub(crate) use profile::ProfileOutput;
+pub(crate) use profile::{ProfileChanges, ProfileOutput};
 pub(crate) mod route_fit;
 mod runtime_events;
 mod saving;

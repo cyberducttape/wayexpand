@@ -1978,6 +1978,7 @@ impl TextInjector for InputMethodSource {
             layout_checked_text: false,
             cursor_reposition: false,
             key_passthrough: false,
+            checkpoints_show_progress: false,
         }
     }
 

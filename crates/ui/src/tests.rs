@@ -547,3 +547,40 @@ fn a_pause_is_applied_only_when_its_background_request_succeeds() {
     assert!(app.paused);
     assert!(app.pause_request.is_none());
 }
+
+/// Read as keys, the first pasted line was saved and the rest ran as
+/// commands, so a pasted `dd` deleted a snippet.
+#[test]
+fn pasted_lines_go_into_the_prompt_and_never_run_as_commands() {
+    let (mut app, path) = test_app();
+    app.paste("one\rdd\r");
+    assert_eq!(app.config.expansion.len(), 2);
+    assert!(app.prompt.is_none() && app.confirm_delete.is_none());
+
+    update(&mut app, key(KeyCode::Char('e'))).unwrap();
+    app.paste(" a\r\ndd\u{1b}\rb");
+    assert_eq!(app.input, "first a\ndd\nb");
+    update(&mut app, key(KeyCode::Enter)).unwrap();
+    assert_eq!(app.config.expansion[0].replacement, "first a\ndd\nb");
+
+    update(&mut app, key(KeyCode::Char('D'))).unwrap();
+    app.paste("two\rwords");
+    assert_eq!(app.input, "two words");
+    update(&mut app, key(KeyCode::Esc)).unwrap();
+
+    update(&mut app, key(KeyCode::Char('/'))).unwrap();
+    app.paste(":two");
+    assert_eq!(app.query, ":two");
+    assert_eq!(Config::load(&path).unwrap().expansion.len(), 2);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn the_line_break_an_editor_adds_is_not_saved() {
+    let edit = |original, edited: &str| without_editor_newline(original, edited.to_owned());
+    assert_eq!(edit("old", "new\n"), "new");
+    assert_eq!(edit("old", "new\r\n"), "new");
+    assert_eq!(edit("old", "new"), "new");
+    assert_eq!(edit("old", "new\n\n"), "new\n");
+    assert_eq!(edit("old\n", "new\n"), "new\n");
+}

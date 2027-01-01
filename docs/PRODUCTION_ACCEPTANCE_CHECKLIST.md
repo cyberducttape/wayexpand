@@ -254,3 +254,50 @@ input from a physical keyboard.
 | Recover from an unavailable runtime | Unit | `missing_extension_and_unavailable_runtime_are_reported_independently`, `daemon_schema_gate_marks_stale_and_missing_runtime_contracts_unavailable`; the GUI reports `background_runtime_unavailable` | An end-to-end test that recovery restores expansion |
 | x11rb 0.14.0 backend regression tests | End-to-end | `crates/backend-x11` builds against x11rb 0.14.0; CI's `x11-e2e` runs the shared scenarios against it on every change | A real X server session |
 | Core concurrency tests | Integration | The concurrent stress lane runs each package's tests three times with eight threads; the `Text file busy` failure is fixed in #367 | |
+
+### Profiles, forms and pause (WX-1231G)
+
+| Scenario | Coverage | Evidence | Missing |
+|---|---|---|---|
+| An outside edit to the active profile's saved copy (a sync tool, a second editor) | Integration | `an_outside_edit_to_the_active_checkpoint_is_kept`: the edit is kept as `<profile>-edited-<time>` before the checkpoint replaces it (#550) | A real sync tool |
+| A switch killed at each step | Integration (the real binary, aborted) | `a_switch_killed_at_any_step_never_overwrites_a_profile`, `an_ambiguous_interrupted_switch_keeps_every_copy` (#550) | Power loss on a real disk |
+| A failing commit primitive during a switch | Integration (core's real commit, one primitive failing) | `a_switch_whose_commit_fails_is_told_apart_and_settled`: exchange failure, rollback after an outside edit, failed rollback, failed directory sync (#552) | A real disk returning EIO or ENOSPC |
+| Profile actions offered only when they would go ahead | Integration and unit | `list_reports_whether_a_change_would_go_ahead`, `a_list_judged_across_a_change_is_unknown`, GUI `a_list_that_blocks_changes_disables_them`, `a_list_that_fails_withdraws_profile_changes` (#551) | A GUI session |
+| Every form outcome raises the completion notifier and leaves no form open | Integration (a real helper process, core only) | `every_form_outcome_wakes_the_host_and_resets` (#553) | |
+| A form without a result inserts nothing, and the next one is delivered once | Integration (the real completion pump on a private bus) | `a_form_without_a_result_emits_nothing_and_the_next_one_is_delivered` (#553) | A real form dialog with a real IBus context; another completion parked behind an open form, which only `a_completion_during_an_open_form_is_parked_not_polled` covers, with the form simulated |
+| Pause and resume while a form is open | Unit | `a_pause_and_resume_while_a_form_is_open_revokes_it`, `a_revoked_form_never_sends_its_broker_action`, `a_routing_pause_during_a_form_excursion_keeps_the_form` | A real desktop session |
+
+#### User-run desktop check
+
+The headless jobs cannot stand in for a desktop. To check these scenarios
+on your own desktop, without changing anything installed, note your
+distribution, desktop and version, then:
+
+1. `wayexpand version`, `wayexpand status` and `wayexpand ibus` (on GNOME
+   or KDE with IBus): record the route they report.
+2. Profiles, in a new scratch directory with harmless sample snippets, so
+   your own library and profiles are not touched. In one terminal:
+
+   ```sh
+   check=$(mktemp -d)    # private to you; its name is new
+   printf '[[expansion]]\ntrigger = ";check"\nreplacement = "ok"\n' > "$check/expansions.toml"
+   chmod 600 "$check/expansions.toml"
+   wayexpand profile create test-a "$check/expansions.toml"
+   echo '# edited by hand' >> "$check/profiles/test-a.toml"
+   wayexpand profile create test-b "$check/expansions.toml"
+   wayexpand profile list "$check/expansions.toml"
+   ```
+
+   Expected: the second `create` prints a `note:` that the edited version was
+   kept as profile `test-a-edited-<time>`, and the list shows it. Then remove
+   the directory: `echo "$check"` should print the new directory under `/tmp`;
+   if it does, run `rm -r -- "$check"`.
+3. Forms: type a snippet with `{{field:...}}` in a text editor. While the
+   form is open, run `wayexpand pause` and then `wayexpand resume`, then
+   submit the form. Expected: nothing is inserted. Type the trigger again
+   and submit: the text is inserted once, in the editor. If anything goes
+   wrong in between, run `wayexpand resume`; `wayexpand status` then shows
+   whether expansion is still paused.
+4. Attach `wayexpand support-bundle` output with the
+   result of each step: passed, failed, or not tested. It is redacted, but
+   read it before you share it.

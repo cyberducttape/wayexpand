@@ -262,9 +262,15 @@ fn run_git(
         // (The fetched tree is checked first and can hold only plain
         // snippet files, so it cannot bring a `.gitattributes` filter.)
         command
-            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_COUNT", "3")
             .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-            .env("GIT_CONFIG_VALUE_0", "/dev/null");
+            .env("GIT_CONFIG_VALUE_0", "/dev/null")
+            // The listing of outgoing files is parsed for a safety decision:
+            // no signature text in it, and the first commit's files too.
+            .env("GIT_CONFIG_KEY_1", "log.showSignature")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .env("GIT_CONFIG_KEY_2", "log.showRoot")
+            .env("GIT_CONFIG_VALUE_2", "true");
     }
     if no_lazy_fetch {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -1321,7 +1327,13 @@ fn sync_with_layer_check(
                  unchanged. Run the sync again"
             );
         }
-        report.pulled = true;
+        // Only commits this library did not already have were pulled.
+        report.pulled = !git(
+            &directory,
+            &["merge-base", "--is-ancestor", &fetched_revision, &before],
+        )?
+        .status
+        .success();
         restrict_library_permissions(&directory, primary);
     }
     verify_outgoing_paths(
@@ -2012,6 +2024,9 @@ mod tests {
 
         assert!(report.pulled && report.pushed);
         assert!(directory.join("snippets.d/team.toml").is_file());
+        // Nothing new on the remote: nothing was pulled.
+        let report = sync(&config_path).expect("an up-to-date library syncs");
+        assert!(!report.committed && !report.pulled, "{report:?}");
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
     }
@@ -2158,6 +2173,57 @@ mod tests {
         assert_no_staging_left(&directory);
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    /// The user's own Git settings must not change what the safety checks
+    /// read. `log.showSignature` mixes signature text into the listing of
+    /// outgoing files, which then refused every push of signed commits;
+    /// `log.showRoot=false` leaves out the first commit's files, so a first
+    /// push could publish a file outside the library.
+    #[test]
+    fn git_log_settings_do_not_change_what_is_checked_before_a_push() {
+        let (directory, _) = prepare_repository();
+        let key = directory.join(".git").join("signing-key");
+        let generated = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        let signing = generated.is_ok_and(|status| status.success());
+        std::fs::write(directory.join("private.txt"), "not a snippet").unwrap();
+        git_ok(&directory, &["add", "-f", "private.txt"]).unwrap();
+        git_ok(&directory, &["commit", "--quiet", "-m", "private"]).unwrap();
+        git_ok(&directory, &["rm", "--quiet", "private.txt"]).unwrap();
+        git_ok(&directory, &["add", "-f", "expansions.toml"]).unwrap();
+        if signing {
+            for (name, value) in [
+                ("gpg.format", "ssh"),
+                ("user.signingKey", key.to_str().unwrap()),
+                ("commit.gpgSign", "true"),
+                ("log.showSignature", "true"),
+            ] {
+                git_ok(&directory, &["config", name, value]).unwrap();
+            }
+        }
+        git_ok(&directory, &["commit", "--quiet", "-m", "library"]).unwrap();
+        git_ok(&directory, &["config", "log.showRoot", "false"]).unwrap();
+
+        // The signed commit touches `private.txt` too, so leave it out of
+        // this range by checking a further, library-only commit.
+        let base = git_ok(&directory, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(
+            directory.join("expansions.toml"),
+            "[[expansion]]\ntrigger = \";test\"\nreplacement = \"two\"\n",
+        )
+        .unwrap();
+        git_ok(&directory, &["commit", "--quiet", "-am", "more"]).unwrap();
+        verify_outgoing_paths(&directory, Some(&base), "expansions.toml").unwrap();
+
+        // Only the first commit's tree: its file must be seen.
+        let root = git_ok(&directory, &["rev-list", "--max-parents=0", "HEAD"]).unwrap();
+        git_ok(&directory, &["checkout", "--quiet", &root]).unwrap();
+        let error = verify_outgoing_paths(&directory, None, "expansions.toml").unwrap_err();
+        assert!(error.to_string().contains("private.txt"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

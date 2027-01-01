@@ -112,6 +112,10 @@ struct PhraseMetadata {
     #[serde(rename = "matchCase")]
     match_case: bool,
     modes: Option<Vec<u8>>,
+    /// How AutoKey inserts the phrase. Only `kb`, its default, presses the
+    /// keys that tokens such as `<enter>` name; pasting keeps them as text.
+    #[serde(rename = "sendMode")]
+    send_mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -461,6 +465,19 @@ fn convert_phrase(
             );
         }
     }
+    if metadata
+        .send_mode
+        .as_deref()
+        .is_none_or(|mode| mode == "kb")
+        && contains_autokey_key(&phrase)
+    {
+        return unsupported(
+            entry,
+            "phrase presses keys (such as <tab> or <enter>), which a text snippet cannot do",
+            mode,
+            report,
+        );
+    }
     let mut abbreviations = abbreviation.abbreviations.iter();
     let trigger = abbreviations
         .next()
@@ -495,6 +512,59 @@ fn convert_phrase(
     }))
 }
 
+/// Whether typing the phrase in AutoKey presses a key named by a token, for
+/// example `<enter>` or `<ctrl>+v`.
+fn contains_autokey_key(phrase: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "left",
+        "right",
+        "up",
+        "down",
+        "backspace",
+        "tab",
+        "enter",
+        "return",
+        "scroll_lock",
+        "print_screen",
+        "pause",
+        "menu",
+        "escape",
+        "esc",
+        "insert",
+        "delete",
+        "home",
+        "end",
+        "page_up",
+        "page_down",
+        "pgup",
+        "pgdn",
+        "ctrl",
+        "alt",
+        "alt_gr",
+        "shift",
+        "super",
+        "hyper",
+        "meta",
+        "capslock",
+        "numlock",
+    ];
+    phrase.split('<').skip(1).any(|rest| {
+        let Some((name, _)) = rest.split_once('>') else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        let numbered = |prefix: &str| {
+            name.strip_prefix(prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        };
+        KEYS.contains(&name.as_str())
+            || name.starts_with("np_")
+            || numbered("f")
+            || numbered("code")
+    })
+}
+
 fn contains_autokey_macro(phrase: &str, name: &str) -> bool {
     phrase
         .match_indices(&format!("<{name}"))
@@ -524,7 +594,6 @@ fn unsupported(
         remediation: "Review this entry and convert its unsupported AutoKey behavior manually."
             .into(),
     });
-    report.needs_review += 1;
     Ok(None)
 }
 
@@ -1030,6 +1099,40 @@ mod tests {
             assert_eq!(imported.report.unsupported, 1);
             assert!(imported.report.warnings[0].reason.contains(reason));
         }
+    }
+
+    /// Key tokens were imported as literal text, so a phrase that pressed
+    /// Tab and Enter typed `<tab>` and `<enter>` instead.
+    #[test]
+    fn phrases_that_press_keys_are_left_out_unless_autokey_pastes_them() {
+        let directory = TestDirectory::new();
+        directory.phrase("login.txt", "user<tab>pass<Enter>", &metadata(&[";login"]));
+        directory.phrase("keypad.txt", "1<np_add>2 <f5>", &metadata(&[";keypad"]));
+        directory.phrase(
+            "html.txt",
+            "<b>a</b> <form> <f> <code>x</code> 1 < 2 > 0",
+            &metadata(&[";html"]),
+        );
+        let pasted = metadata(&[";pasted"]).replacen('{', "{\"sendMode\":\"<ctrl>+v\",", 1);
+        directory.phrase("pasted.txt", "press <enter>", &pasted);
+
+        let imported = import_autokey(&directory.0, AutoKeyImportMode::Permissive).unwrap();
+        let mut triggers: Vec<_> = imported
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| expansion.trigger.as_str())
+            .collect();
+        triggers.sort_unstable();
+        assert_eq!(triggers, [";html", ";pasted"]);
+        assert_eq!(imported.report.skipped, 2);
+        assert_eq!(imported.report.needs_review, 2);
+        assert!(imported
+            .report
+            .warnings
+            .iter()
+            .all(|warning| warning.reason.contains("presses keys")));
+        assert!(import_autokey(&directory.0, AutoKeyImportMode::Strict).is_err());
     }
 
     #[test]

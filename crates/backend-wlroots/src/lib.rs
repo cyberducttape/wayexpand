@@ -600,6 +600,7 @@ impl TextInjector for WlrootsInjector {
             layout_checked_text: false,
             cursor_reposition: true,
             key_passthrough: false,
+            checkpoints_show_progress: false,
         }
     }
 

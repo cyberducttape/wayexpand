@@ -279,6 +279,7 @@ trap e2e_session_exit EXIT
 trap 'exit 1' INT TERM
 
 run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused unicode-spare-keys-survive-restarts \
+    unicode-spare-keys-outlast-a-stalled-client unicode-long-snippet-completes \
     x11-clipboard-variable x11-clipboard-incremental-transfer x11-clipboard-empty-fails-closed \
     x11-clipboard-refused-fails-closed x11-clipboard-silent-owner-fails-closed \
     x11-clipboard-stalled-transfer-fails-closed x11-clipboard-owner-exit-fails-closed \

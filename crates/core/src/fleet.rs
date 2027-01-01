@@ -329,7 +329,10 @@ fn setting_fields_from_source(source: &str) -> BTreeSet<String> {
 fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<String> {
     let defaults = crate::Settings::default();
     let mut fields = BTreeSet::new();
-    macro_rules! changed { ($($field:ident),+ $(,)?) => {$({
+    macro_rules! changed { ($($field:ident),+ $(,)?) => {
+        // Names every setting, so a new one left out here does not compile.
+        let crate::Settings { $($field: _),+ } = settings;
+        $({
         if settings.$field != defaults.$field { fields.insert(stringify!($field).to_owned()); }
     })+}; }
     changed!(
@@ -349,6 +352,9 @@ fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<Stri
         raw_capture_apps,
         raw_capture_fallback_enabled,
         terminal_paste,
+        terminal_paste_allow_clipboard_loss,
+        terminal_paste_allow_multiline_typing,
+        terminal_paste_selection,
         refusal_notifications,
         ibus_terminal_preedit,
         ibus_preedit_without_surrounding,
@@ -791,6 +797,28 @@ impl FleetConfig {
                 Self::failed_discovery_signature(
                     &error.to_string(),
                     policy,
+                    fallback.paths,
+                    fallback.truncated,
+                )
+            }
+        }
+    }
+
+    /// Metadata signature of the `snippets.d` beside a library in
+    /// `directory`, which [`Self::validate_library`] reads for any library,
+    /// whether or not the standard layers are served with it.
+    pub fn adjacent_source_signature(directory: impl AsRef<Path>) -> u64 {
+        let layer = directory.as_ref().join("snippets.d");
+        match discover_layer_files(&layer, false, &mut DiscoveryBudget::default()) {
+            Ok(mut paths) => {
+                paths.push(layer);
+                Self::source_metadata_signature(paths)
+            }
+            Err(error) => {
+                let fallback = best_effort_failure_paths([layer]);
+                Self::failed_discovery_signature(
+                    &error.to_string(),
+                    &OrganizationPolicy::default(),
                     fallback.paths,
                     fallback.truncated,
                 )
@@ -1865,6 +1893,25 @@ mod tests {
             merged.effective_settings_sources["ibus_preedit_without_surrounding"].layer,
             "base"
         );
+    }
+
+    /// These were left out of the list of changed settings, so a base
+    /// configuration without its source text lost them.
+    #[test]
+    fn base_terminal_paste_settings_survive_standard_fleet_resolution() {
+        let base = Config::parse(
+            "[settings]\nterminal_paste_allow_clipboard_loss = true\n\
+             terminal_paste_allow_multiline_typing = true\n",
+        )
+        .unwrap();
+        let fleet = ConfigMerger::new().merge().unwrap();
+        let settings =
+            FleetConfig::apply_base_and_policy(fleet, base, &OrganizationPolicy::default())
+                .unwrap()
+                .config
+                .settings;
+        assert!(settings.terminal_paste_allow_clipboard_loss);
+        assert!(settings.terminal_paste_allow_multiline_typing);
     }
 
     #[test]

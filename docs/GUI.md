@@ -73,6 +73,7 @@ Controls:
   `Delete` edit at the caret, and `Ctrl-U` clears the text
 - `m` toggles immediate and Unicode-aware word-boundary matching
 - `E` opens the selected replacement in `$VISUAL` or `$EDITOR` for multiline editing
+  (the line break most editors end a file with is not saved)
 - `d` then `d` again deletes the selected snippet (Esc cancels)
 - `u` undoes the last saved change
 - `Space` toggles the selected snippet and saves atomically

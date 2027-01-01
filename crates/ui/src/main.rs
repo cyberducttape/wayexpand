@@ -165,6 +165,36 @@ impl App {
         self.cursor += 1;
     }
 
+    /// Text the terminal pasted. It only ever goes into an open input:
+    /// read as keys, a pasted line break would submit the prompt and the
+    /// rest would run as commands (`dd` deletes a snippet).
+    fn paste(&mut self, text: &str) {
+        // Terminals send a pasted line break as a carriage return.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let multiline = matches!(
+            self.prompt,
+            Some(Prompt::EditReplacement { .. } | Prompt::NewReplacement { .. })
+        );
+        let text = text.chars().filter_map(|character| match character {
+            '\n' if !multiline => Some(' '),
+            '\n' | '\t' => Some(character),
+            _ => (!character.is_control()).then_some(character),
+        });
+        if self.prompt.is_some() {
+            for character in text {
+                self.insert_at_cursor(character);
+            }
+        } else if self.searching {
+            self.query.extend(text);
+            self.selected = 0;
+        } else {
+            self.say(
+                Tone::Warning,
+                "Pasted text was ignored; press n or e first to paste into a snippet".into(),
+            );
+        }
+    }
+
     fn delete_before_cursor(&mut self) {
         if self.cursor == 0 {
             return;
@@ -776,7 +806,12 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter(stdout: &mut io::Stdout) -> Result<Self> {
         terminal::enable_raw_mode().context("enabling terminal input mode")?;
-        execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
+        execute!(
+            stdout,
+            terminal::EnterAlternateScreen,
+            cursor::Hide,
+            event::EnableBracketedPaste
+        )?;
         Ok(Self)
     }
 }
@@ -785,7 +820,12 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Best-effort: if these fail (e.g. stdout already gone), there is
         // nothing further to do, and this must not panic-while-panicking.
-        let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            event::DisableBracketedPaste,
+            cursor::Show,
+            terminal::LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -844,6 +884,11 @@ fn run(stdout: &mut io::Stdout, app: &mut App) -> Result<()> {
         }
         let key = match event::read()? {
             Event::Key(key) => key,
+            Event::Paste(text) => {
+                app.paste(&text);
+                needs_draw = true;
+                continue;
+            }
             Event::Resize(..) => {
                 // Rows past a shrunken frame would otherwise keep old text.
                 execute!(stdout, terminal::Clear(ClearType::All))?;
@@ -1005,7 +1050,12 @@ fn edit_with_external_editor(stdout: &mut io::Stdout, app: &mut App) -> Result<(
     };
     let temp = external_edit_directory(std::env::var_os("XDG_RUNTIME_DIR"))
         .join(format!("wayexpand-edit-{}.tmp", std::process::id()));
-    execute!(stdout, cursor::Show, terminal::LeaveAlternateScreen)?;
+    execute!(
+        stdout,
+        event::DisableBracketedPaste,
+        cursor::Show,
+        terminal::LeaveAlternateScreen
+    )?;
     terminal::disable_raw_mode()?;
     let edit_result = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -1055,6 +1105,8 @@ fn edit_with_external_editor(stdout: &mut io::Stdout, app: &mut App) -> Result<(
             anyhow::bail!("replacement exceeds 1 MiB");
         }
         let replacement = String::from_utf8(contents).context("editor file is not UTF-8")?;
+        let replacement =
+            without_editor_newline(&app.config.expansion[index].replacement, replacement);
         let previous = app.config.clone();
         let mut candidate = app.config.clone();
         candidate.expansion[index].replacement = replacement;
@@ -1073,13 +1125,31 @@ fn edit_with_external_editor(stdout: &mut io::Stdout, app: &mut App) -> Result<(
         Ok(())
     })();
     let _ = std::fs::remove_file(&temp);
-    let restore_result = execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)
-        .and_then(|_| terminal::enable_raw_mode());
+    let restore_result = execute!(
+        stdout,
+        terminal::EnterAlternateScreen,
+        cursor::Hide,
+        event::EnableBracketedPaste
+    )
+    .and_then(|_| terminal::enable_raw_mode());
     restore_result?;
     if let Err(error) = edit_result {
         app.say(Tone::Error, format!("External edit failed: {error}"));
     }
     Ok(())
+}
+
+/// `edited` without the line break most editors (vi, nano) end a file with,
+/// unless the replacement already ended with one. Kept, it would make the
+/// snippet press Enter after its text. A blank last line is kept.
+fn without_editor_newline(original: &str, mut edited: String) -> String {
+    if !original.ends_with('\n') && edited.ends_with('\n') {
+        edited.pop();
+        if edited.ends_with('\r') {
+            edited.pop();
+        }
+    }
+    edited
 }
 
 /// Where the replacement is handed to `$VISUAL`/`$EDITOR`. The per-user
