@@ -798,6 +798,28 @@ impl FleetConfig {
         }
     }
 
+    /// Metadata signature of the `snippets.d` beside a library in
+    /// `directory`, which [`Self::validate_library`] reads for any library,
+    /// whether or not the standard layers are served with it.
+    pub fn adjacent_source_signature(directory: impl AsRef<Path>) -> u64 {
+        let layer = directory.as_ref().join("snippets.d");
+        match discover_layer_files(&layer, false, &mut DiscoveryBudget::default()) {
+            Ok(mut paths) => {
+                paths.push(layer);
+                Self::source_metadata_signature(paths)
+            }
+            Err(error) => {
+                let fallback = best_effort_failure_paths([layer]);
+                Self::failed_discovery_signature(
+                    &error.to_string(),
+                    &OrganizationPolicy::default(),
+                    fallback.paths,
+                    fallback.truncated,
+                )
+            }
+        }
+    }
+
     fn failed_discovery_signature(
         error: &str,
         policy: &OrganizationPolicy,
