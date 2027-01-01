@@ -6741,6 +6741,69 @@ fn a_forms_result_is_ready_only_after_it_arrives() {
     assert!(!engine.form_result_ready(), "drained");
 }
 
+/// WX-1231G-10 stress: forms opened one after another on one engine,
+/// each submitted, cancelled or answered with malformed output. Every
+/// outcome must wake the host (no lost wakeup: a context parked behind the
+/// form relies on it), be marked ready before it is drained, and leave the
+/// engine with no form open and nothing ready, so the next form opens and
+/// nothing stays parked.
+#[test]
+fn every_form_outcome_wakes_the_host_and_resets() {
+    let directory = crate::short_temp_dir().join(format!(
+        "wayexpand-form-stress-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mode = directory.join("mode");
+    let _helper = FakeFormHelper::new(
+        "stress",
+        &format!(
+            r#"sleep 0.02; case "$(cat '{}')" in
+submit) printf '{{"field:name":"Ada","field:id":"OPS-7","choice:Open|Resolved":"Open"}}' ;;
+cancel) exit 1 ;;
+*) printf 'not json' ;;
+esac"#,
+            mode.display()
+        ),
+    );
+    let mut engine = ExpansionEngine::new(Config::parse(FORM_CONFIG).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakeups);
+    engine.set_completion_notifier(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    for cycle in 0..30 {
+        let outcome = ["submit", "cancel", "malformed"][cycle % 3];
+        std::fs::write(&mode, outcome).unwrap();
+        let before = wakeups.load(Ordering::SeqCst);
+        queue_form(&mut engine);
+        assert!(engine.is_form_open(), "{cycle}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wakeups.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < deadline, "{cycle} {outcome}: no wakeup");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            engine.form_result_ready(),
+            "{cycle} {outcome}: woken before ready"
+        );
+        let results = engine.drain_completed_commands();
+        assert_eq!(
+            results.len(),
+            usize::from(outcome == "submit"),
+            "{cycle} {outcome}"
+        );
+        assert!(!engine.is_form_open(), "{cycle} {outcome}: form left open");
+        assert!(
+            !engine.form_result_ready(),
+            "{cycle} {outcome}: ready left set"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn a_cancelled_form_leaves_the_trigger_alone() {
     let _helper = FakeFormHelper::new("cancel", "exit 1");
