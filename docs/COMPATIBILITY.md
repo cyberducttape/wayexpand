@@ -573,7 +573,7 @@ Diagnostic output suitable for health checks and monitoring systems.
     },
     "app_filter": {
       "status": "kwin_or_gnome_extension",
-      "detail": "Focused-window tracking is provided by the KWin bridge on KDE Plasma and by the WayExpand GNOME Shell extension on runtime-gated GNOME Shell 46, 48, 50, and 51; filtered snippets fail closed when tracking is unavailable."
+      "detail": "Focused-window tracking is provided by the KWin bridge on KDE Plasma, by the WayExpand GNOME Shell extension, which is runtime-gated on GNOME Shell 46, 48, 50, and 51, and by compositor trackers on Sway, Hyprland, niri, labwc, Wayfire and X11; filtered snippets fail closed when tracking is unavailable, and always on COSMIC."
     }
   },
   "capture_readiness": {
@@ -636,7 +636,7 @@ Diagnostic output suitable for health checks and monitoring systems.
 - `config_watcher` (object): `state` (the daemon's `config_watcher` status value: `active`, `partial`, `polling`, `starting`, or `unknown`), `degraded` (true while `partial` or `polling`), and `detail`. Informational: it never makes doctor unhealthy, since edits still apply through the integrity poll and `wayexpand reload`. Additive.
 - `ibus` (object): `installed` (bool, IBus' live registry lists the engine), `status`, and `route`, which has the same shape as `wayexpand ibus status --json` (below). Additive.
 - `capture_readiness` (object): Non-invasive source/output readiness after organization-policy filtering across IBus, libei, wlroots, input-method-v2, and optional evdev. `state` is one of `available-to-try`, `authorization-required`, `permission-required`, `not-probed`, or `unavailable`; `permission-required` means inaccessible input event nodes may need an explicit active-seat permission change, not that a keyboard was confirmed. Raw capture remains opt-in and never receives permissions automatically. `end_to_end_verified` remains false until a compositor/client certification harness supplies evidence. `keyboard_access` reports raw `/dev/input` keyboard access on the selected seat: `available`, `partial` (some keyboards are readable but another confirmed keyboard is not, so typing on it never expands), `partial_unverified` (some keyboards are readable and another inaccessible input device could not be identified; it may be a keyboard that never expands), `permission_required`, `detection_incomplete`, or `none`. `raw_capture_route_selected` (boolean) is true when the running daemon captures through evdev or, with no daemon running, when `wayexpand-evdev.service` is enabled; human doctor output prints the partial-access warning only then, because IBus and input-method routes do not read `/dev/input`.
-- `feature_support` (object): Product-wide integration limits, separate from backend probes. `ime_preedit.status` is `unsupported`; `app_filter.status` is `kwin_or_gnome_extension` (KWin on KDE Plasma, the WayExpand GNOME Shell extension on runtime-gated GNOME Shell 46, 48, 50, and 51; it was `kwin_only` before GNOME support). These are implementation-scope statements, not compositor certification.
+- `feature_support` (object): Product-wide integration limits, separate from backend probes. `ime_preedit.status` is `unsupported`; `app_filter.status` is `kwin_or_gnome_extension` (KWin on KDE Plasma, the WayExpand GNOME Shell extension on runtime-gated GNOME Shell 46, 48, 50, and 51; it was `kwin_only` before GNOME support; the value was kept when the Sway, Hyprland, niri, labwc, Wayfire and X11 trackers were added, which `detail` names). These are implementation-scope statements, not compositor certification.
 - `capabilities` (array): Backend feature contracts, including explicit `limitations` that consumers must display rather than infer away.
 
 The graphical diagnostics view uses the same IBus installation probe as the
@@ -1578,7 +1578,7 @@ Breaking changes **must**:
 1. **At-risk period:** Users of version N.x will have until version (N+1).0 to migrate
 2. **Migration path:** 
    - Release notes include step-by-step migration instructions
-   - Automated migration tool provided if applicable (e.g., `wayexpand migrate-config <old> <new>`)
+   - An automated migration tool is provided if applicable
    - Old format continues to load if possible (with deprecation warning)
 3. **Testing:** Test suite includes regression tests for old config format (like `config::tests::pre_category_config_without_new_fields_still_parses`)
 

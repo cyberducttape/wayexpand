@@ -29,7 +29,7 @@ for the guarantees that backend and cross-thread changes must preserve.
 ### I need to manage WayExpand on servers/multiple machines
 → Read [FOR_SYSADMINS.md](FOR_SYSADMINS.md)
 - Deployment models
-- 30+ adaptable sysadmin snippet templates
+- Adaptable sysadmin snippet templates
 - Fleet management at scale
 - Health checks and monitoring
 
@@ -71,12 +71,6 @@ Then see [SECURITY.md](../SECURITY.md)
 - Vulnerability reporting
 - Detailed daemon, config, evdev, command, and socket model
 
-### I want to handle sensitive data safely in snippets
-→ See [SECRET_MANAGEMENT.md](SECRET_MANAGEMENT.md)
-- Security best practices
-- Pattern recommendations
-- Integration with secret stores
-
 ### I want to understand what's supported on my desktop
 → Check [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md)
 - Feature status per desktop
@@ -101,6 +95,8 @@ Then see [SECURITY.md](../SECURITY.md)
 |----------|----------|---------|
 | [GETTING_STARTED.md](GETTING_STARTED.md) | New users | Install and create first snippet |
 | [MIGRATION_FROM_ESPANSO.md](MIGRATION_FROM_ESPANSO.md) | Espanso users | Switch to WayExpand |
+| [MIGRATION_FROM_AUTOKEY.md](MIGRATION_FROM_AUTOKEY.md) | AutoKey users | Import static phrases |
+| [README.de.md](../README.de.md) | German speakers | Project overview and quick start in German |
 | [UPGRADING.md](UPGRADING.md) | Existing users | Upgrade to new versions |
 
 ### Operations & Troubleshooting
@@ -111,7 +107,7 @@ Then see [SECURITY.md](../SECURITY.md)
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Users with issues | Fix common problems |
 | [PERFORMANCE_TUNING.md](PERFORMANCE_TUNING.md) | Large-library users | Matcher limits and tuning |
 | [BENCHMARKS.md](BENCHMARKS.md) | Large-library users and contributors | Measured matcher, memory, and injection latency, with reproduction commands |
-| [FOR_SYSADMINS.md](FOR_SYSADMINS.md) | System admins | Deployment, monitoring, 30+ examples |
+| [FOR_SYSADMINS.md](FOR_SYSADMINS.md) | System admins | Deployment, monitoring, snippet examples |
 | [HTTP503_WALKTHROUGH.md](HTTP503_WALKTHROUGH.md) | System admins | First-run HTTP 503 triage, target review, and command generation |
 | [ACTION_BROKER_ARCHITECTURE.md](ACTION_BROKER_ARCHITECTURE.md) | SREs and security architects | Named-action policy, service lifecycle, audit sink, and same-UID trust boundary |
 
@@ -134,7 +130,7 @@ Then see [SECURITY.md](../SECURITY.md)
 | [FLEET_CONFIG.md](FLEET_CONFIG.md) | Enterprise teams | Multi-layer configuration |
 | [ORGANIZATION_POLICY.md](ORGANIZATION_POLICY.md) | Enterprise teams | Policy enforcement and compliance |
 | [SECRET_MANAGEMENT.md](SECRET_MANAGEMENT.md) | Enterprise teams | Handling sensitive data |
-| [ACTION_BROKER_ARCHITECTURE.md](ACTION_BROKER_ARCHITECTURE.md) | Developers/security architects | Integrated named-action routing; operator-configured service and audit model |
+| [SENSITIVE_DATA_LIFECYCLE.md](SENSITIVE_DATA_LIFECYCLE.md) | Security reviewers | Where sensitive text lives in memory and how long it is kept |
 | [ANSIBLE_INTEGRATION.md](ANSIBLE_INTEGRATION.md) | DevOps/SRE | Ansible playbooks |
 | [SNIPPET_REPOSITORIES.md](SNIPPET_REPOSITORIES.md) | DevOps/SRE | Checking snippet repositories in CI and pre-commit |
 | [PUPPET_INTEGRATION.md](PUPPET_INTEGRATION.md) | DevOps/SRE | Puppet modules |
@@ -144,6 +140,7 @@ Then see [SECURITY.md](../SECURITY.md)
 | Document | Audience | Purpose |
 |----------|----------|---------|
 | [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) | All users | What's tested vs experimental |
+| [GNOME_APPLICATION_COMPATIBILITY.md](GNOME_APPLICATION_COMPATIBILITY.md) | GNOME users and QA | Per-application physical-session results on GNOME |
 | [BACKENDS.md](BACKENDS.md) | Advanced users | Backend architecture |
 | [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md) | Advanced users | Password field protection details |
 | [CAPTURE_BACKEND_TRADEOFFS.md](CAPTURE_BACKEND_TRADEOFFS.md) | Administrators | Security and compatibility trade-offs by capture route |
@@ -159,6 +156,9 @@ Then see [SECURITY.md](../SECURITY.md)
 | Document | Audience | Purpose |
 |----------|----------|---------|
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Contributors | Building, testing, contributing |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Pull request checklist and project layout |
+| [SUBSYSTEM_CONTRACTS.md](SUBSYSTEM_CONTRACTS.md) | Contributors | Guarantees that backend and cross-thread changes must keep |
+| [STATE_MACHINE_INVARIANTS.md](STATE_MACHINE_INVARIANTS.md) | Contributors | State-machine rules and the tests that enforce them |
 | [PACKAGING.md](PACKAGING.md) | Package maintainers | Building for distros |
 | [RELEASING.md](RELEASING.md) | Maintainers | Release process |
 | [REPOSITORY_GOVERNANCE.md](REPOSITORY_GOVERNANCE.md) | Repository administrators | Main-branch rules and release-check enforcement |
@@ -166,6 +166,9 @@ Then see [SECURITY.md](../SECURITY.md)
 | [PRODUCTION_ACCEPTANCE_CHECKLIST.md](PRODUCTION_ACCEPTANCE_CHECKLIST.md) | Release/SRE teams | Evidence gates for production deployment |
 | [LIBRARY_SYNC.md](LIBRARY_SYNC.md) | All users | Optional Git sync of the snippet library |
 | [TEMPLATES.md](TEMPLATES.md) | All users | Template variables and their trust levels |
+| [ARTIFACT_VALIDATION.md](ARTIFACT_VALIDATION.md) | Advanced users | What `wayexpand new --validate` checks before writing a file |
+| [SAFE_WORKFLOWS.md](SAFE_WORKFLOWS.md) | Advanced users | Explicit insert, reviewed file generation, and broker actions |
+| [TERMINAL_CONTEXT.md](TERMINAL_CONTEXT.md) | Terminal users | Opt-in shell, SSH, Git, Kubernetes, and container context |
 | [FUZZING.md](FUZZING.md) | Contributors/QA | Fuzz targets for untrusted input |
 
 ### Current Technical and Release References
@@ -199,7 +202,7 @@ Release history is in [CHANGELOG.md](../CHANGELOG.md).
 - [COMPATIBILITY.md](COMPATIBILITY.md) — guarantees
 
 #### System Administrators
-- [FOR_SYSADMINS.md](FOR_SYSADMINS.md) — all sysadmin needs (30+ snippets)
+- [FOR_SYSADMINS.md](FOR_SYSADMINS.md) — deployment, monitoring and snippet examples
 - [TERMINAL_CONTEXT.md](TERMINAL_CONTEXT.md) — opt-in shell, SSH, Git, Kubernetes, and container context reporting
 - [FLEET_CONFIG.md](FLEET_CONFIG.md) — multi-machine setup
 - [ORGANIZATION_POLICY.md](ORGANIZATION_POLICY.md) — policy enforcement
@@ -267,7 +270,7 @@ Release history is in [CHANGELOG.md](../CHANGELOG.md).
 
 ### "How do I create effective snippets?"
 1. [GETTING_STARTED.md](GETTING_STARTED.md) — basic format
-2. [FOR_SYSADMINS.md](FOR_SYSADMINS.md) — 30+ examples
+2. [FOR_SYSADMINS.md](FOR_SYSADMINS.md) — adaptable examples
 3. [COMPATIBILITY.md](COMPATIBILITY.md) — available features
 
 ### "How do I deploy to my team?"
@@ -336,8 +339,6 @@ Release history is in [CHANGELOG.md](../CHANGELOG.md).
 - **Security:** See [THREAT_MODEL.md](../THREAT_MODEL.md) for the concise
   security boundary and [SECURITY.md](../SECURITY.md) for vulnerability reporting
 - **Changelog:** [CHANGELOG.md](../CHANGELOG.md)
-
----
 
 ---
 

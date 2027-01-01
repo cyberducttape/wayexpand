@@ -127,7 +127,7 @@ replacement works in a particular application. Check the
 [support matrix](SUPPORT_MATRIX.md) for evidence about your compositor and
 route.
 
-### 1. Check the session
+### Check the session
 
 ```sh
 wayexpand doctor
@@ -168,15 +168,14 @@ specific route's focus tracker and fail closed when app identity is missing,
 stale, or unbound to the active input context. The GNOME Shell extension
 provides authenticated focus updates to subscribing WayExpand services; the
 IBus service binds those updates to its active input context. That integration
-is implemented but has not passed real-session certification. KWin provides a
-separate tracker for supported daemon routes. Sway and Hyprland have
-experimental IPC window trackers; river does not currently provide window
-tracking. These trackers report the activated toplevel and are not proof of
-the actual keyboard destination. See the
-[support matrix](SUPPORT_MATRIX.md) before relying on app-scoped workflows.
-The GNOME focus binding is enabled only for the GNOME IBus route; IBus on other
-desktops does not currently receive application identity and therefore
-suppresses app-filtered snippets.
+is implemented but has not passed real-session certification. KWin, Sway,
+Hyprland, niri, labwc, Wayfire and X11 have their own trackers, which the
+daemon and the IBus service both use. COSMIC's tracker cannot tell which window
+owns the keyboard, so WayExpand withholds application identity there; river and
+Mir have no tracker. App-filtered snippets never expand on those three. A
+tracker reports the active window, which is not proof of the actual keyboard
+destination. See the [support matrix](SUPPORT_MATRIX.md) before relying on
+app-scoped workflows.
 
 ### Check insertion compatibility in isolation
 
@@ -268,7 +267,7 @@ If no automatic route is available, the first-run guide offers Quick Picker in
 copy-only mode. It does not enable raw keyboard capture or attempt insertion;
 choose a snippet, switch back to the target application, and paste it yourself.
 
-### 5. Add an app-filtered snippet (optional)
+### Add an app-filtered snippet (optional)
 
 Add this in the TUI/GUI or to the TOML file:
 
@@ -502,7 +501,7 @@ sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
 startup. Setup only offers the XTest route after it can reach the X server,
 verify XTEST/XKEYBOARD and the complete active XKB symbol map, and find the
-EWMH active-window property. `{clipboard}` reads the X11 `CLIPBOARD`
+EWMH active-window property. `{{clipboard}}` reads the X11 `CLIPBOARD`
 selection.
 Neither route has been tested on a physical X11 desktop yet.
 
@@ -608,34 +607,42 @@ replacement = """def my_function(x):
     return x * 2"""
 ```
 
-See [COMPATIBILITY.md](COMPATIBILITY.md) for the configuration format, and [FOR_SYSADMINS.md](FOR_SYSADMINS.md) for 30+ real-world variable examples.
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the configuration format, and [FOR_SYSADMINS.md](FOR_SYSADMINS.md) for adaptable administration examples.
 
 ---
 
 ## Troubleshooting
 
 **Snippets aren't expanding?**
-1. Run `wayexpand doctor` to check backend status
-2. Verify the daemon is running: `systemctl --user status wayexpand-input-method.service`
-3. Check logs: `journalctl --user -u wayexpand-input-method.service -n 20`
+1. Run `wayexpand why` for the most likely cause and one next step, or
+   `wayexpand why ';sig'` to check that trigger too
+2. Run `wayexpand doctor` for the full report
+3. Run `wayexpand service status` to see which WayExpand service is active,
+   then read its log: `journalctl --user -u <unit> -n 20`
 4. Run the matcher check, then complete **Desktop Integration Test** in a
    disposable text field. Treat the route as working only in the application
    where you confirmed the exact result; see the support matrix for what has
    and has not been certified.
 
 **Password field protection not working?**
-- This requires input-method-v2 backend (shows in `wayexpand doctor`)
+- It needs the IBus or input-method-v2 route, and an application that reports
+  its password fields; `wayexpand doctor` says which route is active
 - evdev capture (`--source=evdev`) has no password detection
 - input-method-v2 suppresses matching until it receives a content-purpose
   update and treats unknown purposes as sensitive; compositor support remains
   uncertified until validated in the certification matrix
 
 **Keys are lost (Escape, arrows, F-keys)?**
-- This is input-method-v2's limitation on some compositors
-- Use evdev as fallback only after explicitly accepting its sensitive-field limitation: `wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields ~/.config/wayexpand/expansions.toml`
-- Remember: evdev has no password protection. Its installer uses active-seat
-  ACLs by default; choose `--access=input-group` only when the broader legacy
-  grant is acceptable.
+- On input-method-v2, WayExpand passes keys it does not handle on to the
+  application, through libei or, where the compositor offers no EIS server,
+  through its own virtual keyboard. This is uncertified, so please report a
+  lost key with the output of `wayexpand doctor`.
+- On KDE Plasma, GNOME and X11, the IBus route is the recommended one:
+  `wayexpand setup --backend ibus`
+- evdev capture leaves your keys alone but sees everything you type, including
+  passwords. Choose it only after reading
+  [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md):
+  `wayexpand setup --backend evdev`
 
 **See Also:**
 - [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) - What's verified vs. experimental
