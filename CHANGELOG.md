@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: pasting several lines into the terminal editor (`wayexpand-ui`) saved
+  the first line and ran the rest as commands, so a pasted `dd` deleted a
+  snippet. Pasted text now only ever goes into the open input.
+- Fix: editing a snippet with `E` in the terminal editor saved the line break
+  that vi and nano end a file with, so the snippet pressed Enter after its
+  text. That line break is now removed unless the snippet already had one.
+- Fix: in the snippet form, Enter inserted the snippet even while picking from
+  an open choice list or calendar (with the old value) or with Cancel focused.
+  Enter now picks or cancels there, and Escape closes an open list first.
 - Fix: `wayexpand sync` said "pulled remote changes" (`"pulled": true` with
   `--json`) even when the remote had nothing new.
 - Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many

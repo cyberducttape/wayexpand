@@ -4258,6 +4258,80 @@ fn the_snippet_form_renders_every_field_kind_and_submits_with_enter() {
     assert_eq!(values["choice:Open|Resolved"], "Open");
 }
 
+/// Enter submitted the form whatever had the focus, so picking a choice with
+/// the keyboard inserted the old one, and Enter on Cancel inserted too.
+#[test]
+fn enter_in_the_form_picks_an_open_choice_and_cancels_on_cancel() {
+    let press = |key| egui::RawInput {
+        events: [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let start = || {
+        let spec: crate::form::FormSpec = serde_json::from_str(
+            r#"{"title":":tk","fields":[{"key":"c","label":"Choice",
+                "kind":{"choice":{"options":["Open","Resolved"]}}}]}"#,
+        )
+        .unwrap();
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut app = crate::form::FormApp::new(
+            spec,
+            Palette::for_pack(ColorPack::Default, false),
+            std::sync::Arc::clone(&outcome),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        // The first layout pass is not focusable yet.
+        for _ in 0..2 {
+            let _ = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+        }
+        (app, outcome, ctx)
+    };
+
+    // Tab to the choice, open it, move to the second option, pick it.
+    let (mut app, outcome, ctx) = start();
+    for key in [
+        egui::Key::Tab,
+        egui::Key::Space,
+        egui::Key::Tab,
+        egui::Key::Tab,
+        egui::Key::Tab,
+    ] {
+        let _ = run_gui_test_frame(&ctx, press(key), |ui| app.render(ui));
+        let _ = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+    }
+    assert!(egui::Popup::is_any_open(&ctx));
+    let _ = run_gui_test_frame(&ctx, press(egui::Key::Enter), |ui| app.render(ui));
+    assert!(
+        outcome.lock().unwrap().is_none(),
+        "picking is not submitting"
+    );
+    let _ = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+    assert!(!egui::Popup::is_any_open(&ctx));
+    let _ = run_gui_test_frame(&ctx, press(egui::Key::Enter), |ui| app.render(ui));
+    assert_eq!(outcome.lock().unwrap().as_ref().unwrap()["c"], "Resolved");
+
+    // Choice, Insert, Cancel: Enter on Cancel closes without values.
+    let (mut app, outcome, ctx) = start();
+    for _ in 0..3 {
+        let _ = run_gui_test_frame(&ctx, press(egui::Key::Tab), |ui| app.render(ui));
+        let _ = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| app.render(ui));
+    }
+    let output = run_gui_test_frame(&ctx, press(egui::Key::Enter), |ui| app.render(ui));
+    assert!(outcome.lock().unwrap().is_none());
+    assert!(output
+        .viewport_output
+        .values()
+        .any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
+}
+
 #[test]
 fn duplicating_a_snippet_with_aliases_saves_a_copy_without_them() {
     let path = std::env::temp_dir().join(format!(
