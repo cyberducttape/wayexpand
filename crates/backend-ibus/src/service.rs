@@ -3850,6 +3850,111 @@ replacement = "signature"
         );
     }
 
+    /// WX-1231G-10, through the real completion pump and bus: a form that is
+    /// cancelled, killed or answers with malformed output inserts and
+    /// deletes nothing, and does not keep the next form on that context from
+    /// being delivered, exactly once.
+    #[cfg(unix)]
+    #[test]
+    fn a_form_without_a_result_emits_nothing_and_the_next_one_is_delivered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Helper {
+            previous: Option<std::ffi::OsString>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var("WAYEXPAND_FORM_HELPER", value),
+                    None => std::env::remove_var("WAYEXPAND_FORM_HELPER"),
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let _env_lock = crate::FORM_HELPER_ENV_LOCK.lock().unwrap();
+        let root = wayexpand_core::short_temp_dir().join(format!(
+            "wayexpand-ibus-form-outcomes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _restore = Helper {
+            previous: std::env::var_os("WAYEXPAND_FORM_HELPER"),
+            root: root.clone(),
+        };
+        let helper = root.join("form-helper");
+        let mode = root.join("mode");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ncase \"$(cat '{}')\" in\nsubmit) printf '%s' '{{\"field:hostname\":\"node-a\"}}' ;;\ncancel) exit 1 ;;\nkilled) kill -9 $$ ;;\n*) printf 'not json' ;;\nesac\n",
+                mode.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("WAYEXPAND_FORM_HELPER", &helper);
+
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = 'tracked-focus'\n\n[[expansion]]\ntrigger = ':incident'\nreplacement = 'Incident {{field:hostname}}'\n",
+        );
+        for outcome in [
+            "cancel",
+            "submit",
+            "malformed",
+            "submit",
+            "killed",
+            "submit",
+        ] {
+            std::fs::write(&mode, outcome).unwrap();
+            harness.focus_text_field();
+            let mut before = String::new();
+            for character in ":incident".chars() {
+                harness.key(character, &before);
+                before.push(character);
+            }
+            // The form window takes the focus and gives it back.
+            harness.call("FocusOut", &());
+            harness.focus_text_field();
+            let cursor = before.chars().count() as u32;
+            harness.call(
+                "SetSurroundingText",
+                &(Value::from(ibus_text_value(&before)), cursor, cursor),
+            );
+            let mut commits = if outcome == "submit" {
+                harness.commits_through("Incident node-a", Duration::from_secs(10))
+            } else {
+                Vec::new()
+            };
+            // Anything after it would be a second delivery.
+            commits.extend(harness.commits(Duration::from_millis(400)));
+            commits.retain(|text| text.starts_with("Incident"));
+            if outcome == "submit" {
+                assert_eq!(commits, ["Incident node-a"]);
+                assert_eq!(
+                    harness.deletions.recv_timeout(Duration::from_millis(100)),
+                    Ok(cursor)
+                );
+            } else {
+                assert!(commits.is_empty(), "{outcome}: {commits:?}");
+            }
+            assert!(harness.deletions.try_recv().is_err(), "{outcome}");
+            assert!(
+                !harness.instances.lock().unwrap()[&harness.engine]
+                    .adapter
+                    .lock()
+                    .unwrap()
+                    .engine()
+                    .is_form_open(),
+                "{outcome}: form left open"
+            );
+        }
+    }
+
     #[test]
     fn broker_result_reaches_the_ibus_client_through_the_completion_pump() {
         let mut broker =

@@ -6742,26 +6742,39 @@ fn a_forms_result_is_ready_only_after_it_arrives() {
 }
 
 /// WX-1231G-10 stress: forms opened one after another on one engine,
-/// each submitted, cancelled or answered with malformed output. Every
+/// each submitted, cancelled, killed or answered with no or malformed
+/// output. Every
 /// outcome must wake the host (no lost wakeup: a context parked behind the
 /// form relies on it), be marked ready before it is drained, and leave the
 /// engine with no form open and nothing ready, so the next form opens and
 /// nothing stays parked.
 #[test]
 fn every_form_outcome_wakes_the_host_and_resets() {
-    let directory = crate::short_temp_dir().join(format!(
+    // Removed even when an assertion fails.
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Directory(crate::short_temp_dir().join(format!(
         "wayexpand-form-stress-{}-{}",
         std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    let mode = directory.join("mode");
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let mode = directory.0.join("mode");
     let _helper = FakeFormHelper::new(
         "stress",
         &format!(
             r#"sleep 0.02; case "$(cat '{}')" in
 submit) printf '{{"field:name":"Ada","field:id":"OPS-7","choice:Open|Resolved":"Open"}}' ;;
 cancel) exit 1 ;;
+killed) kill -9 $$ ;;
+empty) ;;
 *) printf 'not json' ;;
 esac"#,
             mode.display()
@@ -6775,7 +6788,7 @@ esac"#,
         counter.fetch_add(1, Ordering::SeqCst);
     })));
     for cycle in 0..30 {
-        let outcome = ["submit", "cancel", "malformed"][cycle % 3];
+        let outcome = ["submit", "cancel", "malformed", "killed", "empty"][cycle % 5];
         std::fs::write(&mode, outcome).unwrap();
         let before = wakeups.load(Ordering::SeqCst);
         queue_form(&mut engine);
@@ -6801,7 +6814,6 @@ esac"#,
             "{cycle} {outcome}: ready left set"
         );
     }
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
