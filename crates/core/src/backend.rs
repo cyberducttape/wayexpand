@@ -806,6 +806,12 @@ pub struct InjectorCapabilities {
     pub cursor_reposition: bool,
     /// The backend can preserve unsupported physical key press/release events.
     pub key_passthrough: bool,
+    /// While an operation makes progress the backend runs its output
+    /// checkpoint at least once a second, and it bounds the operation's whole
+    /// length itself. A caller can then wait for as long as there is progress
+    /// and give up soon after it stops, instead of guessing from the text how
+    /// long typing may take.
+    pub checkpoints_show_progress: bool,
 }
 
 impl InjectorCapabilities {

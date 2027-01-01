@@ -736,7 +736,8 @@ are typed through up to eight spare keycodes, which WayExpand remaps for
 further characters one second after their last use. Text with more than eight
 different such characters therefore pauses for up to a second each time the
 spares run out, and an application that stalls for longer than that can
-receive a later character in place of an earlier one. Before each remap it
+receive a later character in place of an earlier one. Text that would pause
+for more than a minute in all is refused before anything is erased. Before each remap it
 checks, with the X server briefly grabbed, that the keycode is still empty or
 still holds WayExpand's own mapping, so no other client can change it between
 the check and the change; it remembers the original mapping and restores it
