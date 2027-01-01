@@ -1,4 +1,28 @@
 use super::*;
+
+/// `status` without a service says so and names the next step, and does not
+/// call WayExpand stopped while an IBus engine expands on its own.
+#[test]
+fn a_missing_service_is_reported_with_the_next_step() {
+    use crate::commands::daemon::not_running_message;
+    use crate::services::{ServiceInventory, UnitState, UserService};
+    let installed = ServiceInventory::from_states(vec![(
+        UserService::InputMethod,
+        UnitState {
+            installed: true,
+            ..UnitState::default()
+        },
+    )]);
+    let message = not_running_message("no such file", false, &installed);
+    assert!(
+        message.contains("is not running (no such file)"),
+        "{message}"
+    );
+    assert!(message.contains("run `wayexpand setup`"), "{message}");
+    let message = not_running_message("no such file", true, &installed);
+    assert!(message.contains("wayexpand ibus status"), "{message}");
+    assert!(!message.contains("wayexpand setup"), "{message}");
+}
 use crate::doctor::backends::{
     automatic_selection_is_ready, capture_path_available, capture_readiness, display_session_flags,
 };

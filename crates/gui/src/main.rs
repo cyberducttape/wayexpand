@@ -634,6 +634,8 @@ struct GuiApp {
     profile_notice: Option<String>,
     /// Interrupted-switch advice reported by the last profile list.
     profile_recovery: Option<String>,
+    /// Whether the last `profile list` allows profile changes.
+    profile_changes: app::ProfileChanges,
     profile_receiver:
         Option<mpsc::Receiver<(ProfileOperation, Result<app::ProfileOutput, String>)>>,
     pack_dialog_open: bool,
@@ -1268,6 +1270,7 @@ impl GuiApp {
             profile_error: None,
             profile_notice: None,
             profile_recovery: None,
+            profile_changes: app::ProfileChanges::default(),
             profile_receiver: None,
             pack_dialog_open: false,
             pack_candidate_path: String::new(),
