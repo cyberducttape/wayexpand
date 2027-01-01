@@ -117,6 +117,9 @@ pub(crate) struct SyncReport {
     /// The local branch gained commits while this sync ran. They were not
     /// validated and not pushed; the next sync takes them.
     pub(crate) newer_local_commits: bool,
+    /// The branch's upstream was recorded in the Git configuration. Only a
+    /// convenience for using Git by hand; a failure does not undo the push.
+    pub(crate) upstream_recorded: bool,
     pub(crate) remote: Option<String>,
 }
 
@@ -156,7 +159,10 @@ fn git_command(directory: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         // `git replace` changes what listings show, not what is pushed.
-        .env("GIT_NO_REPLACE_OBJECTS", "1");
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        // So do grafts (`.git/info/grafts`). Any path that cannot exist turns
+        // them off, without the deprecation notice an empty file would print.
+        .env("GIT_GRAFT_FILE", "/dev/null/none");
     command
 }
 
@@ -216,6 +222,7 @@ fn git_with_config(
         isolated_config,
         limits,
         no_lazy_fetch,
+        &[],
         &mut |chunk| {
             stdout.extend_from_slice(chunk);
             if stdout.len() > MAX_GIT_OUTPUT_BYTES {
@@ -234,6 +241,7 @@ fn git_with_config(
 /// Run git, handing its stdout to `on_stdout` as it arrives (so a listing
 /// can be checked without holding all of it) and optionally feeding it
 /// `stdin`. stderr is diagnostic only and is capped and returned.
+#[allow(clippy::too_many_arguments)]
 fn run_git(
     directory: &Path,
     args: &[&str],
@@ -241,6 +249,7 @@ fn run_git(
     isolated_config: bool,
     limits: Option<GitResourceLimits>,
     no_lazy_fetch: bool,
+    extra_config: &[(String, String)],
     on_stdout: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut command = git_command(directory, args);
@@ -261,21 +270,7 @@ fn run_git(
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
     } else {
-        // The user's own library keeps their identity, credentials and
-        // remotes, but sync's automatic commits, fetches and rebases run no
-        // hooks: a global `core.hooksPath` must not act on them unasked.
-        // (The fetched tree is checked first and can hold only plain
-        // snippet files, so it cannot bring a `.gitattributes` filter.)
-        command
-            .env("GIT_CONFIG_COUNT", "3")
-            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-            .env("GIT_CONFIG_VALUE_0", "/dev/null")
-            // The listing of outgoing files is parsed for a safety decision:
-            // no signature text in it, and the first commit's files too.
-            .env("GIT_CONFIG_KEY_1", "log.showSignature")
-            .env("GIT_CONFIG_VALUE_1", "false")
-            .env("GIT_CONFIG_KEY_2", "log.showRoot")
-            .env("GIT_CONFIG_VALUE_2", "true");
+        configure_library_git(&mut command, extra_config);
     }
     if no_lazy_fetch {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -352,6 +347,34 @@ fn run_git(
         let _ = supervisor.reap();
     }
     result
+}
+
+/// The user's own library keeps their identity, credentials and remotes, but
+/// sync's automatic commits, fetches and rebases run no hooks: a global
+/// `core.hooksPath` must not act on them unasked. (The fetched tree is checked
+/// first and can hold only plain snippet files, so it cannot bring a
+/// `.gitattributes` filter.) `extra` is passed the same way, through the
+/// environment: a remote's address can hold a password, which the argument
+/// list would show to every user of the machine.
+fn configure_library_git(command: &mut Command, extra: &[(String, String)]) {
+    let fixed = [
+        ("core.hooksPath", "/dev/null"),
+        // The listing of outgoing files is parsed for a safety decision: no
+        // signature text in it, and the first commit's files too.
+        ("log.showSignature", "false"),
+        ("log.showRoot", "true"),
+    ];
+    let pairs = fixed
+        .into_iter()
+        .chain(extra.iter().map(|(key, value)| (&**key, &**value)));
+    let mut count = 0;
+    for (key, value) in pairs {
+        command
+            .env(format!("GIT_CONFIG_KEY_{count}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+        count += 1;
+    }
+    command.env("GIT_CONFIG_COUNT", count.to_string());
 }
 
 struct GitInput<'a> {
@@ -522,24 +545,33 @@ fn git_records(
         }
         on_record(std::str::from_utf8(record).context("git reported a non-UTF-8 path")?)
     };
-    let (status, stderr) = run_git(directory, args, stdin, false, None, false, &mut |chunk| {
-        let mut rest = chunk;
-        while let Some(end) = rest.iter().position(|&byte| byte == 0) {
-            if pending.is_empty() {
-                accept(&rest[..end])?;
-            } else {
-                pending.extend_from_slice(&rest[..end]);
-                accept(&pending)?;
-                pending.clear();
+    let (status, stderr) = run_git(
+        directory,
+        args,
+        stdin,
+        false,
+        None,
+        false,
+        &[],
+        &mut |chunk| {
+            let mut rest = chunk;
+            while let Some(end) = rest.iter().position(|&byte| byte == 0) {
+                if pending.is_empty() {
+                    accept(&rest[..end])?;
+                } else {
+                    pending.extend_from_slice(&rest[..end]);
+                    accept(&pending)?;
+                    pending.clear();
+                }
+                rest = &rest[end + 1..];
             }
-            rest = &rest[end + 1..];
-        }
-        pending.extend_from_slice(rest);
-        if pending.len() > limits.record_bytes {
-            return Err(too_long());
-        }
-        Ok(())
-    })?;
+            pending.extend_from_slice(rest);
+            if pending.len() > limits.record_bytes {
+                return Err(too_long());
+            }
+            Ok(())
+        },
+    )?;
     if !status.success() {
         bail!(
             "git {} failed: {}",
@@ -601,7 +633,10 @@ fn read_git_output<R: Read>(mut reader: R) -> std::io::Result<Vec<u8>> {
 }
 
 fn git_ok(directory: &Path, args: &[&str]) -> Result<String> {
-    let output = git(directory, args)?;
+    checked_stdout(args, git(directory, args)?)
+}
+
+fn checked_stdout(args: &[&str], output: Output) -> Result<String> {
     if !output.status.success() {
         bail!(
             "git {} failed: {}",
@@ -823,6 +858,131 @@ fn remote_branch_listed(listing: &Output) -> Result<bool> {
     }
 }
 
+/// The addresses one sync talks to, resolved once at its start.
+///
+/// Git reads `origin` from one address and may publish to others
+/// (`remote.origin.pushurl`, `pushInsteadOf`), and looks both up again for
+/// every command. What is checked is the history the *publishing* address does
+/// not have yet, so each address is pinned under a private remote name for the
+/// whole run, and a repository that publishes elsewhere than it reads is
+/// checked there as well.
+struct SyncTarget {
+    config: Vec<(String, String)>,
+    /// Whether `origin` publishes to another address than it reads from.
+    split: bool,
+    /// The publishing address, without credentials.
+    shown: String,
+}
+
+const PINNED_FETCH: &str = "wayexpand-sync-fetch";
+const PINNED_PUSH: &str = "wayexpand-sync-push";
+
+impl SyncTarget {
+    fn pin(directory: &Path) -> Result<Self> {
+        let fetch = git_ok(directory, &["remote", "get-url", "origin"])?;
+        let push = git_ok(
+            directory,
+            &["remote", "get-url", "--push", "--all", "origin"],
+        )?;
+        let mut push = push.lines();
+        let (Some(push), None) = (push.next(), push.next()) else {
+            bail!(
+                "origin publishes to more than one address, so the sync could succeed for only \
+                 some of them; nothing was changed. Keep one push address (see \
+                 `git remote get-url --push --all origin` in {})",
+                directory.display()
+            );
+        };
+        let mut config = Vec::new();
+        for (name, url) in [(PINNED_FETCH, fetch.as_str()), (PINNED_PUSH, push)] {
+            config.push((format!("remote.{name}.url"), url.to_owned()));
+            config.push((format!("remote.{name}.pushurl"), url.to_owned()));
+            // `get-url` has applied the user's rewrite rules already. A rule
+            // matching the whole address is the longest and wins, so this
+            // keeps another one from rewriting the result again.
+            config.push((format!("url.{url}.insteadOf"), url.to_owned()));
+            for option in ["proxy", "proxyAuthMethod", "uploadpack", "receivepack"] {
+                let value = git(
+                    directory,
+                    &["config", "--get", &format!("remote.origin.{option}")],
+                )?;
+                if value.status.success() {
+                    config.push((
+                        format!("remote.{name}.{option}"),
+                        String::from_utf8_lossy(&value.stdout).trim().to_owned(),
+                    ));
+                }
+            }
+        }
+        let target = Self {
+            split: fetch != push,
+            shown: redact_remote_url(push),
+            config,
+        };
+        // Confirm Git really uses these addresses and no others: an older Git
+        // ignores configuration from the environment, and the repository may
+        // define a remote of the same name.
+        let listed = target.git_ok(directory, &["remote", "-v"])?;
+        for (name, url) in [(PINNED_FETCH, fetch.as_str()), (PINNED_PUSH, push)] {
+            let mut found: Vec<&str> = listed
+                .lines()
+                .filter_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+                .collect();
+            found.sort_unstable();
+            if found != [format!("{url} (fetch)"), format!("{url} (push)")] {
+                bail!(
+                    "could not fix the address of the origin remote for this sync; nothing was \
+                     changed (Git 2.31 or newer is required)"
+                );
+            }
+        }
+        Ok(target)
+    }
+
+    fn git(&self, directory: &Path, args: &[&str]) -> Result<Output> {
+        let mut stdout = Vec::new();
+        let (status, stderr) = run_git(
+            directory,
+            args,
+            None,
+            false,
+            None,
+            false,
+            &self.config,
+            &mut |chunk| {
+                stdout.extend_from_slice(chunk);
+                if stdout.len() > MAX_GIT_OUTPUT_BYTES {
+                    bail!("git output exceeded the safety limit");
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn git_ok(&self, directory: &Path, args: &[&str]) -> Result<String> {
+        checked_stdout(args, self.git(directory, args)?)
+    }
+
+    /// The commit `branch` is at on the remote, if it is there.
+    fn tip(&self, directory: &Path, remote: &str, branch: &str) -> Result<Option<String>> {
+        // The full name: a bare one also matches `team/main`.
+        let listing = self.git(directory, &["ls-remote", "--exit-code", remote, branch])?;
+        if !remote_branch_listed(&listing)? {
+            return Ok(None);
+        }
+        Ok(String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == branch)
+            .map(|(id, _)| id.to_owned()))
+    }
+}
+
 /// Make the configuration directory a library repository.
 pub(crate) fn init(config_path: &Path, remote_url: Option<&str>) -> Result<PathBuf> {
     let directory = config_path
@@ -1017,6 +1177,7 @@ fn commit_library(directory: &Path, primary: &str, message: &str) -> Result<bool
         false,
         None,
         false,
+        &[],
         &mut |_| Ok(()),
     )
     .and_then(|(status, stderr)| {
@@ -1178,10 +1339,49 @@ fn verify_outgoing_paths(
     )
 }
 
+/// Refuse outgoing history that Git cannot show in full: in a shallow clone
+/// the commits below the boundary are missing, so nothing can be said about
+/// what they contain.
+fn refuse_shallow_history(directory: &Path, base: Option<&str>, candidate: &str) -> Result<()> {
+    let path = git_ok(directory, &["rev-parse", "--git-path", "shallow"])?;
+    let boundary = match std::fs::read_to_string(directory.join(path)) {
+        Ok(boundary) => boundary,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("could not read the shallow-clone boundary"),
+    };
+    let boundary: std::collections::HashSet<&str> = boundary.lines().map(str::trim).collect();
+    let range = base.map_or_else(
+        || candidate.to_owned(),
+        |base| format!("{base}..{candidate}"),
+    );
+    git_records(
+        directory,
+        &["log", "--format=tformat:%H", "-z", &range],
+        None,
+        OUTGOING_HISTORY_LISTING,
+        |commit| {
+            if boundary.contains(commit) {
+                bail!(
+                    "refusing to push: this is a shallow clone and part of the outgoing history \
+                     is missing; run `git fetch --unshallow` in {}",
+                    directory.display()
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Points a test can act at, as another program would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncStep {
+    BeforePush,
+}
+
 /// Commit local changes, rebase onto the remote, re-validate, and push.
 #[cfg(test)]
 pub(crate) fn sync(config_path: &Path) -> Result<SyncReport> {
-    sync_with_layer_check(config_path, false, None, &|_, _| Ok(()), &|| ())
+    sync_with_layer_check(config_path, false, None, &|_, _| Ok(()), &|_| ())
 }
 
 /// Synchronize a library with an explicit executable-content approval policy.
@@ -1195,7 +1395,7 @@ pub(crate) fn sync_with_policy(
         allow_executable,
         approved_revision,
         &layered_library_loads,
-        &|| (),
+        &|_| (),
     )
 }
 
@@ -1281,7 +1481,7 @@ fn sync_with_layer_check(
     allow_executable: bool,
     approved_revision: Option<&str>,
     layers_load: &dyn Fn(&Path, Option<&Path>) -> Result<()>,
-    before_push: &dyn Fn(),
+    at: &dyn Fn(SyncStep),
 ) -> Result<SyncReport> {
     let directory = config_path
         .parent()
@@ -1303,11 +1503,14 @@ fn sync_with_layer_check(
         pulled: false,
         pushed: false,
         newer_local_commits: false,
+        upstream_recorded: false,
         remote: remote.clone(),
     };
-    let Some(_remote) = remote else {
+    if remote.is_none() {
         return Ok(report);
-    };
+    }
+    let target = SyncTarget::pin(&directory)?;
+    report.remote = Some(target.shown.clone());
     let branch = current_branch(&directory)?;
     let before = commit_id(&directory, &branch)?;
     // An error the layered library already has without the remote changes
@@ -1316,22 +1519,20 @@ fn sync_with_layer_check(
     let existing_layer_error = layers_load(config_path, None)
         .err()
         .map(|error| format!("{error:#}"));
-    // The full name: a bare one also matches `team/main`.
-    let listing = git(&directory, &["ls-remote", "--exit-code", "origin", &branch])?;
-    let fetched = if remote_branch_listed(&listing)? {
+    let fetched = if target.tip(&directory, PINNED_FETCH, &branch)?.is_some() {
         // Fetch first and inspect the remote tree before anything from it is
         // checked out: a remote must not be able to place arbitrary files,
         // symlinks, or submodules in the configuration directory. A reference
         // of our own, under the sync lock: other Git commands write
         // FETCH_HEAD too.
         const FETCHED: &str = "refs/wayexpand/fetched";
-        git_ok(
+        target.git_ok(
             &directory,
             &[
                 "fetch",
                 "--quiet",
                 "--no-tags",
-                "origin",
+                PINNED_FETCH,
                 &format!("+{branch}:{FETCHED}"),
             ],
         )?;
@@ -1341,6 +1542,17 @@ fn sync_with_layer_check(
     } else {
         None
     };
+    // Only history the publishing address lacks is checked below, so it must
+    // have what was fetched. Usually both are one repository, reached for
+    // example over HTTPS and SSH.
+    if target.split && target.tip(&directory, PINNED_PUSH, &branch)? != fetched {
+        bail!(
+            "origin is read from one address and published to another, and the library's branch \
+             is not the same at both; nothing was pushed and your library is unchanged. Use one \
+             repository for both, or wait until the second has caught up (see `git remote -v` in {})",
+            directory.display()
+        );
+    }
     // Combine and validate the result in a private staging worktree, also
     // when there is nothing to combine: what is published is this commit,
     // not the files that were checked before it was made. The live library
@@ -1391,41 +1603,64 @@ fn sync_with_layer_check(
     }
     drop(staging);
     if let Some(fetched) = &fetched {
+        if !is_ancestor(&directory, fetched, &candidate)? {
+            bail!("the combined library does not build on the remote one; nothing was pushed");
+        }
         advance_library(&directory, &branch, &before, &candidate)?;
         // Only commits this library did not already have were pulled.
         report.pulled = !is_ancestor(&directory, fetched, &before)?;
         restrict_library_permissions(&directory, primary);
     }
     verify_outgoing_paths(&directory, fetched.as_deref(), &candidate, primary)?;
+    refuse_shallow_history(&directory, fetched.as_deref(), &candidate)?;
     // The path history check prevents unrelated commits from being published;
     // inspect the actual outgoing tip too, so symlinks and special Git modes
     // cannot hide behind an otherwise allowlisted filename.
     verify_library_tree(&directory, &candidate, primary)?;
-    before_push();
-    // The checked commit itself, never the branch by name. Without force,
-    // the remote refuses it if someone else pushed since the fetch.
-    git_ok(
-        &directory,
-        &[
-            "push",
-            "--quiet",
-            "--no-follow-tags",
-            "origin",
-            &format!("{candidate}:{branch}"),
-        ],
-    )?;
+    at(SyncStep::BeforePush);
+    // The checked commit itself, never the branch by name. The lease makes the
+    // remote refuse it unless its branch is still exactly where the history
+    // was checked from (or still absent). It cannot overwrite anything: the
+    // commit was just confirmed to build on that one.
+    let lease = format!(
+        "--force-with-lease={branch}:{}",
+        fetched.as_deref().unwrap_or_default()
+    );
+    target
+        .git_ok(
+            &directory,
+            &[
+                "push",
+                "--quiet",
+                "--no-follow-tags",
+                &lease,
+                PINNED_PUSH,
+                &format!("{candidate}:{branch}"),
+            ],
+        )
+        .with_context(|| {
+            if report.pulled {
+                "the remote changes are in your library, but your own were not published"
+            } else {
+                "your changes were not published"
+            }
+        })?;
     report.pushed = true;
+    // Published: nothing after this may report the sync as failed.
     // `--set-upstream` needs a branch as the source.
     let name = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-    git_ok(
-        &directory,
-        &["config", &format!("branch.{name}.remote"), "origin"],
-    )?;
-    git_ok(
-        &directory,
-        &["config", &format!("branch.{name}.merge"), &branch],
-    )?;
-    report.newer_local_commits = commit_id(&directory, &branch)? != candidate;
+    report.upstream_recorded =
+        [("remote", "origin"), ("merge", &*branch)]
+            .into_iter()
+            .all(|(key, value)| {
+                git_ok(
+                    &directory,
+                    &["config", &format!("branch.{name}.{key}"), value],
+                )
+                .is_ok()
+            });
+    report.newer_local_commits =
+        commit_id(&directory, &branch).map_or(true, |tip| tip != candidate);
     Ok(report)
 }
 
@@ -2169,7 +2404,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team, &|| ())
+        let error = sync_with_layer_check(&config_path, false, None, &pack_has_team, &|_| ())
             .expect_err("a clash with another layer is refused");
 
         assert!(format!("{error:#}").contains("kept the local library"));
@@ -2224,7 +2459,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &reject_and_edit, &|| ())
+        let error = sync_with_layer_check(&config_path, false, None, &reject_and_edit, &|_| ())
             .expect_err("the pull is refused");
 
         assert!(
@@ -2268,7 +2503,7 @@ mod tests {
             Ok(())
         };
 
-        let error = sync_with_layer_check(&config_path, false, None, &edit_meanwhile, &|| ())
+        let error = sync_with_layer_check(&config_path, false, None, &edit_meanwhile, &|_| ())
             .expect_err("the fast-forward is refused");
 
         assert!(
@@ -2801,7 +3036,7 @@ mod tests {
             }
             Ok(())
         };
-        let result = sync_with_layer_check(&config_path, false, None, &move_fetch_head, &|| ());
+        let result = sync_with_layer_check(&config_path, false, None, &move_fetch_head, &|_| ());
         assert_eq!(
             git_ok(&remote_directory, &["rev-parse", "HEAD"]).unwrap(),
             published
@@ -2819,7 +3054,8 @@ mod tests {
         )
         .unwrap();
         let validated = std::cell::RefCell::new(String::new());
-        let commit_meanwhile = || {
+        let commit_meanwhile = |step: SyncStep| {
+            let SyncStep::BeforePush = step;
             *validated.borrow_mut() = git_ok(&directory, &["rev-parse", "HEAD"]).unwrap();
             commit_private_file(&directory);
         };
@@ -2846,7 +3082,8 @@ mod tests {
         .unwrap();
         let theirs = std::cell::RefCell::new(String::new());
         let layer = "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n";
-        let push_meanwhile = || {
+        let push_meanwhile = |step: SyncStep| {
+            let SyncStep::BeforePush = step;
             push_from_another_clone(
                 &remote_directory.display().to_string(),
                 &[("snippets.d/team.toml", layer, false)],
@@ -2936,6 +3173,251 @@ mod tests {
         git_ok(&directory, &["checkout", "--quiet", "--detach"]).unwrap();
         let error = sync(&config_path).expect_err("nothing to push to");
         assert!(format!("{error:#}").contains("not on a Git branch"));
+        remove([&directory, &remote_directory]);
+    }
+
+    fn bare_copy(of: &Path) -> PathBuf {
+        let copy = test_directory();
+        std::fs::create_dir_all(&copy).unwrap();
+        git_ok(&copy, &["init", "--quiet", "--bare"]).unwrap();
+        git_ok(
+            of,
+            &["push", "--quiet", "--mirror", &copy.display().to_string()],
+        )
+        .unwrap();
+        copy
+    }
+
+    fn tip(repository: &Path) -> String {
+        git_ok(repository, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn sync_at(config_path: &Path, at: &dyn Fn(SyncStep)) -> Result<SyncReport> {
+        sync_with_layer_check(config_path, false, None, &|_, _| Ok(()), at)
+    }
+
+    const EDITED: &str = "[[expansion]]\ntrigger = \";mine\"\nreplacement = \"ok\"\n";
+    const TEAM: &str = "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n";
+
+    /// A synced library whose remote has since gained `snippets.d/team.toml`.
+    fn library_with_a_pending_pull() -> (PathBuf, PathBuf, PathBuf) {
+        let (directory, config_path, remote_directory) = synced_library();
+        push_from_another_clone(
+            &remote_directory.display().to_string(),
+            &[("snippets.d/team.toml", TEAM, false)],
+        );
+        (directory, config_path, remote_directory)
+    }
+
+    /// The history missing from the publishing address is what must be checked,
+    /// and the reading address may already have it.
+    #[test]
+    fn a_separate_push_address_does_not_receive_unchecked_history() {
+        let (directory, config_path, reads) = synced_library();
+        let publishes = bare_copy(&reads);
+        let clean = tip(&publishes);
+        commit_and_remove_private_file(&directory);
+        git_ok(&directory, &["push", "--quiet", "origin", "HEAD"]).unwrap();
+        let url = publishes.display().to_string();
+        git_ok(&directory, &["config", "remote.origin.pushurl", &url]).unwrap();
+        let before = tip(&directory);
+
+        let error = sync(&config_path).expect_err("the addresses differ");
+        assert!(
+            format!("{error:#}").contains("not the same at both"),
+            "{error:#}"
+        );
+        assert_eq!(tip(&publishes), clean);
+        assert_eq!(tip(&directory), before);
+
+        // The same through a rewrite rule that applies to pushes only.
+        git_ok(&directory, &["config", "--unset", "remote.origin.pushurl"]).unwrap();
+        let rule = format!("url.{url}.pushInsteadOf");
+        git_ok(&directory, &["config", &rule, &reads.display().to_string()]).unwrap();
+        sync(&config_path).expect_err("the addresses still differ");
+        assert_eq!(tip(&publishes), clean);
+        remove([&directory, &reads]);
+        remove([&publishes, &publishes]);
+    }
+
+    #[test]
+    fn one_repository_under_two_addresses_still_syncs() {
+        let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+        std::fs::write(&config_path, EDITED).unwrap();
+        let url = format!("file://{}", remote_directory.display());
+        git_ok(&directory, &["remote", "set-url", "--push", "origin", &url]).unwrap();
+        let report = sync(&config_path).expect("sync");
+        assert!(report.pulled && report.pushed && report.upstream_recorded);
+        assert_eq!(report.remote.as_deref(), Some(&*url), "where it published");
+        assert_eq!(tip(&remote_directory), tip(&directory));
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn several_push_addresses_are_refused() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let second = bare_copy(&remote_directory);
+        std::fs::write(&config_path, EDITED).unwrap();
+        let published = tip(&remote_directory);
+        for url in [&remote_directory, &second] {
+            let url = url.display().to_string();
+            git_ok(
+                &directory,
+                &["config", "--add", "remote.origin.pushurl", &url],
+            )
+            .unwrap();
+        }
+        let error = sync(&config_path).expect_err("ambiguous");
+        assert!(format!("{error:#}").contains("more than one address"));
+        assert_eq!(tip(&remote_directory), published);
+        assert_eq!(tip(&second), published);
+        remove([&directory, &remote_directory]);
+        remove([&second, &second]);
+    }
+
+    #[test]
+    fn rewritten_addresses_are_resolved_once() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let other = bare_copy(&remote_directory);
+        let published = tip(&other);
+        let real = remote_directory.display().to_string();
+        git_ok(&directory, &["remote", "set-url", "origin", "team:library"]).unwrap();
+        let rule = format!("url.{real}.insteadOf");
+        git_ok(&directory, &["config", &rule, "team:library"]).unwrap();
+        // Git rewrites an address once; this one must not apply on top.
+        let rule = format!("url.{}.insteadOf", other.display());
+        git_ok(&directory, &["config", &rule, &real]).unwrap();
+        std::fs::write(&config_path, EDITED).unwrap();
+        assert!(sync(&config_path).expect("sync").pushed);
+        assert_eq!(tip(&remote_directory), tip(&directory));
+        assert_eq!(tip(&other), published);
+        remove([&directory, &remote_directory]);
+        remove([&other, &other]);
+    }
+
+    #[test]
+    fn changing_origin_during_a_sync_does_not_redirect_it() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let other = bare_copy(&remote_directory);
+        let published = tip(&other);
+        std::fs::write(&config_path, EDITED).unwrap();
+        let redirect = |step| {
+            if matches!(step, SyncStep::BeforePush) {
+                let url = other.display().to_string();
+                git_ok(&directory, &["remote", "set-url", "origin", &url]).unwrap();
+            }
+        };
+        assert!(sync_at(&config_path, &redirect).expect("sync").pushed);
+        assert_eq!(tip(&other), published);
+        assert_eq!(tip(&remote_directory), tip(&directory));
+        remove([&directory, &remote_directory]);
+        remove([&other, &other]);
+    }
+
+    /// The remote's branch may be moved back after the check; the history it
+    /// then lacks was not looked at.
+    #[test]
+    fn a_remote_branch_moved_back_after_the_check_is_not_pushed_to() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let first = tip(&remote_directory);
+        std::fs::write(&config_path, EDITED).unwrap();
+        sync(&config_path).unwrap();
+        std::fs::write(&config_path, EDITED.replace("mine", "more")).unwrap();
+        let rewind = |step| {
+            if matches!(step, SyncStep::BeforePush) {
+                git_ok(&remote_directory, &["update-ref", "HEAD", &first]).unwrap();
+            }
+        };
+        sync_at(&config_path, &rewind).expect_err("the remote moved");
+        assert_eq!(tip(&remote_directory), first);
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn remote_credentials_stay_out_of_arguments_and_errors() {
+        let (directory, config_path) = prepare_repository();
+        // Nothing listens there, so Git fails and reports the address.
+        let url = "http://alice:topsecret@127.0.0.1:1/library.git?token=hidden";
+        init(&config_path, Some(url)).unwrap();
+        let target = SyncTarget::pin(&directory).unwrap();
+        assert!(target.config.iter().any(|(_, value)| value == url));
+        assert_eq!(target.shown, "http://127.0.0.1:1/library.git?[REDACTED]");
+        let mut command = git_command(&directory, &["fetch", PINNED_FETCH]);
+        configure_library_git(&mut command, &target.config);
+        assert!(!command
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains("topsecret")));
+        let error = format!("{:#}", sync(&config_path).expect_err("unreachable"));
+        assert!(!error.contains("topsecret"), "{error}");
+        assert!(!error.contains("hidden"), "{error}");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn grafts_do_not_hide_outgoing_history() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let published = tip(&remote_directory);
+        commit_and_remove_private_file(&directory);
+        std::fs::create_dir_all(directory.join(".git/info")).unwrap();
+        let graft = format!("{} {published}\n", tip(&directory));
+        std::fs::write(directory.join(".git/info/grafts"), graft).unwrap();
+        let error = sync(&config_path).expect_err("private history is refused");
+        assert!(format!("{error:#}").contains("private.txt"), "{error:#}");
+        assert_eq!(tip(&remote_directory), published);
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn a_shallow_history_is_not_published() {
+        let (directory, config_path, remote_directory) = synced_library();
+        let empty = test_directory();
+        std::fs::create_dir_all(&empty).unwrap();
+        git_ok(&empty, &["init", "--quiet", "--bare"]).unwrap();
+        // What a depth-1 clone records: the tip's parents are not here.
+        std::fs::write(
+            directory.join(".git/shallow"),
+            format!("{}\n", tip(&directory)),
+        )
+        .unwrap();
+        // Nothing below the boundary is published here, so this is fine.
+        std::fs::write(&config_path, EDITED).unwrap();
+        assert!(sync(&config_path).expect("sync").pushed);
+        let url = empty.display().to_string();
+        git_ok(&directory, &["remote", "set-url", "origin", &url]).unwrap();
+        let error = sync(&config_path).expect_err("history is missing");
+        assert!(format!("{error:#}").contains("shallow clone"), "{error:#}");
+        remove([&directory, &remote_directory]);
+        remove([&empty, &empty]);
+    }
+
+    #[test]
+    fn a_push_that_succeeded_is_reported_even_if_the_upstream_is_not_recorded() {
+        let (directory, config_path, remote_directory) = synced_library();
+        std::fs::write(&config_path, EDITED).unwrap();
+        let lock = directory.join(".git/config.lock");
+        let hold = |step| {
+            if matches!(step, SyncStep::BeforePush) {
+                std::fs::write(&lock, "").unwrap();
+            }
+        };
+        let report = sync_at(&config_path, &hold).expect("published");
+        assert!(report.pushed && !report.upstream_recorded);
+        assert_eq!(tip(&remote_directory), tip(&directory));
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn a_failed_push_says_that_the_pull_took_effect() {
+        let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+        std::fs::write(&config_path, EDITED).unwrap();
+        let gone = |step| {
+            if matches!(step, SyncStep::BeforePush) {
+                std::fs::remove_dir_all(&remote_directory).unwrap();
+            }
+        };
+        let error = sync_at(&config_path, &gone).expect_err("the remote is gone");
+        assert!(format!("{error:#}").contains("remote changes are in your library"));
+        assert!(directory.join("snippets.d/team.toml").exists());
         remove([&directory, &remote_directory]);
     }
 }

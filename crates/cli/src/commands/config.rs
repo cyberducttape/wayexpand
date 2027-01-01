@@ -3239,6 +3239,7 @@ pub(crate) fn sync_command(args: Args) -> Result<()> {
                         "pulled": report.pulled,
                         "pushed": report.pushed,
                         "newer_local_commits": report.newer_local_commits,
+                        "upstream_recorded": report.upstream_recorded,
                         "remote": report.remote,
                     })
                 );
@@ -3260,6 +3261,12 @@ pub(crate) fn sync_command(args: Args) -> Result<()> {
                         _ => "no remote configured".to_owned(),
                     }
                 );
+                if report.pushed && !report.upstream_recorded {
+                    println!(
+                        "the push succeeded, but the branch's upstream could not be saved in the \
+                         Git configuration"
+                    );
+                }
                 if report.newer_local_commits {
                     println!(
                         "the library gained commits during the sync; run it again to push them"

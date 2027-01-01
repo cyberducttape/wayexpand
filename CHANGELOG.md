@@ -1032,6 +1032,16 @@ All notable changes to WayExpand are documented here.
   not seen; `git replace` could hide such history too. It also no longer
   pushes tags when `push.followTags` is set, checks the committed library
   before the first push, and refuses a library that is not on a branch.
+- Security: `wayexpand sync` fixes the addresses of `origin` at its start and
+  checks history against the repository it publishes to. With a separate
+  `pushurl` or a `pushInsteadOf` rule it compared with the repository it reads
+  from, so history that one already had went out unchecked. It now refuses
+  when the library's branch differs between the two, when `origin` has several
+  push addresses, and when a shallow clone or the remote's branch moving back
+  leaves part of the history unseen; grafts no longer hide any.
+- `wayexpand sync` no longer reports failure when the push succeeded but the
+  branch's upstream could not be saved; `--json` has `upstream_recorded`. When
+  the push fails after a pull, the error says that the pull took effect.
 - Fix: `wayexpand sync` failed if the remote lacked the library's branch but
   had one whose name ended the same way, such as `team/main`.
 - A word-boundary trigger after an apostrophe no longer expands when the
