@@ -156,17 +156,25 @@ fn profile_command_with(mut args: impl Iterator<Item = String>) -> Result<()> {
         match read_switch_journal(&root) {
             Ok(Some(journal)) => {
                 list.interrupted_switch = true;
-                list.note(journal.interrupted_note(&config_path));
+                let settles = settle_plan(&root, &active_path, &config_path, &journal).is_ok();
+                list.changes = if settles {
+                    "settles_first"
+                } else {
+                    "recover_required"
+                };
+                list.note(journal.interrupted_note(&config_path, settles));
             }
             Ok(None) => {}
             Err(error) => {
                 list.interrupted_switch = true;
+                list.changes = "recover_required";
                 list.note(format!("note: {error:#}"));
             }
         }
     }
     if let Some(problem) = &foreign_owner {
         list.owned = false;
+        list.changes = "not_owner";
         list.note(format!("note: {problem}"));
     }
     // Another library's active profile is not this library's.
@@ -1232,7 +1240,7 @@ impl SwitchJournal {
 
     /// The advice `list` gives; the recovery command names the library
     /// `list` ran with unless it is the default one (WX-1231G-06).
-    fn interrupted_note(&self, config_path: &Path) -> String {
+    fn interrupted_note(&self, config_path: &Path, settles: bool) -> String {
         let library = if std::fs::canonicalize(config_path)
             .ok()
             .zip(std::fs::canonicalize(default_config_path()).ok())
@@ -1242,8 +1250,13 @@ impl SwitchJournal {
         } else {
             format!(" {}", shell_quote(&config_path.display().to_string()))
         };
+        let next = if settles {
+            "the next profile change for that library finishes or undoes it, or run"
+        } else {
+            "which profile the library belongs to cannot be told (it was edited since, or the profile is gone), so every profile change refuses until you run"
+        };
         format!(
-            "note: a switch of {} from {} to profile {} was interrupted; the next profile change for that library finishes or undoes it, or run `wayexpand profile recover <name>{library}` (or `--no-active` in place of <name>) naming the profile the current library belongs to",
+            "note: a switch of {} from {} to profile {} was interrupted; {next} `wayexpand profile recover <name>{library}` (or `--no-active` in place of <name>) naming the profile the current library belongs to",
             self.primary,
             self.origin_label(),
             self.to
@@ -1266,13 +1279,19 @@ fn shell_quote(text: &str) -> String {
 
 /// What `profile list` found, printed as text as it goes or, with
 /// `--json`, as one schema-versioned object at the end (WX-1231G-06):
-/// `{"schema": 1, "config", "owned", "interrupted_switch", "active",
+/// `{"schema": 1, "config", "owned", "interrupted_switch", "changes", "active",
 /// "profiles": [{"name", "active", "state", "detail"}], "assignments":
 /// [{"app_id", "profile"}], "notes"}`.
 struct ProfileList {
     json: bool,
     owned: bool,
     interrupted_switch: bool,
+    /// Whether a profile change would go ahead now (WX-1231G-03), apart
+    /// from each profile's own `state`: `ready`; `settles_first` (a
+    /// pending switch record the change finishes or undoes on its own);
+    /// `recover_required` (the record needs `profile recover`, so every
+    /// change refuses); `not_owner` (another library's directory).
+    changes: &'static str,
     rows: Vec<(String, String)>,
     notes: Vec<String>,
 }
@@ -1283,6 +1302,7 @@ impl ProfileList {
             json,
             owned: true,
             interrupted_switch: false,
+            changes: "ready",
             rows: Vec::new(),
             notes: Vec::new(),
         }
@@ -1331,6 +1351,7 @@ impl ProfileList {
                 "config": config_path.display().to_string(),
                 "owned": self.owned,
                 "interrupted_switch": self.interrupted_switch,
+                "changes": self.changes,
                 "active": active,
                 "profiles": profiles,
                 "assignments": assignments,
@@ -1636,6 +1657,22 @@ fn settle_interrupted_switch(
     let Some(journal) = read_switch_journal(root)? else {
         return Ok(None);
     };
+    let (marker, note) = settle_plan(root, active_path, config_path, &journal)?;
+    set_profile_marker(active_path, config_path, marker.as_deref())?;
+    remove_switch_journal(root)?;
+    Ok(Some(note))
+}
+
+/// How [`settle_interrupted_switch`] would settle `journal`, judged
+/// without changing anything: the profile the marker is to name, and the
+/// note to print. An error is a refusal that needs `profile recover`;
+/// `profile list` reports it without acting (WX-1231G-03).
+fn settle_plan(
+    root: &Path,
+    active_path: &Path,
+    config_path: &Path,
+    journal: &SwitchJournal,
+) -> Result<(Option<String>, String)> {
     let primary = read_primary_snapshot(config_path).map_err(|error| {
         error.context(
             "an interrupted profile switch was found, but the library cannot be read to settle it; nothing was changed",
@@ -1687,9 +1724,7 @@ fn settle_interrupted_switch(
             error.context("the interrupted profile switch cannot be settled automatically; run `wayexpand profile recover <name>` or `--no-active`")
         })?;
     }
-    set_profile_marker(active_path, config_path, marker)?;
-    remove_switch_journal(root)?;
-    Ok(Some(note))
+    Ok((marker.map(str::to_owned), note))
 }
 
 /// `wayexpand profile recover <name>`: say which profile the current

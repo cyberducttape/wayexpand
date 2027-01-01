@@ -18,6 +18,16 @@ impl GuiApp {
             );
             return;
         }
+        // WX-1231G-03: the last list said no change would go ahead (an
+        // interrupted switch needing `profile recover`, another library's
+        // directory); its notes say what to do.
+        if !matches!(operation, ProfileOperation::List) && self.profile_changes_blocked {
+            self.status = Status::warning(
+                "Profiles cannot be changed until the problem shown under Profiles is resolved"
+                    .to_owned(),
+            );
+            return;
+        }
         let path = self.path.clone();
         let worker_operation = operation.clone();
         let (sender, receiver) = mpsc::channel();
@@ -146,6 +156,7 @@ impl GuiApp {
                 self.profiles = listing.profiles;
                 self.active_profile = listing.active;
                 self.profile_app_assignments = listing.assignments;
+                self.profile_changes_blocked = listing.changes_blocked;
                 if self.profile_app_target.is_none() {
                     self.profile_app_target = self.profiles.first().map(|entry| entry.name.clone());
                 }
@@ -253,6 +264,10 @@ pub(crate) struct ProfileListing {
     pub(crate) active: Option<String>,
     pub(crate) assignments: Vec<AppProfileAssignment>,
     pub(crate) notes: Vec<String>,
+    /// No profile change would go ahead now (WX-1231G-03): an interrupted
+    /// switch needs `profile recover`, or another library owns the
+    /// directory. The notes say why.
+    pub(crate) changes_blocked: bool,
 }
 
 pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String> {
@@ -276,6 +291,10 @@ pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String>
         assignments: Vec<Assignment>,
         #[serde(default)]
         notes: Vec<String>,
+        #[serde(default)]
+        owned: Option<bool>,
+        #[serde(default)]
+        changes: Option<String>,
     }
     let unreadable = || {
         "The profile list from `wayexpand` could not be read; the GUI and the `wayexpand` command may be from different releases".to_owned()
@@ -284,7 +303,15 @@ pub(crate) fn parse_profile_list(output: &str) -> Result<ProfileListing, String>
     if listing.schema != 1 {
         return Err(unreadable());
     }
+    // An older `wayexpand` without `changes` still says whether it owns
+    // the directory; a value this GUI does not know is taken as blocked.
+    let changes_blocked = match listing.changes.as_deref() {
+        Some("ready" | "settles_first") => false,
+        Some(_) => true,
+        None => listing.owned == Some(false),
+    };
     Ok(ProfileListing {
+        changes_blocked,
         profiles: listing
             .profiles
             .into_iter()
@@ -318,6 +345,57 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         (GuiApp::load(path.clone()).unwrap(), path)
+    }
+
+    /// WX-1231G-03: a list saying no change would go ahead blocks every
+    /// profile change until a later list clears it; a pending record the
+    /// next change settles on its own does not. An older `wayexpand`
+    /// without `changes` blocks only for another library's directory, and
+    /// an unknown value blocks.
+    #[test]
+    fn a_list_that_blocks_changes_disables_them() {
+        let listing = |extra: &str| {
+            format!(
+                r#"{{"schema":1,"config":"/x.toml","interrupted_switch":true,"active":"home","profiles":[{{"name":"home","active":true,"state":"valid","detail":null}},{{"name":"work","active":false,"state":"valid","detail":null}}],"assignments":[],"notes":["recover"]{extra}}}"#
+            )
+        };
+        for (extra, blocked) in [
+            (r#","owned":true,"changes":"ready""#, false),
+            (r#","owned":true,"changes":"settles_first""#, false),
+            (r#","owned":true,"changes":"recover_required""#, true),
+            (r#","owned":false,"changes":"not_owner""#, true),
+            (r#","owned":true,"changes":"something-new""#, true),
+            (r#","owned":true"#, false),
+            (r#","owned":false"#, true),
+            ("", false),
+        ] {
+            assert_eq!(
+                parse_profile_list(&listing(extra)).unwrap().changes_blocked,
+                blocked,
+                "{extra}"
+            );
+        }
+        let (mut app, path) = profile_test_app("changes-blocked");
+        app.finish_profile_operation(
+            ProfileOperation::List,
+            Ok(ProfileOutput {
+                stdout: listing(r#","owned":true,"changes":"recover_required""#),
+                notices: Vec::new(),
+            }),
+        );
+        assert!(app.profile_changes_blocked);
+        app.start_profile_operation(ProfileOperation::Switch("work".to_owned()));
+        assert!(app.profile_receiver.is_none(), "a blocked switch started");
+        assert!(app.status.is_warning());
+        app.finish_profile_operation(
+            ProfileOperation::List,
+            Ok(ProfileOutput {
+                stdout: listing(r#","owned":true,"changes":"ready""#),
+                notices: Vec::new(),
+            }),
+        );
+        assert!(!app.profile_changes_blocked);
+        let _ = std::fs::remove_file(path);
     }
 
     /// A switch's result never hides a reload that could not be requested:

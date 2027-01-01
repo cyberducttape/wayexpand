@@ -219,13 +219,19 @@ out. Forms require a verified replacement route at runtime.
 ### `wayexpand profile list --json [config]`
 
 `{"schema": 1, "config": PATH, "owned": bool, "interrupted_switch": bool,
-"active": NAME|null, "profiles": [{"name", "active", "state", "detail"}],
+"changes": TEXT, "active": NAME|null, "profiles": [{"name", "active", "state", "detail"}],
 "assignments": [{"app_id", "profile"}], "notes": [TEXT]}`. `state` is
 `valid` (a switch would accept it), `invalid` or `unknown`; `detail` is the
 reason or `null`. `owned` is false when the profiles directory belongs to
 another library (its active profile is then `null`). `interrupted_switch`
 is true while a switch's record is pending, and `notes` say what to do; read
-the rows from the fields, never from the notes. The GUI reads this form.
+the rows from the fields, never from the notes. `changes` says whether a
+profile change (switch, create, assign, remove) would go ahead now, apart
+from each profile's own `state`: `ready`; `settles_first` (a pending record
+the change finishes or undoes by itself); `recover_required` (every change
+refuses until `wayexpand profile recover`); or `not_owner` (another
+library's directory). Treat a value you do not know as blocked. The GUI
+reads this form.
 
 **Stability:** 🔒 **Stable** — fields may be added compatibly.
 

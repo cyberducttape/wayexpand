@@ -244,3 +244,46 @@ fn an_ambiguous_interrupted_switch_keeps_every_copy() {
         assert_eq!(home.trigger(&home.primary), ";edited-after-crash");
     }
 }
+
+/// WX-1231G-03: `profile list --json` says whether a profile change would
+/// go ahead, without acting: `settles_first` for a pending record the next
+/// change finishes on its own, `recover_required` once the library was
+/// edited since, `ready` after recovery. Listing changes nothing.
+#[test]
+fn list_reports_whether_a_change_would_go_ahead() {
+    let home = Home::new("list-changes");
+    let changes = |home: &Home| {
+        let listed = home.run(&["profile", "list", "--json"], None);
+        assert!(listed.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        (
+            json["changes"].as_str().unwrap().to_owned(),
+            json["interrupted_switch"].as_bool().unwrap(),
+            json["notes"].to_string(),
+        )
+    };
+    assert_eq!(changes(&home).0, "ready");
+    home.crash_switch_to_work("after-primary");
+    let journal = fs::read(home.profiles.join("switch-journal")).unwrap();
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("settles_first", true));
+    assert!(notes.contains("finishes or undoes it"), "{notes}");
+    assert_eq!(
+        fs::read(home.profiles.join("switch-journal")).unwrap(),
+        journal
+    );
+    private_file(&home.primary, &snippet(";edited-after-crash"));
+    let (verdict, interrupted, notes) = changes(&home);
+    assert_eq!((verdict.as_str(), interrupted), ("recover_required", true));
+    assert!(notes.contains("every profile change refuses"), "{notes}");
+    // The verdict matches what a change does.
+    assert!(!home
+        .run(&["profile", "switch", "home"], None)
+        .status
+        .success());
+    assert!(home
+        .run(&["profile", "recover", "work"], None)
+        .status
+        .success());
+    assert_eq!(changes(&home), ("ready".to_owned(), false, "[]".to_owned()));
+}

@@ -352,7 +352,10 @@ impl GuiApp {
                     };
                     if ui
                         .add_enabled(
-                            profile.valid && !active && self.profile_receiver.is_none(),
+                            profile.valid
+                                && !active
+                                && !self.profile_changes_blocked
+                                && self.profile_receiver.is_none(),
                             egui::Button::new(if active {
                                 format!("✓ {label}")
                             } else {
@@ -437,7 +440,10 @@ impl GuiApp {
                             };
                             if ui
                                 .add_enabled(
-                                    profile.valid && !active && self.profile_receiver.is_none(),
+                                    profile.valid
+                                        && !active
+                                        && !self.profile_changes_blocked
+                                        && self.profile_receiver.is_none(),
                                     egui::Button::new(if active {
                                         format!("✓ {label}")
                                     } else {
@@ -465,7 +471,9 @@ impl GuiApp {
                             let name = self.profile_name_draft.trim().to_owned();
                             if ui
                                 .add_enabled(
-                                    !name.is_empty() && self.profile_receiver.is_none(),
+                                    !name.is_empty()
+                                        && !self.profile_changes_blocked
+                                        && self.profile_receiver.is_none(),
                                     egui::Button::new(self.strings.create_profile()),
                                 )
                                 .clicked()
@@ -507,6 +515,7 @@ impl GuiApp {
                             .add_enabled(
                                 !app_id.is_empty()
                                     && target_profile.is_some()
+                                    && !self.profile_changes_blocked
                                     && self.profile_receiver.is_none(),
                                 egui::Button::new(self.strings.profile_assign_app()),
                             )
@@ -530,7 +539,8 @@ impl GuiApp {
                                         ));
                                         if ui
                                             .add_enabled(
-                                                self.profile_receiver.is_none(),
+                                                self.profile_receiver.is_none()
+                                                    && !self.profile_changes_blocked,
                                                 egui::Button::new(
                                                     self.strings.profile_unassign_app(),
                                                 ),

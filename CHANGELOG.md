@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: while an interrupted profile switch needed `wayexpand profile
+  recover`, or another library owned the profiles directory, the GUI still
+  offered Switch, Create and the app assignments, which then failed, and
+  `profile list` said the next change would settle the switch even when it
+  would refuse. `profile list --json` now reports `changes` (`ready`,
+  `settles_first`, `recover_required` or `not_owner`), judged without
+  changing anything, its note says which applies, and the GUI disables
+  profile changes while they would refuse (WX-1231G-03).
 - Fix: a profile switch (or `profile create`) replaced the outgoing
   profile's saved file with the current library even if a sync tool or a
   second editor had changed that file since it was activated, losing that
