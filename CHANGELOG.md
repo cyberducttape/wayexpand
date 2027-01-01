@@ -18,6 +18,9 @@ All notable changes to WayExpand are documented here.
     was put back after its delimiter. The next delimiter could then match it
     again and erase one character too few, and another word-boundary trigger
     typed right after it did not expand.
+  - Inserting a snippet with the picker or `wayexpand insert` in the middle
+    of a typed trigger did not break the trigger, so finishing it erased the
+    end of the inserted text.
 - Fix: with `propagate_case`, `{{cursor}}` ended up one place off when
   upper-casing changed the length of the text (`ß` becomes `SS`), and
   snippets that open a form ignored the setting. The form's preview now

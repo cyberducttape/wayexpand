@@ -10677,3 +10677,16 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
     }
     assert!(applied > 5_000, "only {applied} replacements exercised");
 }
+
+#[test]
+fn an_insert_between_typed_characters_does_not_complete_a_trigger() {
+    let config = "[[expansion]]\ntrigger = ':sig'\nreplacement = 'regards'\n\
+                  [[expansion]]\ntrigger = ':x'\nreplacement = 'inserted'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    engine.process(InputEvent::Text(":si".into()));
+    let result = engine.prepare_insert(":x").unwrap();
+    engine.commit_emitted_unverified_expansion(&result);
+    // The document reads ":siinserted"; "g" does not complete ":sig".
+    assert!(engine.process(InputEvent::Text("g".into())).is_empty());
+    assert_eq!(engine.process(InputEvent::Text(":sig".into())).len(), 1);
+}
