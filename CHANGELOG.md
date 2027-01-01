@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: with Git's `log.showSignature` set, `wayexpand sync` refused to push
+  signed commits, naming the signature text as a file outside the library.
+  With `log.showRoot=false`, a first push did not check the first commit's
+  files. Sync's checks no longer depend on those settings.
 - Fix: a profile switch (or `profile create`) replaced the outgoing
   profile's saved file with the current library even if a sync tool or a
   second editor had changed that file since it was activated, losing that
