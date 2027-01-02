@@ -688,7 +688,7 @@ jobs:
             libwayland-dev libxkbcommon-dev pkg-config qt6-wayland wl-clipboard
       - name: Install pinned Chrome for browser insertion tests
         id: setup-chrome
-        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: stable
       - name: Test production output and KWin focus tracking
