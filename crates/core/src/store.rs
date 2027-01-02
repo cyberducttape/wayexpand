@@ -356,11 +356,15 @@ struct FileStamp {
     inode: u64,
     change_time: i64,
     change_time_nsec: i64,
+    mode: u32,
+    owner: u32,
 }
 
 /// Metadata is sufficient to avoid reading the configuration on every poll.
 /// Atomic replacements change the inode; ordinary edits update size, mtime, or
-/// ctime. Config::load performs the authoritative secure read after a change
+/// ctime. Mode and owner are compared themselves, because a permission repair
+/// within one tick of a coarse filesystem clock leaves the ctime as it was.
+/// Config::load performs the authoritative secure read after a change
 /// is observed.
 fn metadata_stamp(path: &Path) -> Option<FileStamp> {
     let metadata = fs::metadata(path).ok()?;
@@ -370,6 +374,8 @@ fn metadata_stamp(path: &Path) -> Option<FileStamp> {
         inode: metadata.ino(),
         change_time: metadata.ctime(),
         change_time_nsec: metadata.ctime_nsec(),
+        mode: metadata.mode(),
+        owner: metadata.uid(),
     })
 }
 
@@ -389,6 +395,22 @@ mod tests {
     fn write_private(path: &Path, contents: &str) {
         fs::write(path, contents).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[test]
+    fn a_permission_repair_changes_the_stamp_within_one_clock_tick() {
+        let path = path();
+        write_private(&path, "");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let insecure = metadata_stamp(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Model the two changes sharing a tick.
+        let repaired = FileStamp {
+            change_time: insecure.change_time,
+            change_time_nsec: insecure.change_time_nsec,
+            ..metadata_stamp(&path).unwrap()
+        };
+        assert_ne!(insecure, repaired);
+        fs::remove_file(&path).unwrap();
     }
     fn atomic_write_private(path: &Path, contents: &str) {
         let temporary = path.with_extension("toml.tmp");
