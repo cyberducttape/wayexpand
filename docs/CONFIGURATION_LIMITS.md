@@ -50,9 +50,9 @@ Rendering and packs have their own bounds:
 The values are defined in `crates/core/src/limits.rs`.
 
 Invalid values are rejected before a configuration becomes active. Runtime
-command execution is additionally bounded by the configured timeout. Bundled
+command execution is additionally bounded by the configured timeout.
 Commands require delegated cgroup v2 containment by default, including when
-WayExpand is launched by hand. It terminates descendants that call `setsid()`;
+WayExpand is launched by hand. Containment terminates descendants that call `setsid()`;
 cleanup also kills descendants that moved themselves back into the dedicated
 service cgroup. Set `WAYEXPAND_PROCESS_CGROUP=disabled` to explicitly select
 weaker process-group cleanup for compatibility; that mode cannot contain new

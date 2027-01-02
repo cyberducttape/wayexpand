@@ -1,233 +1,110 @@
-# Capture Backend Trade-Offs: A Technical Guide
+# Capture Backend Trade-Offs
 
-**Audience:** System administrators, security teams, and advanced users deciding how to deploy WayExpand.
+**Audience:** system administrators, security teams, and advanced users
+deciding how to deploy WayExpand.
 
-## The Core Trade-Off
+WayExpand can learn what you type in three ways. They differ mainly in what
+WayExpand can see and whether it knows that a password field has focus.
 
-WayExpand must choose between two fundamentally different capture methods:
+| Route | How it gets your typing | Where setup recommends it |
+|---|---|---|
+| **IBus engine** | The desktop's input-method framework hands it the keys for the focused text field | KDE Plasma, GNOME, X11 |
+| **input-method-v2** | The Wayland compositor hands it the keyboard for the focused text field | Sway, Hyprland, COSMIC, niri, labwc, Wayfire |
+| **evdev** | It reads every keyboard event from `/dev/input` | Nowhere: an explicit opt-in |
 
-### Input-Method-V2 (Preferred security path; still experimental)
-- **What it captures:** Committed text and locally resolved keyboard text
-- **What it misses:** Raw keyboard input (Escape, arrow keys, function keys)
-- **IME limitation:** Active external preedit is not exposed to the current
-  backend; finish CJK, Fcitx, or IBus composition before typing a WayExpand
-  trigger. Dead keys and Compose sequences are followed locally and may be
-  part of a trigger
-- **Security:** Fails closed until content-purpose information is available;
-  password-field behavior remains compositor/client dependent and uncertified
-- **Compatibility:** Requires a compositor/input-method-v2 implementation;
-  availability and certification are compositor-dependent
+None of these routes is certified for production on any desktop. See
+[SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) for the evidence behind each one.
 
-### Evdev (Advanced use cases)
-- **What it captures:** Raw keyboard input (all keys)
-- **What it risks:** Can see password fields if device access granted
-- **Security:** Requires input group membership or uaccess
-- **Compatibility:** Wayland only; may require special permissions
+## Comparison
 
-## Comparison Matrix
+| Aspect | IBus / input-method-v2 | evdev |
+|---|---|---|
+| **Password fields** | Matching pauses when the application and desktop report one; not universally certified | Cannot be detected; WayExpand sees what you type there |
+| **What it can observe** | Keys delivered to the focused text field | Every key on the keyboards it may open, in every application |
+| **Committed Unicode** | Supported by the backend; test insertion in each application | Depends on the keyboard layout; test insertion in each application |
+| **Active external preedit (CJK, Fcitx, Rime)** | Not supported: finish the composition before typing a trigger | Not supported |
+| **Trigger check before erasing** | Compares the field's own text with the trigger where the field reports it, and otherwise does not expand ¹ | Cannot see the text, so typed expansions stay off until you set `compatibility_mode` |
+| **Applications without input-method support** | No expansion | Can expand, without the checks above |
+| **Permissions** | None beyond the session's own | Keyboard device access: an active-seat rule by default, or the broader `input` group |
 
-| Aspect | Input-Method-V2 | Evdev |
-|--------|-----------------|-------|
-| **Committed Unicode** | Supported by the backend; target insertion must be tested | Layout-dependent; target insertion must be tested |
-| **Active CJK/IME preedit** | ❌ Not supported | ❌ Not supported |
-| **Passwords** | ⚠️ Protected when reliably reported; not universally certified | ⚠️ Visible if input group granted |
-| **Arrow Keys** | ❌ Not captured | ✅ Full capture |
-| **Function Keys** | ❌ Not captured | ✅ Full capture |
-| **Escape/Ctrl+C** | ❌ Not captured | ✅ Full capture |
-| **Browser fields** | Unverified per browser/compositor; automatic replacement requires usable surrounding text | Experimental app-scoped fallback can match selected browser IDs; still observes raw keys globally and cannot identify password fields |
-| **IDE Code** | Unverified per IDE/compositor | Not certified; raw capture also sees sensitive fields |
-| **Office Docs** | Unverified per application/compositor | Not certified; raw capture also sees sensitive fields |
-| **Setup difficulty** | ⭐ Simple (no permissions needed) | ⭐⭐⭐⭐ Complex (requires permissions) |
-| **Daemon permissions** | Minimal | Requires input group |
-| **Latency** | ~5-10ms (IPC + composition) | ~1-2ms (direct kernel) |
+¹ Two opt-in IBus settings never erase instead: they hold a possible trigger
+at the cursor as preedit until it is complete. `ibus_terminal_preedit` does
+this in terminals, and `ibus_preedit_without_surrounding` in every normal
+field. See [BACKENDS.md](BACKENDS.md) for what each refuses. Even a confirmed
+comparison does not prove that the application then replaced the text.
 
-## Decision Tree
+Two things are the same on every route:
 
-### Try Input-Method-V2 if:
-- ✅ You type committed text, including Unicode after composition completes
-- ✅ Your target application and compositor have a tested input-method route
-- ✅ Security/password protection matters
-- ✅ You want zero-configuration setup
-- ✅ You want minimal daemon permissions
+- A snippet inserts text. It cannot press arrow, function or Escape keys for
+  you.
+- WayExpand leaves keys it does not use to the application. On
+  input-method-v2 it has to pass them on itself, which is experimental; see
+  the key pass-through row in [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md).
 
-Do not infer browser, editor, or terminal support from the protocol being
-available. Verify each application class separately; WayExpand's published
-certification matrix currently leaves browser clients untested.
+## Which one to choose
 
-This is the preferred security model, but desktop and client compatibility
-remain uncertified until the required real-session scenarios pass.
+**Start with what `wayexpand setup` recommends.** It picks between IBus and
+input-method-v2 for your desktop and never turns on evdev by itself.
 
-### Use Evdev if:
-- ✅ You need arrow key expansion (e.g., `;u` → Up, `;d` → Down)
-- ✅ You need function key expansion (e.g., `;f1` → F1)
-- ✅ You can accept input group membership
-- ✅ You want absolute lowest latency (~1-2ms vs ~5-10ms)
-- ✅ You never type passwords with expansions active
+**Consider evdev only when all of these hold:**
 
-**This covers advanced users who understand the trade-off.**
+- the recommended route does not work in an application you need;
+- copying the snippet with the Quick Picker is not good enough;
+- you accept that WayExpand sees every key you type, passwords included;
+- you accept that the erase-and-retype step is not atomic, so fast typing can
+  overlap it.
 
-### Hybrid Approach:
-Use Input-Method-V2 as primary, with optional Evdev for specific applications:
+Then run `wayexpand setup --backend evdev`. To match only in chosen
+applications, add `--evdev-apps`. That list, like `app_filter`, limits where
+snippets *match*. It does not limit what evdev *observes*, so it does not keep
+passwords out of WayExpand's view. evdev cannot run beside IBus.
+
+## Enforcing a choice by policy
+
+Routes are selected per user by `wayexpand setup`; there is no configuration
+setting that names a capture source. An administrator can rule evdev out in
+`/etc/wayexpand/policy.toml`:
+
 ```toml
 [organization]
-# Primary: input-method-v2 for text (no permissions needed)
-default_source = "input-method"
-
-# Optional: also use evdev for application-specific shortcuts
-# This requires: usermod -aG input username
-enable_evdev_fallback = true
+safe_mode = true                # enforce the policy instead of only logging
+require_sensitive_focus = true  # refuse sources that cannot report password fields
 ```
 
-## Real-World Scenarios
+`require_sensitive_focus` refuses evdev because it has no password-field
+signal. `allowed_backends` can restrict the output side as well. Check the file
+with `wayexpand policy check`, and see
+[ORGANIZATION_POLICY.md](ORGANIZATION_POLICY.md) for every setting.
 
-### Scenario 1: DevOps Engineer (Terminal-heavy)
-```
-Need: `;kpods` → kubectl get pods
-Trade-off: active external IME/preedit is not visible to the backend
-Solution: finish the IME composition, then type the trigger in the committed
-text stream
-Risk: the workflow is not supported while composition remains active
-```
+Do not install the evdev permission rule on machines that should not use it.
+To remove it: `sudo ./scripts/install-evdev-permissions.sh --uninstall`.
 
-### Scenario 2: Developer (Code + Terminal)
-```
-Need: 
-  - `;ifmain` → type if __name__ == '__main__':
-  - `;up` → Up arrow key for command history
-Trade-off: Input-Method-V2 cannot expand arrow keys
-Solution: Use Evdev for terminal, Input-Method-V2 for IDE
-Risk: Must grant input group to daemon
-Mitigation: Restrict evdev to terminal app via app_filter
-```
+## If the WayExpand process were compromised
 
-### Scenario 3: Password-Sensitive Environment
-```
-Need: Text expansions work everywhere safely
-Trade-off: Cannot use Evdev (security risk)
-Solution: Input-Method-V2 only
-Risk: Arrow keys won't expand, but passwords stay protected
-This is the correct choice for security.
-```
+- **IBus and input-method-v2:** an attacker could read what is typed into text
+  fields while the route is active. The pause in password fields is
+  WayExpand's own behavior, so it does not bind code that has taken the
+  process over.
+- **evdev:** an attacker could read every keystroke on the seat's keyboards.
 
-## Implementation Details
+[THREAT_MODEL.md](../THREAT_MODEL.md) and [SECURITY.md](../SECURITY.md)
+describe the full boundary.
 
-### Input-Method-V2 Flow (Secure by Design)
-```
-Compositor activates the input-method-v2 backend
-    ↓
-Backend receives keyboard text and content-purpose state
-    ↓
-WayExpand matches only committed/local text
-    ↓
-Replacement is committed through the negotiated input-method session
-    ↓
-External IME preedit remains outside the current capture contract
-```
+## Certification status
 
-### Evdev Flow (Direct but Risky)
-```
-User presses key
-    ↓
-Kernel generates input event
-    ↓
-Evdev reads raw event (requires input group)
-    ↓
-If matches expansion trigger → send synthesized input
-    ↓
-Application receives keystrokes directly
-    ↓
-No password protection (evdev sees all input)
-```
+### IBus and input-method-v2
 
-## Security Implications
+- **KDE Plasma:** experimental; no release certification published
+- **GNOME:** experimental, through IBus only, because Mutter does not offer
+  input-method-v2; no release certification published
+- **Sway and Hyprland:** experimental; no release certification published
+- **COSMIC, niri, labwc and Wayfire:** experimental, tested in nested
+  sessions; no release certification published
+- **Chinese, Japanese and Korean input:** active composition is not supported
 
-### Input-Method-V2 Security Model
-- ⚠️ Password fields: Suppressed when reliable content-purpose information is
-  supplied; compositor/client behavior is not certified universally
-- ⚠️ Window focus: the protocol preserves focus boundaries, but client and
-  compositor behavior remains uncertified
-- ✅ Clipboard: No access to expansion output
-- ✅ Daemon compromise: Cannot steal passwords (doesn't see raw input)
+### evdev
 
-### Evdev Security Model
-- ⚠️ Password fields: Visible if device access granted
-- ⚠️ Daemon compromise: Can steal all keystrokes
-- ⚠️ Requires input group or uaccess rules
-- ⚠️ Mitigation: App filter + app_id verification
-
-## Limitations and Workarounds
-
-### Input-Method-V2 Limitations
-| Issue | Workaround |
-|-------|-----------|
-| Arrow keys don't expand | Use Ctrl+P/Ctrl+N for history, or accept no arrow expansion |
-| Function keys don't expand | Map function keys to text shortcuts in terminal |
-| Escape doesn't expand | Use Ctrl+[ if needed in vim |
-| Some apps don't use IME | Fall back to manual typing for those apps |
-
-### Evdev Limitations
-| Issue | Workaround |
-|-------|-----------|
-| Passwords visible | Use app_filter to disable in password managers |
-| Latency inconsistent | Accept that evdev may be slower on some systems |
-| Permission complexity | Use `sudo usermod -aG input $USER` with understanding of security |
-
-## Deployment Recommendations
-
-### For Enterprises
-```toml
-# Mandatory: Input-Method-V2 for password protection
-[organization]
-source = "input-method"
-safe_mode = true  # Enforce policy
-
-# Optional: Evaluate evdev only for specific roles
-# Require formal approval and security audit
-```
-
-### For Home/Personal Use
-```toml
-# Default: Input-Method-V2
-# Understand the limitations and plan expansions accordingly
-[organization]
-source = "input-method"  # Simple, secure, works everywhere
-
-# Advanced: Enable evdev only if you understand the trade-off
-# wayexpand setup --source evdev  # Requires explicit opt-in
-```
-
-### For Security-Critical Systems
-```toml
-# Input-Method-V2 only
-# No Evdev, no raw input capture
-[organization]
-source = "input-method"
-disable_evdev = true  # Prevent accidental activation
-safe_mode = true
-```
-
-## Certification Status
-
-### Input-Method-V2
-- ⚠️ **KDE Plasma:** Experimental; no release certification published
-- ⚠️ **GNOME:** Experimental; no release certification published
-- ⚠️ **Sway/Hyprland:** Experimental and compositor-dependent; no release certification published
-- ⚠️ **CJK (Chinese, Japanese, Korean):** Active composition support is not implemented
-
-### Evdev
-- ✅ **KDE Plasma:** Works with input group
-- ✅ **Sway/Hyprland:** Works with input group
-- ⚠️ **GNOME:** Partial support (requires workarounds)
-- ❌ **Password fields:** Always visible (inherent limitation)
-
-## Conclusion
-
-**For privacy-sensitive deployments:** Prefer Input-Method-V2 after checking
-the certification matrix for the target compositor and clients. It is simpler
-and safer by design, but it is not a universal compatibility guarantee.
-
-**For advanced users:** Understand the tradeoff. Evdev is faster and captures more keys, but requires permission escalation and exposes password input.
-
-**For admins:** Enforce Input-Method-V2 in policy unless there's a specific business case for Evdev. The security cost is not worth the arrow-key convenience for most deployments.
-
-**The fundamental insight:** There is no universally optimal choice. Different deployment contexts require different decisions. WayExpand supports both; it's up to the user to choose based on their risk tolerance and needs.
+- Experimental on every desktop, with no release certification published
+- Offered only where WayExpand can read the keyboard layout; see the
+  desktop notes in [GETTING_STARTED.md](GETTING_STARTED.md)
+- Password fields are always visible to it; this cannot be fixed

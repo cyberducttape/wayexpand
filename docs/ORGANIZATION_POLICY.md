@@ -96,7 +96,8 @@ require_composition_aware = false
 # Refuse explicit snippet inserts unless they name the exact focused window
 # (`wayexpand insert --verified` or the quick-insert picker). Plain
 # `wayexpand insert` is best-effort: it targets whatever is focused when the
-# daemon types. Requires a window tracker with exact identity (KWin).
+# daemon types. Requires a window tracker that identifies the focused window
+# exactly; where none can, every insert is refused.
 require_verified_insert_target = false
 
 # Maximum replacement text size in bytes (0 = unlimited)

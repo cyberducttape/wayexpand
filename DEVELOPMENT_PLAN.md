@@ -1,5 +1,9 @@
 # Production Readiness Development Plan
 
+> **Historical record, last updated 2026-10-31.** Current open work is in
+> [docs/ROADMAP.md](docs/ROADMAP.md) and current release evidence in
+> [docs/CERTIFICATION_MATRIX.md](docs/CERTIFICATION_MATRIX.md).
+
 This plan uses the repository's production acceptance checklist, compositor
 certification matrix, CI workflows, and open GitHub issues as its inputs. A
 milestone is complete only when its acceptance evidence is recorded in

@@ -80,7 +80,13 @@ users who maintain configuration files by hand.
   - `backend-evdev` — evdev (capture only; active-seat ACL by default, or explicit `input` group fallback)
   - `backend-libei` — libei/EIS (output only, portal-mediated)
   - `backend-wlroots` — wlroots virtual-keyboard (output only)
+  - `backend-ibus` — IBus engine (capture + output)
+  - `backend-x11` — X11 window tracking, XTEST output and XKB layout source
   - `backend-kwin-window` — KWin window tracking (D-Bus)
+  - `backend-gnome-window` — reads the bundled GNOME Shell extension
+  - `backend-ipc-window` — Sway, Hyprland and niri window tracking (IPC)
+  - `backend-cosmic-window`, `backend-toplevel-window` — COSMIC, and labwc/Wayfire, window tracking
+  - `backend-selection` — route catalog and automatic choice
 
 **Key principle:** Backend auto-selection is conservative and explainable; use `wayexpand explain-backend` or explicit `--source`/`--backend` flags.
 
@@ -285,39 +291,31 @@ Versions must match across:
 Use `scripts/prepare-release.sh` to update all at once.
 
 **After release:**
-- Push tags to GitHub
-- Create release notes
-- Update `CHANGELOG.md`
-- Announce in discussions
+- Update `packaging/release-status.json` and regenerate the install status
+  (see [PACKAGING.md](PACKAGING.md))
 
 See `docs/RELEASING.md` for full details.
 
 ## Commit Message Guidelines
 
-**Style:** Clear, descriptive, present tense
+**Style:** An imperative subject line without a type prefix, then a body that
+explains what changed and why (see [CONTRIBUTING.md](../CONTRIBUTING.md))
 
 **Format:**
 ```
-category: short summary
+Short summary in the imperative
 
-Longer explanation if needed. Mention issue numbers.
-Use conventional commits when appropriate: feat:, fix:, docs:, test:, refactor:
+What changed and why. Mention issue numbers.
 
 Lines should be <80 characters for readability.
 ```
 
 **Examples:**
 ```
-fix(P0): correct safe_mode policy enforcement
+Fail closed when evdev output monitor is absent
 
-The safe_mode parameter was not being respected in policy checks.
-This ensures violations are logged in audit mode but only enforced
-when safe_mode=true. Fixes #42.
-
-feat: add doctor --fix for safe corrections
-
-Adds a new --fix flag that suggests and applies user-level corrections
-like group membership for evdev, without modifying system configuration.
+Without the monitor the daemon cannot tell its own output from typed
+text, so it now refuses the route instead of expanding blindly.
 ```
 
 ## Contributing Backend Integrations
@@ -334,16 +332,23 @@ like group membership for evdev, without modifying system configuration.
 
 **Example trait implementation:**
 ```rust
-use wayexpand_core::InputSource;
+use wayexpand_core::{InputEvent, InputSource, InputSourceError};
 
 pub struct MyBackend {
     // State
 }
 
 impl InputSource for MyBackend {
-    fn capture(&mut self) -> io::Result<InputEvent> {
-        // Implement capture logic
+    fn name(&self) -> &'static str {
+        "my-backend"
     }
+
+    fn next_event(&mut self) -> Result<InputEvent, InputSourceError> {
+        // Return the next captured event
+    }
+
+    // `capabilities()` defaults to claiming nothing. Override it only for
+    // guarantees the backend really provides.
 }
 ```
 

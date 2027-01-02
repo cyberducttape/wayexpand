@@ -231,8 +231,9 @@ def render(matrix: dict[str, object], route_catalog: dict[str, object]) -> str:
         if not isinstance(tracker, str) or not tracker:
             raise ValueError(f"{target_id}: window_tracker must be a non-empty string")
         # "implemented": the tracker ships and is tested headlessly, but no
-        # real-session evidence exists yet.
-        if app_filter not in {"supported", "implemented", "unavailable"}:
+        # real-session evidence exists yet. "withheld": the tracker ships, but
+        # the daemon withholds application identity, so filters never match.
+        if app_filter not in {"supported", "implemented", "withheld", "unavailable"}:
             raise ValueError(f"{target_id}: invalid application_filter status")
         if certification not in VALID_CERTIFICATION:
             raise ValueError(f"{target_id}: invalid certification_status")
@@ -281,6 +282,7 @@ def render(matrix: dict[str, object], route_catalog: dict[str, object]) -> str:
         app_label = {
             "supported": "Available in declared path",
             "implemented": "Implemented; awaiting real-session evidence",
+            "withheld": "Withheld; app filters fail closed",
             "unavailable": "Unavailable",
         }[app_filter]
         observation_label = {

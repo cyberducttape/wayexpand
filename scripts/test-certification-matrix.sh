@@ -27,7 +27,7 @@ jq -e '
   ([.targets[] | select(.id == "sway" and .application_filter == "implemented" and .window_tracker == "Sway IPC window events (headless runtime gate: Sway e2e)")] | length == 1) and
   ([.targets[] | select(.id == "hyprland" and .application_filter == "implemented" and .window_tracker == "Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run)")] | length == 1) and
   ([.targets[] | select(.id == "cosmic" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
-  ([.targets[] | select(.id == "cosmic" and .application_filter == "implemented" and (.window_tracker | startswith("COSMIC toplevel info")))] | length == 1) and
+  ([.targets[] | select(.id == "cosmic" and .application_filter == "withheld" and (.window_tracker | startswith("COSMIC toplevel info")))] | length == 1) and
   ([.targets[] | select(.id == "niri" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
   ([.targets[] | select(.id == "niri" and .application_filter == "implemented" and (.window_tracker | startswith("niri IPC")))] | length == 1) and
   ([.targets[] | select(.id == "labwc" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
