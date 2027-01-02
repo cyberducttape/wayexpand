@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroizing;
 
 use super::{input_generation_matches, ExpansionEngine, MatchPlan, SensitiveText};
 use crate::config::capitalize_first_letter;
@@ -269,27 +271,42 @@ pub(super) fn apply_case_style<'a>(typed: &str, text: Cow<'a, str>) -> Cow<'a, s
 /// Apply case propagation to an owned sensitive output without allowing an
 /// intermediate plaintext `String` to be dropped unwiped.
 pub(super) fn apply_case_style_sensitive(typed: &str, text: SensitiveText) -> SensitiveText {
-    match CaseStyle::classify(typed) {
-        CaseStyle::Lower | CaseStyle::Mixed => text,
-        CaseStyle::Upper => {
-            let transformed = text.to_uppercase();
-            drop(text);
-            transformed.into()
-        }
-        CaseStyle::Title => {
-            let transformed = capitalize_first_letter(&text);
-            drop(text);
-            transformed.into()
-        }
-    }
+    CaseStyle::classify(typed).apply(text)
+}
+
+/// [`apply_case_style_sensitive`] for text with a `{{cursor}}` position,
+/// given in grapheme clusters from the end. Recasing can change how many
+/// clusters follow the cursor (`ß` becomes `SS`), so the distance is counted
+/// again in the recased text.
+pub(super) fn apply_case_style_with_cursor(
+    typed: &str,
+    text: SensitiveText,
+    cursor_offset: Option<usize>,
+) -> (SensitiveText, Option<usize>) {
+    let moved = cursor_offset.map(|offset| {
+        let tail_bytes: usize = text.graphemes(true).rev().take(offset).map(str::len).sum();
+        let (head, tail) = text.split_at(text.len() - tail_bytes);
+        let recased = match CaseStyle::classify(typed) {
+            CaseStyle::Upper => Zeroizing::new(tail.to_uppercase()),
+            // Only the first letter changes, and only if the cursor is
+            // before it.
+            CaseStyle::Title if !head.chars().any(char::is_alphabetic) => {
+                Zeroizing::new(capitalize_first_letter(tail))
+            }
+            _ => return offset,
+        };
+        recased.graphemes(true).count()
+    });
+    (apply_case_style_sensitive(typed, text), moved)
 }
 
 /// The casing shape of the alphabetic characters in a typed trigger.
 ///
 /// Mixed-case names are deliberately kept unchanged: a trigger such as
 /// `iPhone` or `PowerShell` does not communicate a reliable recasing rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaseStyle {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStyle {
     Lower,
     Upper,
     Title,
@@ -297,7 +314,17 @@ enum CaseStyle {
 }
 
 impl CaseStyle {
-    fn classify(value: &str) -> Self {
+    /// `text` as a `propagate_case` snippet whose trigger was typed in this
+    /// style inserts it.
+    pub fn apply(self, text: SensitiveText) -> SensitiveText {
+        match self {
+            Self::Lower | Self::Mixed => text,
+            Self::Upper => text.to_uppercase().into(),
+            Self::Title => capitalize_first_letter(&text).into(),
+        }
+    }
+
+    pub(super) fn classify(value: &str) -> Self {
         let mut first = None;
         let mut letter_count = 0usize;
         let mut all_lowercase = true;
@@ -405,16 +432,12 @@ impl ExpansionEngine {
     ///
     /// `generation` is the input generation the command was queued against.
     /// The session must not have entered a paused or sensitive state while the
-    /// command was running, and the output must fit the configured limit.
-    pub(super) fn postflight_allows(&self, generation: u64, output: &str) -> bool {
-        let max_size = self.config.organization.max_replacement_size;
-        if max_size > 0 && output.len() > max_size {
-            return false;
-        }
-        if !input_generation_matches(generation, self.input_generation) {
-            return false;
-        }
-        !self.sensitive_focus && !self.user_paused
+    /// command was running. The size limit is checked on the finished text
+    /// (see `finalize_output`).
+    pub(super) fn postflight_allows(&self, generation: u64) -> bool {
+        input_generation_matches(generation, self.input_generation)
+            && !self.sensitive_focus
+            && !self.user_paused
     }
 
     /// Build the side-effect-free plan shared by immediate and deferred paths.

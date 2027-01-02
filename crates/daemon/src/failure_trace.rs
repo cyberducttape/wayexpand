@@ -920,6 +920,7 @@ mod tests {
                 command_backed: false,
                 undoable: false,
                 folded_suffix_chars: 0,
+                reservation: None,
             },
         );
         let _trace_id = traced.record_outcome(&report.outcome, &report.phases, report.progress);
@@ -960,6 +961,7 @@ mod tests {
                 command_backed: false,
                 undoable: false,
                 folded_suffix_chars: 0,
+                reservation: None,
             },
         );
         assert!(report.outcome.is_output_acknowledged());
@@ -1045,6 +1047,7 @@ mod tests {
                 command_backed: false,
                 undoable: false,
                 folded_suffix_chars: 0,
+                reservation: None,
             },
         );
         assert!(matches!(

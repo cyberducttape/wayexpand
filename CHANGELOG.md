@@ -4,6 +4,52 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: several ways an expansion could erase or misplace nearby text:
+  - When the character that completed one trigger was a trigger itself
+    (`brb` followed by `~`), both were replaced on the same key. If the
+    first moved the cursor with `{{cursor}}`, ran a command or went through
+    IBus, the second landed in the wrong place. One key now gives one
+    replacement; the second trigger expands on the next key, and stays as
+    typed after a replacement that moved the cursor.
+  - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
+    after the trigger still counted as the text before the cursor, so
+    typing on could complete a trigger that was not there.
+  - When an expansion was refused or its command did not finish, the trigger
+    was put back after its delimiter. The next delimiter could then match it
+    again and erase one character too few, and another word-boundary trigger
+    typed right after it did not expand.
+  - Inserting a snippet with the picker or `wayexpand insert` in the middle
+    of a typed trigger did not break the trigger, so finishing it erased the
+    end of the inserted text.
+  - Keys typed while a replacement waited for the trigger key's release were
+    not remembered as the text before the cursor, so the next trigger could
+    match without them and erase the wrong characters.
+  - When one key typed several characters (a Compose sequence), a trigger in
+    the middle of them was replaced although it no longer ended the text.
+    Only a trigger at the end is replaced now.
+  - A command that finished after its trigger had been typed again settled
+    the new trigger instead of its own.
+  - If the success of one replacement was reported twice, the second report
+    could clear a newer, partly typed trigger, replace the newer undo record
+    and count the use again. Each match is now settled once.
+- Fix: `max_replacement_size` and the administrator's limit now apply to the
+  text that is inserted. With `propagate_case`, upper-casing can lengthen
+  some letters, and such text could exceed the limit.
+- Fix: with `propagate_case`, `{{cursor}}` ended up one place off when
+  upper-casing changed the length of the text (`ß` becomes `SS`), and
+  snippets that open a form ignored the setting. The form's preview now
+  shows the casing that is inserted.
+- Fix: `d` and `w` offsets in local and named time zones (`{{local_date+1d}}`,
+  `{{date+90d@Europe/Berlin}}`) were 24-hour steps, so around midnight a
+  date across a daylight saving change could be one day off. They are now
+  calendar days at the same clock time; `h` and `m` stay elapsed time. A
+  clock time that is shown twice as clocks go back means the first, and one
+  that is skipped as they go forward moves on by what was skipped.
+- Fix: a snippet ending in `{{cursor}}` was refused on routes that cannot move
+  the cursor even if the character typed after the trigger joined the one
+  before the cursor, so that no move was needed.
+- Fix: the GUI's matcher preview placed the cursor inside emoji made of
+  several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile
   recover`, or another library owned the profiles directory, the GUI still
   offered Switch, Create and the app assignments, which then failed, and

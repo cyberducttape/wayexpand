@@ -1520,18 +1520,18 @@ enum Variable {
     Clock(String),
     ClockOffset {
         base: String,
-        offset: i64,
+        offset: ClockOffset,
     },
     FormattedClock {
         base: String,
-        offset: i64,
+        offset: ClockOffset,
         format: String,
     },
     /// `date@ZONE`, `datetime+1d@ZONE:FORMAT`: a UTC clock base shown in an
     /// IANA time zone from the system's tz database.
     ZonedClock {
         base: String,
-        offset: i64,
+        offset: ClockOffset,
         zone: jiff::tz::TimeZone,
         format: Option<String>,
     },
@@ -1748,9 +1748,8 @@ fn evaluate<'a>(
             RenderValue::owned(format_clock(base, context.unix_timestamp).ok_or_else(overflow)?)
         }
         Variable::ClockOffset { base, offset } => {
-            let adjusted = context
-                .unix_timestamp
-                .checked_add_signed(*offset)
+            let adjusted = offset
+                .apply(context.unix_timestamp, &ClockZone::of(base))
                 .ok_or_else(overflow)?;
             RenderValue::owned(format_clock(base, adjusted).ok_or_else(overflow)?)
         }
@@ -1759,9 +1758,8 @@ fn evaluate<'a>(
             offset,
             format,
         } => {
-            let timestamp = context
-                .unix_timestamp
-                .checked_add_signed(*offset)
+            let timestamp = offset
+                .apply(context.unix_timestamp, &ClockZone::of(base))
                 .ok_or_else(overflow)?;
             let utc_offset = if base.starts_with("local_") {
                 Some(local_utc_offset(timestamp).ok_or_else(overflow)?)
@@ -1780,13 +1778,12 @@ fn evaluate<'a>(
             zone,
             format,
         } => {
-            let timestamp = context
-                .unix_timestamp
-                .checked_add_signed(*offset)
+            let zone = ClockZone::Named(zone);
+            let timestamp = offset
+                .apply(context.unix_timestamp, &zone)
                 .ok_or_else(overflow)?;
             let signed = i64::try_from(timestamp).map_err(|_| overflow())?;
-            let instant = jiff::Timestamp::from_second(signed).map_err(|_| overflow())?;
-            let utc_offset = i64::from(zone.to_offset(instant).seconds());
+            let utc_offset = zone.utc_offset(timestamp).ok_or_else(overflow)?;
             RenderValue::owned(match format {
                 Some(format) => {
                     crate::template_dynamic::format_date(format, signed, Some(utc_offset))?
@@ -2102,12 +2099,12 @@ impl CompiledTemplate {
 }
 
 /// A formatted clock variable, `date:FORMAT` or `local_date+1d:FORMAT`:
-/// its base name, offset in seconds, and format. Every clock base accepts a
+/// its base name, offset, and format. Every clock base accepts a
 /// format; the base only chooses UTC or local time.
-fn formatted_clock_spec(name: &str) -> Option<(&str, i64, &str)> {
+fn formatted_clock_spec(name: &str) -> Option<(&str, ClockOffset, &str)> {
     let (spec, format) = name.split_once(':')?;
     let spec = spec.trim();
-    let (base, offset) = parse_offset_variable(spec).unwrap_or((spec, 0));
+    let (base, offset) = parse_offset_variable(spec).unwrap_or((spec, ClockOffset::default()));
     matches!(
         base,
         "date" | "time" | "datetime" | "local_date" | "local_time" | "local_datetime"
@@ -2116,16 +2113,16 @@ fn formatted_clock_spec(name: &str) -> Option<(&str, i64, &str)> {
 }
 
 /// A zoned clock variable, `date@ZONE`, `date+1d@ZONE` or `date@ZONE:FORMAT`:
-/// its base name, offset in seconds, zone name, and format. The zone comes
+/// its base name, offset, zone name, and format. The zone comes
 /// after the offset because zone names contain `-` and `+` (`Etc/GMT-5`).
-fn zoned_clock_spec(name: &str) -> Option<(&str, i64, &str, Option<&str>)> {
+fn zoned_clock_spec(name: &str) -> Option<(&str, ClockOffset, &str, Option<&str>)> {
     let (spec, format) = match name.split_once(':') {
         Some((spec, format)) => (spec, Some(format)),
         None => (name, None),
     };
     let (clock, zone) = spec.split_once('@')?;
     let clock = clock.trim();
-    let (base, offset) = parse_offset_variable(clock).unwrap_or((clock, 0));
+    let (base, offset) = parse_offset_variable(clock).unwrap_or((clock, ClockOffset::default()));
     is_clock_base(base).then_some((base, offset, zone.trim(), format))
 }
 
@@ -2144,14 +2141,107 @@ fn time_zone(name: &str) -> Result<jiff::tz::TimeZone, TemplateError> {
     jiff::tz::db().get(name).map_err(|_| unknown())
 }
 
+/// The offset of a clock variable. Days and weeks are calendar days: the
+/// same clock time on another date, whatever daylight saving time does in
+/// between. As 24-hour steps, `{{local_date+1d}}` skipped a day late in the
+/// evening before clocks went forward and stayed on the same one early on
+/// the day they went back. Hours and minutes are elapsed time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ClockOffset {
+    days: i64,
+    seconds: i64,
+}
+
+impl ClockOffset {
+    /// `timestamp` moved by this offset in `zone`. `None` if the result
+    /// cannot be represented.
+    fn apply(self, timestamp: u64, zone: &ClockZone<'_>) -> Option<u64> {
+        if self.days == 0 {
+            return timestamp.checked_add_signed(self.seconds);
+        }
+        // The target clock time, in seconds as if it were UTC.
+        let clock = i64::try_from(timestamp)
+            .ok()?
+            .checked_add(zone.utc_offset(timestamp)?)?
+            .checked_add(self.days.checked_mul(86_400)?)?;
+        zone.instant(clock)
+    }
+}
+
+/// The zone a clock variable is shown in.
+enum ClockZone<'a> {
+    Utc,
+    /// The system's zone, from libc so that a change of it is followed.
+    System,
+    Named(&'a jiff::tz::TimeZone),
+}
+
+impl ClockZone<'_> {
+    /// The zone of an unzoned clock variable.
+    fn of(base: &str) -> Self {
+        if base.starts_with("local_") {
+            Self::System
+        } else {
+            Self::Utc
+        }
+    }
+
+    /// Seconds east of UTC at an instant.
+    fn utc_offset(&self, timestamp: u64) -> Option<i64> {
+        match self {
+            Self::Utc => Some(0),
+            Self::System => local_utc_offset(timestamp),
+            Self::Named(zone) => {
+                let instant = jiff::Timestamp::from_second(i64::try_from(timestamp).ok()?).ok()?;
+                Some(i64::from(zone.to_offset(instant).seconds()))
+            }
+        }
+    }
+
+    /// The instant a clock in this zone shows `clock` (seconds as if it were
+    /// UTC). A time shown twice, as clocks go back, means the first; a time
+    /// skipped as they go forward moves on by what was skipped. This is the
+    /// rule of RFC 5545 calendars and jiff's "compatible"; it depends only
+    /// on the time asked for, not on the offset of today.
+    fn instant(&self, clock: i64) -> Option<u64> {
+        match self {
+            Self::Utc => u64::try_from(clock).ok(),
+            Self::System => instant_from_offsets(clock, local_utc_offset),
+            Self::Named(zone) => {
+                let civil =
+                    jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::from_second(clock).ok()?);
+                let instant = zone.to_ambiguous_timestamp(civil).compatible().ok()?;
+                u64::try_from(instant.as_second()).ok()
+            }
+        }
+    }
+}
+
+/// [`ClockZone::instant`] for a zone known only by its offset at an instant.
+/// UTC offsets are within 14 hours of zero, so one a day on either side of
+/// the clock time is the offset before and after any change near it.
+fn instant_from_offsets(clock: i64, utc_offset: impl Fn(u64) -> Option<i64>) -> Option<u64> {
+    let offset_at = |instant: i64| utc_offset(u64::try_from(instant.max(0)).ok()?);
+    let before = offset_at(clock.checked_sub(86_400)?)?;
+    let after = offset_at(clock.checked_add(86_400)?)?;
+    // The earlier instant first: a larger offset is further ahead of UTC.
+    for offset in [before.max(after), before.min(after)] {
+        let instant = clock.checked_sub(offset)?;
+        if offset_at(instant)? == offset {
+            return u64::try_from(instant).ok();
+        }
+    }
+    u64::try_from(clock.checked_sub(before)?).ok()
+}
+
 /// Parses a variable name of the form `<base><sign><magnitude><unit>` (e.g.
 /// `date+3d`, `datetime-90m`) into the base variable name and a signed
-/// offset in seconds. Returns `None` for anything that doesn't match this
+/// offset. Returns `None` for anything that doesn't match this
 /// shape -- including on any arithmetic overflow -- so the caller falls
 /// through to the same "unknown variable" error as any other typo, rather
 /// than risking a panic on adversarial input (e.g. an imported Espanso
 /// library is not a fully trusted source).
-fn parse_offset_variable(name: &str) -> Option<(&str, i64)> {
+fn parse_offset_variable(name: &str) -> Option<(&str, ClockOffset)> {
     let sign_position = name.rfind(['+', '-'])?;
     let (base, rest) = name.split_at(sign_position);
     if base.is_empty() {
@@ -2165,15 +2255,18 @@ fn parse_offset_variable(name: &str) -> Option<(&str, i64)> {
         return None;
     }
     let magnitude: i64 = magnitude_str.parse().ok()?;
-    let unit_seconds: i64 = match unit {
-        'd' => 86_400,
-        'w' => 7 * 86_400,
-        'h' => 3_600,
-        'm' => 60,
+    let magnitude = if negative { -magnitude } else { magnitude };
+    let (mut days, mut seconds) = (0, 0);
+    match unit {
+        'd' => days = magnitude,
+        'w' => days = magnitude.checked_mul(7)?,
+        'h' => seconds = magnitude.checked_mul(3_600)?,
+        'm' => seconds = magnitude.checked_mul(60)?,
         _ => return None,
-    };
-    let offset = magnitude.checked_mul(unit_seconds)?;
-    Some((base, if negative { -offset } else { offset }))
+    }
+    // The same bound for every unit: what fits in seconds.
+    days.checked_mul(86_400)?;
+    Some((base, ClockOffset { days, seconds }))
 }
 
 /// Renders `template` like [`render_template`], additionally accepting one
@@ -2809,15 +2902,20 @@ mod tests {
             ),
             "2024-07-02"
         );
-        // An offset across a DST change takes the offset of the target day.
+        // A day offset across a DST change keeps the clock time; hours are
+        // elapsed time.
         let winter = TemplateContext {
             unix_timestamp: 1_704_110_400, // 2024-01-01T12:00:00Z
             ..TemplateContext::default()
         };
         assert_eq!(render("{{time@America/New_York}}", &winter), "07:00:00");
         assert_eq!(
-            render("{{time+182d@America/New_York}}", &winter),
-            "08:00:00"
+            render("{{datetime+182d@America/New_York}}", &winter),
+            "2024-07-01T07:00:00-04:00"
+        );
+        assert_eq!(
+            render("{{datetime+4368h@America/New_York}}", &winter),
+            "2024-07-01T08:00:00-04:00"
         );
         // Zone names with `-` keep working, and so do formats.
         assert_eq!(
@@ -2829,6 +2927,130 @@ mod tests {
             render("{{date+1d@Asia/Tokyo:%Y-%m-%d}}", &summer),
             "2024-07-02"
         );
+    }
+
+    #[test]
+    fn day_offsets_are_calendar_days_across_clock_changes() {
+        let render = |template: &str, unix_timestamp: u64| {
+            render_template(
+                template,
+                &TemplateContext {
+                    unix_timestamp,
+                    ..TemplateContext::default()
+                },
+            )
+            .unwrap()
+        };
+        // Berlin: clocks go forward on 2026-03-29 and back on 2026-10-25.
+        let before_spring = 1_774_737_000; // 2026-03-28 23:30 +01:00
+        assert_eq!(
+            render("{{datetime@Europe/Berlin}}", before_spring),
+            "2026-03-28T23:30:00+01:00"
+        );
+        assert_eq!(
+            render("{{date+1d@Europe/Berlin}}", before_spring),
+            "2026-03-29"
+        );
+        assert_eq!(
+            render("{{date+1w@Europe/Berlin}}", before_spring),
+            "2026-04-04"
+        );
+        let autumn = 1_792_881_000; // 2026-10-25 00:30 +02:00
+        assert_eq!(
+            render("{{datetime@Europe/Berlin}}", autumn),
+            "2026-10-25T00:30:00+02:00"
+        );
+        assert_eq!(render("{{date+1d@Europe/Berlin}}", autumn), "2026-10-26");
+        assert_eq!(
+            render("{{date-1d@Europe/Berlin}}", autumn + 86_400),
+            "2026-10-24"
+        );
+        // 02:30 happens twice on 2026-10-25. Both directions mean the first.
+        let summer = 1_792_801_800; // 2026-10-24 02:30 +02:00
+        let winter = summer + 49 * 3_600; // 2026-10-26 02:30 +01:00
+        assert_eq!(
+            render("{{datetime@Europe/Berlin}}", winter),
+            "2026-10-26T02:30:00+01:00"
+        );
+        for (template, start) in [
+            ("{{datetime+1d@Europe/Berlin}}", summer),
+            ("{{datetime-1d@Europe/Berlin}}", winter),
+        ] {
+            assert_eq!(render(template, start), "2026-10-25T02:30:00+02:00");
+        }
+        // Lord Howe goes back half an hour on 2026-04-05: 01:45 is shown
+        // twice, first at +11:00.
+        let lord_howe = 1_775_227_500; // 2026-04-04 01:45 +11:00
+        assert_eq!(
+            render("{{datetime@Australia/Lord_Howe}}", lord_howe),
+            "2026-04-04T01:45:00+11:00"
+        );
+        for (template, start) in [
+            ("{{datetime+1d@Australia/Lord_Howe}}", lord_howe),
+            (
+                "{{datetime-1d@Australia/Lord_Howe}}",
+                lord_howe + 2 * 86_400 + 1_800,
+            ),
+        ] {
+            assert_eq!(render(template, start), "2026-04-05T01:45:00+11:00");
+        }
+        // 02:30 does not exist on 2026-03-29, so the clock shows 03:30.
+        let skipped = before_spring - 21 * 3_600; // 2026-03-28 02:30 +01:00
+        assert_eq!(
+            render("{{datetime+1d@Europe/Berlin}}", skipped),
+            "2026-03-29T03:30:00+02:00"
+        );
+    }
+
+    /// The system zone is read through libc, named ones through jiff. Both
+    /// must place every clock time at the same instant.
+    #[test]
+    fn system_and_named_zones_agree_on_every_clock_time() {
+        for name in [
+            "UTC",
+            "Europe/Berlin",
+            "America/New_York",
+            "Australia/Lord_Howe", // changes by 30 minutes
+            "Asia/Kathmandu",
+            "America/Havana", // changes at midnight
+            "Pacific/Apia",   // skipped 2011-12-30 altogether
+        ] {
+            let zone = jiff::tz::db().get(name).unwrap();
+            let named = ClockZone::Named(&zone);
+            for start in [1_324_900_000_i64, 1_767_225_600] {
+                // Every quarter of an hour for a year and a bit.
+                for step in 0..36_000 {
+                    let clock = start + step * 900;
+                    assert_eq!(
+                        instant_from_offsets(clock, |instant| named.utc_offset(instant)),
+                        named.instant(clock),
+                        "{name} {clock}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn day_offsets_fail_cleanly_outside_the_representable_range() {
+        for template in [
+            "{{date-30000d@Europe/Berlin}}",
+            "{{local_date-30000d}}",
+            "{{date+99999999999d@Europe/Berlin}}",
+            "{{local_date+106751991167300d}}",
+        ] {
+            assert!(
+                render_template(
+                    template,
+                    &TemplateContext {
+                        unix_timestamp: 1_792_801_800,
+                        ..TemplateContext::default()
+                    }
+                )
+                .is_err(),
+                "{template}"
+            );
+        }
     }
 
     #[test]

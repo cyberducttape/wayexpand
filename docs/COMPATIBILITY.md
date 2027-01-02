@@ -1498,6 +1498,8 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   casing to the replacement (e.g. trigger `:sig` typed as `:SIG` yields an
   uppercased replacement). Off by default, so existing configs are
   unaffected; matching stays strictly literal unless a snippet opts in.
+  It also applies to command output and to snippets that open a form,
+  including the values entered there.
 - `Settings::undo_chord` (string or absent, default absent) — a key chord
   (e.g. `"Ctrl+Z"`) reserved for undo after a replacement is verified in the
   target application. Backend output acknowledgment alone is not enough. The
