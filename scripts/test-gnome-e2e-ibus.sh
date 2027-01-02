@@ -167,5 +167,80 @@ process 101 ibus-daemon S 1200
 STEP
 expect refused 'changed while it was checked'
 
+start_case 'the --xim daemon exits during the engine query'
+process 102 ibus-daemon S 1001 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+gone 102
+STEP
+expect refused ''
+
+start_case 'the --xim daemon becomes a zombie during the engine query'
+process 102 ibus-daemon S 1001 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+process 102 ibus-daemon Z 1001
+STEP
+expect refused 'no ibus-daemon runs'
+
+start_case 'the --xim PID is reused during every engine query'
+process 102 ibus-daemon S 1001 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+echo asked >>"$FIXTURE/queries"
+process 102 ibus-daemon S "$((1200 + $(wc -l <"$FIXTURE/queries")))" --xim
+STEP
+expect refused 'changed while it was checked'
+
+# One change is retried: the new daemon needs its own successful query.
+start_case 'the --xim PID is reused during one engine query'
+process 102 ibus-daemon S 1001 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+echo asked >>"$FIXTURE/queries"
+process 102 ibus-daemon S 1200 --xim
+STEP
+expect accepted ''
+queries=$(wc -l <"$FIXTURE/queries")
+if [ "$queries" -ne 2 ]; then
+    echo "FAIL $label: accepted after $queries engine queries, expected 2" >&2
+    failed=1
+fi
+
+start_case 'the address file moves to another daemon during the engine query'
+process 102 ibus-daemon S 1001 --xim
+process 103 ibus-daemon S 1100 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+echo asked >>"$FIXTURE/queries"
+named "$((102 + $(wc -l <"$FIXTURE/queries") % 2))"
+STEP
+expect refused ''
+
+start_case 'the named --xim process is not an ibus-daemon'
+process 102 bash S 1001 --xim
+named 102
+expect refused 'no ibus-daemon runs'
+
+start_case 'the named --xim daemon has exited'
+process 102 ibus-daemon Z 1001
+named 102
+expect refused 'no ibus-daemon runs'
+
+start_case 'a retiring startup daemon does not block its replacement'
+process 101 ibus-daemon S 900 --panel disable
+process 102 ibus-daemon S 1001 --xim
+named 102
+cat >"$FIXTURE/while-asked" <<'STEP'
+. "${0%/bin/ibus}/table.sh"
+gone 101
+STEP
+expect accepted ''
+
 [ "$failed" -eq 0 ] || exit 1
 printf '%s\n' 'GNOME acceptance IBus wait passed'
