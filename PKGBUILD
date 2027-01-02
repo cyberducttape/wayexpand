@@ -28,7 +28,7 @@ optdepends=(
 # The tests read the system tz database.
 checkdepends=('tzdata')
 source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.9/wayexpand-1.3.9.tar.gz")
-sha256sums=('c7865d63a8b16d063bc0d4b7b77f5a0cbb6a765ab58378e8416f5ce34f75c98a')
+sha256sums=('70ed6a6f711b39cbfe0de85f0b9eb4e48bf3ca8fbd98dc8d21fa322c28206886')
 conflicts=('wayexpand-git')
 
 prepare() {

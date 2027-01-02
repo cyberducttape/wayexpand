@@ -13,7 +13,8 @@ All notable changes to WayExpand are documented here.
   after a trigger, a key pressed while output starts, refused or late
   results, `{{cursor}}` beside typed text, and undo after text that cannot be
   undone. Size limits apply to the text that is inserted, and `+1d` in dates
-  is a calendar day across daylight saving changes.
+  is a calendar day across daylight saving changes. The Delete key is passed
+  on as a key instead of being taken for typed text.
 - **Terminals beside IBus (experimental).** `wayexpand setup --backend ibus
   --terminals` lets IBus expand in terminals too, including Konsole, without
   a second capture service. A new opt-in setting,
@@ -74,7 +75,7 @@ All notable changes to WayExpand are documented here.
 - The status schema is now 49. The daemon units allow 15 seconds to
   stop.
 
-Full notes: `CHANGELOG.md` at commit `843d11d2`.
+Full notes: `CHANGELOG.md` at commit `777f11ac`.
 
 ## [1.3.8] - 2026-12-24
 

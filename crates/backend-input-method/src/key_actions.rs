@@ -166,7 +166,8 @@ pub fn key_action(keyboard_state: &State, key: u32) -> Option<KeyAction> {
                 "\n"
             }))
         }
-        Some(raw_keysym) if raw_keysym == xkeysym::key::Escape => Some(KeyAction::Unsupported),
+        // XKB gives Escape, Delete and Linefeed a control character, but the
+        // application acts on the key; the character is not text.
         Some(_) => symbol
             .as_ref()
             .and_then(|keysym| keysym.key_char())
@@ -177,6 +178,11 @@ pub fn key_action(keyboard_state: &State, key: u32) -> Option<KeyAction> {
                     .filter(|text| !text.is_empty())
                     .and_then(|text| String::from_utf8(text).ok())
                     .map(KeyAction::Text)
+            })
+            .filter(|action| match action {
+                KeyAction::Character(character) => !character.is_control(),
+                KeyAction::Text(text) => !text.contains(char::is_control),
+                _ => true,
             })
             .or(Some(KeyAction::Unsupported)),
     }
