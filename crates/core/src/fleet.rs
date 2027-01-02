@@ -852,17 +852,8 @@ impl FleetConfig {
             match fs::metadata(&path) {
                 Ok(metadata) => {
                     b"present".hash(&mut hasher);
-                    metadata.file_type().is_file().hash(&mut hasher);
-                    metadata.len().hash(&mut hasher);
-                    metadata.modified().ok().hash(&mut hasher);
-                    metadata.ino().hash(&mut hasher);
-                    metadata.dev().hash(&mut hasher);
-                    metadata.ctime().hash(&mut hasher);
-                    metadata.ctime_nsec().hash(&mut hasher);
-                    // A permission repair can share a coarse clock tick with
-                    // the previous change and leave the ctime as it was.
-                    metadata.mode().hash(&mut hasher);
-                    metadata.uid().hash(&mut hasher);
+                    let changed = (metadata.ctime(), metadata.ctime_nsec());
+                    hash_source_metadata(&metadata, changed, &mut hasher);
                 }
                 Err(error) => {
                     b"unreadable".hash(&mut hasher);
@@ -1705,9 +1696,46 @@ impl ConfigMerger {
     }
 }
 
+/// `changed` is the file's change time. A permission repair can share a coarse
+/// clock tick with the previous change and leave that as it was, so the mode
+/// and owner count themselves.
+fn hash_source_metadata(metadata: &fs::Metadata, changed: (i64, i64), hasher: &mut impl Hasher) {
+    metadata.file_type().is_file().hash(hasher);
+    metadata.len().hash(hasher);
+    metadata.modified().ok().hash(hasher);
+    metadata.ino().hash(hasher);
+    metadata.dev().hash(hasher);
+    changed.hash(hasher);
+    metadata.mode().hash(hasher);
+    metadata.uid().hash(hasher);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_repair_changes_the_layer_signature_within_one_clock_tick() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-layer-signature-{}.toml",
+            std::process::id()
+        ));
+        fs::write(&path, "").unwrap();
+        let signature = |mode| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let mut hasher = DefaultHasher::new();
+            // Every change in the same tick.
+            hash_source_metadata(&fs::metadata(&path).unwrap(), (1, 0), &mut hasher);
+            hasher.finish()
+        };
+        let insecure = signature(0o666);
+        let repaired = signature(0o600);
+        assert_ne!(insecure, repaired);
+        assert_eq!(signature(0o666), insecure);
+        assert_eq!(signature(0o600), repaired);
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn failed_directory_entries_consume_the_shared_discovery_effort_budget() {

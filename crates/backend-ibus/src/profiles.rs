@@ -368,7 +368,22 @@ type MetadataStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
 /// library, the file it resolves to, so an edit to the target is seen.
 type FileStamp = Option<(MetadataStamp, Option<MetadataStamp>)>;
 
+#[cfg(test)]
+thread_local! {
+    /// Stands for a filesystem clock that does not advance during a test.
+    static ONE_CLOCK_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn metadata_stamp(metadata: &std::fs::Metadata) -> MetadataStamp {
+    #[cfg(test)]
+    if ONE_CLOCK_TICK.get() {
+        let (device, inode, size, _, _, _, _, mode, owner) = stamp_fields(metadata);
+        return (device, inode, size, 0, 0, 0, 0, mode, owner);
+    }
+    stamp_fields(metadata)
+}
+
+fn stamp_fields(metadata: &std::fs::Metadata) -> MetadataStamp {
     (
         metadata.dev(),
         metadata.ino(),
@@ -1183,30 +1198,86 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// when it changes, pauses an application whose profile cannot load,
-    /// and keeps the last valid assignments when the file is rejected.
     /// Filesystem clocks can be coarse (4 ms on some kernels), so a chmod
     /// right after another can leave the change time as it was. The stamp
     /// must differ even then, or a repaired profile would stay paused.
     #[test]
-    fn a_permission_repair_changes_the_stamp_within_one_clock_tick() {
+    fn permission_changes_within_one_clock_tick_are_followed() {
         use std::os::unix::fs::PermissionsExt;
         let root = private_temp_root("wayexpand-ibus-stamp");
         private_dir(&root);
-        let path = root.join("work.toml");
-        private_file(&path, "");
-        let set_mode = |mode| {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            metadata_stamp(&std::fs::metadata(&path).unwrap())
+        let primary_path = root.join("expansions.toml");
+        private_file(&primary_path, "");
+        let profiles = root.join("profiles");
+        private_dir(&profiles);
+        let assignments = profiles.join("applications.toml");
+        private_file(
+            &assignments,
+            "[applications]\n\"org.example.work\" = \"work\"\n",
+        );
+        let work = profiles.join("work.toml");
+        private_file(
+            &work,
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Work\"\n",
+        );
+        let primary = validated("[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Home\"\n");
+        let slot = Mutex::new(Arc::new(ProfileLibraries::default()));
+        let telemetry = IbusTelemetry::new();
+        let policy = OrganizationPolicy::default();
+        let (mut last, mut built) = (None, None);
+        ONE_CLOCK_TICK.set(true);
+        let mut served = || {
+            refresh(
+                &slot,
+                None,
+                &primary_path,
+                false,
+                &policy,
+                &telemetry,
+                &mut last,
+                &mut built,
+            );
+            let libraries = Arc::clone(&slot.lock().unwrap());
+            replacement(libraries.choose(Some("org.example.work"), &primary))
         };
-        let insecure = set_mode(0o644);
-        let mut repaired = set_mode(0o600);
-        // Model the shared tick.
-        (repaired.5, repaired.6) = (insecure.5, insecure.6);
-        assert_ne!(insecure, repaired);
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert_eq!(served().as_deref(), Some("Work"));
+        for _ in 0..3 {
+            // Insecure: paused at once, not served from what was loaded.
+            set_mode(&work, 0o666);
+            assert_eq!(served(), None);
+            assert_eq!(served(), None);
+            set_mode(&work, 0o600);
+            assert_eq!(served().as_deref(), Some("Work"));
+        }
+        // The assignment file and its directory: refused, then repaired.
+        for (path, insecure, private) in [(&assignments, 0o666, 0o600), (&profiles, 0o777, 0o700)] {
+            set_mode(path, insecure);
+            served();
+            assert!(telemetry
+                .snapshot()
+                .application_profiles
+                .unwrap()
+                .assignments_error
+                .is_some());
+            set_mode(path, private);
+            assert_eq!(served().as_deref(), Some("Work"));
+            assert!(telemetry
+                .snapshot()
+                .application_profiles
+                .unwrap()
+                .assignments_error
+                .is_none());
+        }
+        ONE_CLOCK_TICK.set(false);
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The loader serves an assigned profile, serves the new library
+    /// when it changes, pauses an application whose profile cannot load,
+    /// and keeps the last valid assignments when the file is rejected.
     #[test]
     fn the_loader_follows_profile_edits_and_fails_closed() {
         let root = private_temp_root("wayexpand-ibus-profiles");
