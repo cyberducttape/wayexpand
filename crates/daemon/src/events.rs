@@ -401,6 +401,8 @@ pub(crate) const MAX_FOLDED_FOLLOW_UP_CHARS: usize = 8;
 /// the transaction erases trigger plus characters and types replacement plus
 /// characters. Returns false, changing nothing, when any event is not plain
 /// text (navigation, Backspace, shortcuts, focus) or there are too many.
+/// Enter and Tab are not plain text either: the application has acted on
+/// them, so the trigger may be gone from before the cursor.
 pub(crate) fn fold_evdev_follow_up_text(
     results: &mut [ExpansionResult],
     follow_up: &mut Vec<InputEvent>,
@@ -413,16 +415,16 @@ pub(crate) fn fold_evdev_follow_up_text(
         matches!(event, InputEvent::Key(chord)
             if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.super_key)
     };
-    let typed = follow_up
-        .iter()
-        .filter(|event| matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_)))
-        .count();
+    let typed_text = |event: &InputEvent| {
+        matches!(event, InputEvent::TextChar(character) | InputEvent::Delimiter(character)
+            if !wayexpand_core::acts_when_delivered(*character))
+    };
+    let typed = follow_up.iter().filter(|event| typed_text(event)).count();
     if results.is_empty()
         || typed > MAX_FOLDED_FOLLOW_UP_CHARS
-        || !follow_up.iter().all(|event| {
-            matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_))
-                || plain_chord(event)
-        })
+        || !follow_up
+            .iter()
+            .all(|event| typed_text(event) || plain_chord(event))
     {
         return false;
     }

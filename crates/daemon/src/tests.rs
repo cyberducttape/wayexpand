@@ -1420,6 +1420,37 @@ fn evdev_does_not_fold_shortcuts_or_editing_keys_after_a_trigger() {
     assert_eq!(results[0].insert, "AB");
 }
 
+/// Enter or Tab has already acted in the application (run a line, complete a
+/// word, move focus), so the trigger may no longer be before the cursor.
+#[test]
+fn evdev_never_folds_delivered_actions() {
+    for (character, key) in [('\n', "RETURN"), ('\r', "KP_ENTER"), ('\t', "TAB")] {
+        for action in [
+            InputEvent::Delimiter(character),
+            InputEvent::TextChar(character),
+        ] {
+            for chords in [false, true] {
+                let mut results = vec![folded_follow_up_result()];
+                let mut follow_up = vec![InputEvent::TextChar('a'), action.clone()];
+                if chords {
+                    follow_up.insert(0, evdev_key("A", false, false));
+                    follow_up.insert(2, evdev_key(key, false, false));
+                }
+                let before = follow_up.clone();
+                assert!(!crate::events::fold_evdev_follow_up_text(
+                    &mut results,
+                    &mut follow_up
+                ));
+                assert_eq!(follow_up, before, "input is kept for replay");
+                assert_eq!(results[0].matched_text, ":x");
+                assert_eq!(results[0].insert, "AB");
+                assert_eq!(results[0].reinsert_after, Some(' '));
+                assert_eq!(results[0].folded_suffix_chars, 0);
+            }
+        }
+    }
+}
+
 #[test]
 fn evdev_drops_follow_up_with_editing_keys_or_too_much_text() {
     let mut results = vec![folded_follow_up_result()];
