@@ -39,6 +39,10 @@ enum DaemonState {
     Stopped,
 }
 
+/// Most text an input takes, by paste or from the external editor: what a
+/// replacement may hold.
+const MAX_INPUT_BYTES: usize = wayexpand_core::limits::MAX_REPLACEMENT_BYTES;
+
 struct App {
     path: PathBuf,
     config: Config,
@@ -105,6 +109,36 @@ impl Prompt {
     }
 }
 
+/// What a paste puts into an input: line breaks as `\n` (terminals send a
+/// carriage return), or as spaces in a one-line input, and no other control
+/// characters except tabs. `None` as soon as it exceeds `room` bytes.
+fn pasted_text(pasted: &str, multiline: bool, room: usize) -> Option<String> {
+    let mut text = String::new();
+    let mut characters = pasted.chars().peekable();
+    while let Some(character) = characters.next() {
+        let character = match character {
+            '\r' | '\n' => {
+                if character == '\r' {
+                    characters.next_if_eq(&'\n');
+                }
+                if multiline {
+                    '\n'
+                } else {
+                    ' '
+                }
+            }
+            '\t' => '\t',
+            _ if character.is_control() => continue,
+            _ => character,
+        };
+        if text.len() + character.len_utf8() > room {
+            return None;
+        }
+        text.push(character);
+    }
+    Some(text)
+}
+
 impl App {
     fn load(path: PathBuf) -> Result<Self> {
         let loaded = Config::ensure_user_config(&path)
@@ -169,29 +203,37 @@ impl App {
     /// read as keys, a pasted line break would submit the prompt and the
     /// rest would run as commands (`dd` deletes a snippet).
     fn paste(&mut self, text: &str) {
-        // Terminals send a pasted line break as a carriage return.
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let multiline = matches!(
-            self.prompt,
-            Some(Prompt::EditReplacement { .. } | Prompt::NewReplacement { .. })
-        );
-        let text = text.chars().filter_map(|character| match character {
-            '\n' if !multiline => Some(' '),
-            '\n' | '\t' => Some(character),
-            _ => (!character.is_control()).then_some(character),
-        });
-        if self.prompt.is_some() {
-            for character in text {
-                self.insert_at_cursor(character);
-            }
+        let held = if self.prompt.is_some() {
+            self.input.len()
         } else if self.searching {
-            self.query.extend(text);
-            self.selected = 0;
+            self.query.len()
         } else {
             self.say(
                 Tone::Warning,
                 "Pasted text was ignored; press n or e first to paste into a snippet".into(),
             );
+            return;
+        };
+        let multiline = matches!(
+            self.prompt,
+            Some(Prompt::EditReplacement { .. } | Prompt::NewReplacement { .. })
+        );
+        let room = MAX_INPUT_BYTES.saturating_sub(held);
+        let Some(text) = pasted_text(text, multiline, room) else {
+            // All or nothing: a part of it would look like the whole.
+            self.say(
+                Tone::Warning,
+                "Pasted text was ignored; the text would be longer than 1 MiB".into(),
+            );
+            return;
+        };
+        if self.prompt.is_some() {
+            let at = byte_offset(&self.input, self.cursor);
+            self.cursor += text.chars().count();
+            self.input.insert_str(at, &text);
+        } else {
+            self.query.push_str(&text);
+            self.selected = 0;
         }
     }
 
@@ -1099,9 +1141,9 @@ fn edit_with_external_editor(stdout: &mut io::Stdout, app: &mut App) -> Result<(
         }
         let mut contents = Vec::new();
         std::fs::File::open(&temp)?
-            .take(1_048_577)
+            .take(MAX_INPUT_BYTES as u64 + 1)
             .read_to_end(&mut contents)?;
-        if contents.len() > 1_048_576 {
+        if contents.len() > MAX_INPUT_BYTES {
             anyhow::bail!("replacement exceeds 1 MiB");
         }
         let replacement = String::from_utf8(contents).context("editor file is not UTF-8")?;

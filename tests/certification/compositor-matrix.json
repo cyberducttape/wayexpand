@@ -91,7 +91,7 @@
       "production_certification_required": false,
       "certification_status": "not-certified",
       "certification_evidence": null,
-      "application_filter": "implemented",
+      "application_filter": "withheld",
       "window_tracker": "COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run)"
     },
     {

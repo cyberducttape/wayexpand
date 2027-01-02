@@ -693,13 +693,6 @@ display named by `WAYLAND_DISPLAY`) or `XDG_CURRENT_DESKTOP`. A systemd
 user service only sees those variables if the session exported them
 (`WX-WINDOW-ENV-001`). Check with `wayexpand doctor`, or:
 
-On Hyprland, a keyboard-interactive layer makes the focused application
-unavailable when the compositor exposes layer keyboard interactivity through
-its Lua REPL API. Older/legacy configurations use a conservative fallback that
-treats any mapped layer as potentially interactive. App-filtered expansions
-resume after a fresh snapshot confirms a usable window context. This tracking
-remains best-effort; it does not prove which surface receives keyboard input.
-
 ```sh
 systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE|NIRI_SOCKET|LABWC_PID|XDG_CURRENT_DESKTOP|WAYEXPAND_SEAT'
 ```
@@ -730,7 +723,15 @@ WAYEXPAND_SEAT=seat1`) and restart WayExpand. The value must match the
 compositor's `wl_seat.name`; evdev capture additionally requires the same
 value in udev `ID_SEAT`. With no setting, evdev capture is limited to `seat0`.
 
-Then `systemctl --user restart wayexpand`. Use the app ID that
+On Hyprland, a keyboard-interactive layer makes the focused application
+unavailable when the compositor exposes layer keyboard interactivity through
+its Lua REPL API. Older/legacy configurations use a conservative fallback that
+treats any mapped layer as potentially interactive. App-filtered expansions
+resume after a fresh snapshot confirms a usable window context. This tracking
+remains best-effort; it does not prove which surface receives keyboard input.
+
+Then restart the active service with `wayexpand service restart --yes`. Use the
+app ID that
 `swaymsg -t get_tree` (`app_id`, or `window_properties.class` for Xwayland
 windows) or `hyprctl activewindow` (`class`) reports.
 
@@ -784,7 +785,7 @@ Omarchy (Hyprland under uwsm) sets Fcitx5's environment variables in
 `~/.config/environment.d/fcitx.conf`. If Fcitx5 is running there, choose one:
 
 - Stop Fcitx5 and keep it from starting, if you do not use it, then
-  `systemctl --user restart wayexpand.service`.
+  `wayexpand service restart --yes`.
 - Keep Fcitx5 and use the evdev route instead:
   `wayexpand setup --mode maximum` (read
   [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md) first).
@@ -797,13 +798,17 @@ configuration.
 
 ### GNOME
 
-#### App_filter not supported
+#### App_filter never matches on GNOME
 
-**Why:** GNOME/Mutter has no window-tracking protocol available
+**Why:** Mutter has no window-tracking protocol, so WayExpand learns the focused
+application from its own GNOME Shell extension. Without the extension, or on a
+Shell version it does not declare (it declares 46, 48, 50 and 51), app-filtered
+snippets fail closed.
 
-**Workaround:** Use global hotkeys or trigger-based expansions instead of app-filtered triggers
-
-**Expected:** Future versions may support alternative window tracking mechanisms
+**Fix:** Run `wayexpand doctor --gnome`. It says whether the extension is
+missing, disabled, in error, or waiting for you to log out and back in.
+`wayexpand setup` installs and enables it. See also
+[GNOME Shell extension readiness](#gnome-shell-extension-readiness).
 
 ## Network and Permissions
 
@@ -1138,8 +1143,12 @@ Test the unfiltered snippet first. Then check the current support boundary:
 - Sway, Hyprland, niri, labwc and Wayfire: the service needs the
   variable that identifies the desktop (see "App_filter never matches on a
   wlroots or niri desktop").
-- river: window tracking is not shipped; filters fail closed and therefore
-  do not match.
+- X11: the window manager must publish `_NET_ACTIVE_WINDOW`, and the service
+  needs `DISPLAY` (and `XAUTHORITY` if your session uses one).
+- COSMIC: the compositor does not say which window owns the keyboard, so
+  WayExpand withholds application identity and filters never match.
+- river and Mir: window tracking is not shipped; filters fail closed and
+  therefore do not match.
 - GNOME/Mutter: the WayExpand Shell extension provides focus tracking to the
   IBus service, but this path has no accepted physical-session certification.
   If tracking is unavailable or disconnected, app-filtered snippets fail
@@ -1162,5 +1171,3 @@ wayexpand test ';;hello'
 Then type a simple, non-sensitive trigger in a plain text editor. If it still
 fails, report the version, compositor and version, the relevant `doctor`
 lines, `status --json`, and a short journal excerpt.
-
-For the longer issue catalog, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

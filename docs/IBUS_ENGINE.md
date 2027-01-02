@@ -40,7 +40,9 @@ to bind an active IBus context to the focused window observed at `FocusIn`.
 The app ID is used only while the tracker continues to report that same window;
 focus changes and tracker loss clear the identity and require a fresh IBus
 focus event before app-filtered matching resumes. If the Shell tracker is
-unavailable, `app_filter` entries fail closed. IBus context identity remains
+unavailable, `app_filter` entries fail closed. On other desktops the service
+uses the same compositor tracker as the daemon (KWin, Sway, Hyprland, niri,
+labwc, Wayfire or X11); on COSMIC it gets no application identity. IBus context identity remains
 separate from the GNOME window identity and is retained for target-scoped
 operations.
 
@@ -85,7 +87,7 @@ expansions, and capability requirements are checked against the IBus route's
 profile: in safe mode, `require_atomic_replace` disables IBus expansion
 because the route is not atomic, while `require_sensitive_focus` is satisfied
 by content-type reporting. Direct executable commands remain disabled in IBus because the
-IBus service is not the hardened `wayexpand.service` command-execution
+IBus service does not run in the daemon units' hardened command-execution
 boundary. Named Action Broker commands are allowed: they cross the broker's
 authenticated Unix-socket boundary and fail closed when the broker is
 unavailable. The backend is identified as `ibus` for `allowed_backends`

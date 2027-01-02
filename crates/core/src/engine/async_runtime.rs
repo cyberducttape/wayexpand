@@ -787,6 +787,7 @@ fn process_command_job(
             command,
             context: mut template_context,
             title,
+            case_style,
             origin,
             mut result,
         } => {
@@ -806,6 +807,7 @@ fn process_command_job(
                 &title,
                 fields.as_ref(),
                 preview_template,
+                case_style,
                 context_notice,
                 &context.shutdown,
             ) {
@@ -974,6 +976,8 @@ pub(super) enum AsyncCommandJob {
         command: Option<Arc<CommandConfig>>,
         context: Box<crate::TemplateContext>,
         title: String,
+        /// How the trigger was typed, when that applies to the replacement.
+        case_style: Option<super::CaseStyle>,
         origin: FormOrigin,
         result: ExpansionResult,
     },

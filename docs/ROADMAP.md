@@ -5,7 +5,7 @@
 > [Git history](https://github.com/cyberducttape/wayexpand/blob/f0df8d9159837b868156542b9cba0f305d5fb9f0/docs/archive/2026-09/PROFESSIONAL_ROADMAP.md). Current behavior is
 > defined by the support and compatibility documents.
 
-As of v1.3.6, the core engine, configuration format, and CLI/JSON contracts
+As of 1.3.8, the core engine, configuration format, and CLI/JSON contracts
 are stable. Desktop backend support remains experimental until the
 certification evidence described in [CERTIFICATION.md](CERTIFICATION.md)
 and [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) is published.
@@ -423,9 +423,8 @@ docs/ACTION_BROKER_ARCHITECTURE.md.
 - [ ] Publish only artifacts that pass the vendored offline-build checks.
 - [ ] Track package availability and certification status separately.
 - [ ] Add release/upgrade smoke tests for supported distributions. CI's
-      `package-smoke` job installs the built `.deb` on Ubuntu 26.04 (the
-      build host's series; its glibc floor rules out 24.04 and Debian 13)
-      and the `.rpm` on Fedora, checks shared-library resolution,
+      `package-smoke` job installs the built `.deb` on Ubuntu 24.04 and
+      26.04 and the `.rpm` on Fedora 45, checks shared-library resolution,
       versions, user units and example validation, reinstalls, and removes
       the package. It also upgrades from 1.3.2 packages rebuilt from that
       tag. Open: upgrade from the packages actually published with 1.3.6,
