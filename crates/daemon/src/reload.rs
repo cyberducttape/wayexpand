@@ -1256,12 +1256,7 @@ fn standard_fleet_content_signature(policy: &OrganizationPolicy) -> u64 {
                     }
                     None => {
                         b"unavailable".hash(&mut hasher);
-                        if let Ok(metadata) = fs::metadata(&path) {
-                            metadata.len().hash(&mut hasher);
-                            metadata.ino().hash(&mut hasher);
-                            metadata.ctime().hash(&mut hasher);
-                            metadata.ctime_nsec().hash(&mut hasher);
-                        }
+                        FleetConfig::source_metadata_signature([path]).hash(&mut hasher);
                     }
                 }
             }

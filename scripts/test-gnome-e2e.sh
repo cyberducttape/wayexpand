@@ -97,6 +97,8 @@ esac
 # second, before any GNOME starts: a stand-in probe failure must never keep
 # the required WayExpand terminal checks from running (WX-1230-01).
 sh "$project_dir/scripts/test-gnome-e2e-vte.sh"
+# Likewise the wait for IBus after XWayland starts.
+sh "$project_dir/scripts/test-gnome-e2e-ibus.sh"
 if [ -z "$only" ]; then
     if [ -z "$browser_bin" ] || [ ! -x "$browser_bin" ]; then
         printf '%s\n' "error: Google Chrome is required (or set E2E_BROWSER_BIN)" >&2
@@ -221,6 +223,8 @@ set -eu
 . "$E2E_DBUS_HELPER"
 # shellcheck source=scripts/gnome-e2e-vte.sh
 . "$E2E_VTE_HELPER"
+# shellcheck source=scripts/gnome-e2e-ibus.sh
+. "$E2E_IBUS_HELPER"
 browser_bin=${E2E_BROWSER_BIN:?E2E_BROWSER_BIN must identify the browser executable}
 display=wayexpand-gnome-e2e
 log() { printf '%s\n' "$*"; }
@@ -1152,73 +1156,6 @@ resolve_xwayland_connection() {
         sleep 0.1
     done
     return 1
-}
-
-# Start time of a process in clock ticks since boot (field 22 of its stat
-# file; the command name in field 2 may contain spaces).
-process_start_ticks() {
-    stat_line=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-    printf '%s\n' "${stat_line##*) }" | awk '{ print $20 }'
-}
-
-# GNOME Shell replaces ibus-daemon when XWayland starts, which Mutter defers
-# until the first X client (resolve_xwayland_connection's probe, after a
-# Shell restart). A client started in between finds no IBus address and
-# never reaches WayExpand. Shell's init-xserver handler starts the
-# replacement as "ibus-daemon --panel disable -r --xim"; the daemon Shell
-# starts with itself has no --xim. Wait for the --xim daemon, not merely one
-# no older than XWayland: process start times have clock-tick granularity,
-# and the startup daemon can start in the same tick or later than XWayland,
-# so a GTK case could use it and the identity check then find its
-# replacement, which no client has used, with no engine (WX-1227-06). If
-# GNOME never replaces the daemon, the bounded wait ends with the old one
-# still serving WayExpand.
-daemon_runs_with_xim() {
-    tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | grep -Fx -- --xim >/dev/null
-}
-
-wait_for_ibus_after_xwayland() {
-    xwayland_start=$(process_start_ticks "$xwayland_pid") || return 1
-    settle_tries=100
-    while [ "$settle_tries" -gt 0 ]; do
-        daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
-            "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
-        if [ -n "$daemon_pid" ] \
-            && daemon_start=$(process_start_ticks "$daemon_pid") \
-            && [ "$daemon_start" -ge "$xwayland_start" ] \
-            && daemon_runs_with_xim "$daemon_pid" \
-            && ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
-            return 0
-        fi
-        settle_tries=$((settle_tries - 1))
-        sleep 0.1
-    done
-    # Say which state the 10 s ended in; accept only the one where GNOME
-    # never replaced the startup daemon (for example when IBus runs as a
-    # systemd user service) and that daemon still serves WayExpand. An
-    # obsolete daemon cannot pass silently: it is logged, and the identity
-    # check after the GTK case independently requires the engine under the
-    # daemon the address file names.
-    daemon_pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' \
-        "$XDG_CONFIG_HOME/ibus/bus/"*"-unix-$display" 2>/dev/null | head -n 1)
-    daemon_count=$(pgrep -c -x ibus-daemon 2>/dev/null || true)
-    if [ -z "$daemon_pid" ] || ! kill -0 "$daemon_pid" 2>/dev/null; then
-        log "note ibus-after-xwayland no live ibus-daemon is named in the bus address file"
-        return 1
-    fi
-    if daemon_runs_with_xim "$daemon_pid"; then
-        log "note ibus-after-xwayland the --xim daemon $daemon_pid runs, but WayExpand is not its engine"
-        return 1
-    fi
-    if [ "${daemon_count:-0}" -gt 1 ]; then
-        log "note ibus-after-xwayland $daemon_count ibus-daemons run and the address file names the startup daemon $daemon_pid: startup is incomplete"
-        return 1
-    fi
-    if ! ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; then
-        log "note ibus-after-xwayland the startup daemon $daemon_pid does not serve WayExpand"
-        return 1
-    fi
-    log "note ibus-after-xwayland GNOME did not replace the startup daemon $daemon_pid with an --xim daemon; it still serves WayExpand"
 }
 
 if ! resolve_xwayland_connection "$E2E_WORK/gnome-shell.log"; then
@@ -2262,6 +2199,7 @@ env -i \
     E2E_STATE_HELPER="$project_dir/scripts/gnome-extension-state.sh" \
     E2E_DBUS_HELPER="$project_dir/scripts/gnome-extension-dbus.sh" \
     E2E_VTE_HELPER="$project_dir/scripts/gnome-e2e-vte.sh" \
+    E2E_IBUS_HELPER="$project_dir/scripts/gnome-e2e-ibus.sh" \
     dbus-run-session -- "$work/session.sh" >"$work/results.txt" 2>"$work/session.log" || status=$?
 # The runtime-version check ran before the private session. Add its saved
 # result after the session log has been collected for the checkpoint gate.

@@ -14,12 +14,12 @@ packagers and source-build users need a compatible toolchain.
 ## Quick Reference
 
 <!-- generated-install-status:start -->
-**Publication status from the shared manifest (audited 2026-12-14):** GitHub experimental-preview release 1.3.7 binary assets published: True. Launchpad PPA: experimental daily builds for amd64.
+**Publication status from the shared manifest (audited 2027-01-01):** GitHub experimental-preview release 1.3.8 binary assets published: True. Launchpad PPA: experimental daily builds for amd64.
 
 | Distribution | PPA package status | Source snapshot | Latest build |
 |---|---|---|---|
-| Ubuntu 26.04 (Resolute) | 1.3.7 — current | 2026-12-14 | succeeded |
-| Ubuntu 26.10 (Stonking) | 1.3.7 — current | 2026-12-14 | succeeded |
+| Ubuntu 26.04 (Resolute) | 1.3.8 — stale | 2026-12-28 | failing |
+| Ubuntu 26.10 (Stonking) | 1.3.8 — stale | 2026-12-31 | failing |
 | Ubuntu 24.04 (Noble) | 0.2.0 — stale | 2026-09-16 | not-built |
 | Ubuntu 22.04 (Jammy) | 0.2.0 — stale | 2026-09-16 | not-built |
 
@@ -64,26 +64,19 @@ system integration before the GNOME IBus route can run. Package availability
 and desktop certification are separate: no currently published package has
 passed the physical-desktop certification gate.
 
-The earlier Rust 1.93 build failure was resolved by synchronizing the
-vendored source branch. On 2026-11-07, a `1.3.3` daily package built
-successfully for amd64 on Resolute and Stonking ([Resolute build
-33926583](https://launchpad.net/~cyberducttape/+archive/ubuntu/ppa/+build/33926583),
-[Stonking build
-33926582](https://launchpad.net/~cyberducttape/+archive/ubuntu/ppa/+build/33926582)).
-
 | Distro | Package | Status | Maintainer |
 |--------|---------|--------|------------|
-| Arch Linux | `wayexpand` | Build locally | See shared publication status above |
-| Ubuntu 24.04 LTS | `.deb` | Release build baseline and package lifecycle CI target | See shared publication status above |
-| Ubuntu 26.04 LTS | `wayexpand` | Experimental daily PPA package; `.deb` package lifecycle CI target | See shared publication status above |
-| Debian | `.deb` | Build locally from source | See shared publication status above |
-| Fedora 45 | `.rpm` | RPM package lifecycle CI target | See shared publication status above |
-| aarch64 | `wayexpand` | Build locally from source | See shared publication status above |
+| Arch Linux | `PKGBUILD` | Attached to each GitHub release; not in the AUR | See shared publication status above |
+| Ubuntu 24.04 LTS | `.deb` | Attached to each GitHub release; built here and lifecycle-tested in CI | See shared publication status above |
+| Ubuntu 26.04 LTS | `.deb`, `wayexpand` (PPA) | The same `.deb`, lifecycle-tested in CI; experimental daily PPA package | See shared publication status above |
+| Debian | `.deb` | The same `.deb`; not installed on Debian in CI | See shared publication status above |
+| Fedora 45 | `.rpm` | Attached to each GitHub release; lifecycle-tested in CI | See shared publication status above |
+| aarch64 | `.tar.gz` | Attached to each GitHub release; no `.deb` or `.rpm` | See shared publication status above |
 
 The Ubuntu 24.04 and Fedora 45 entries describe package build/install coverage,
 not a claim that a stable distribution channel or compositor-certified route
-is available. Release publication remains blocked until the production
-certification gate passes. GitHub release artifacts carry build-provenance
+is available. Releases are published once CI passes and are labeled an
+experimental preview until a route is certified. GitHub release artifacts carry build-provenance
 attestations and checksums; a future APT/Copr repository must use the
 repository's signing infrastructure before it is described as an official
 package channel.
@@ -149,9 +142,8 @@ dpkg-buildpackage -b
 sudo dpkg -i ../wayexpand_${VERSION}-1_amd64.deb
 ```
 
-This documents a local packaging path. Experimental daily packages are
-currently published for Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking),
-amd64; check the shared publication status above and the PPA for the latest
+This documents a local packaging path. The PPA builds experimental daily
+packages for Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking), amd64; check the shared publication status above and the PPA for the latest
 package and build state before installing. These daily packages are not
 certified releases. GitHub releases are published with binaries once CI
 passes and are marked latest; without a successful physical-session
@@ -167,7 +159,7 @@ package installation on Ubuntu 24.04 LTS and 26.04 LTS.
 ### Fedora/RHEL
 
 **Status:** The release workflow attaches a local-install RPM
-for x86_64 to every GitHub release; no RPM is currently published. The
+for x86_64 to every GitHub release. The
 RPM spec is maintained and built in CI, with package installation checked on
 Fedora 45. No official Copr repository is published, so DNF repository-based
 updates are not available.
@@ -280,9 +272,9 @@ git push
 
 ### Ubuntu PPA
 
-Experimental daily packages are currently published for Ubuntu 26.04
-(Resolute) and Ubuntu 26.10 (Stonking) on amd64. Check the shared publication
-status above before installing. To install a supported series:
+The PPA builds experimental daily packages for Ubuntu 26.04 (Resolute) and
+Ubuntu 26.10 (Stonking) on amd64. Check the shared publication status above
+before installing, because the newest builds may be failing. To install a supported series:
 
 ```bash
 sudo add-apt-repository ppa:cyberducttape/ppa
@@ -378,7 +370,6 @@ place, pushing the release tag starts the build; nothing is uploaded by hand.
 ### Test Arch packaging
 ```bash
 # In a clean chroot
-archiso-mount-rw
 makepkg -si
 wayexpand-gui
 ```
@@ -386,19 +377,19 @@ wayexpand-gui
 ### Test Debian
 ```bash
 # In a container
-docker run -it debian:bookworm bash
-# Build/install from the vendored source archive; no published package is
-# currently available for an installation test.
-wayexpand-gui
+docker run -it debian:13 bash
+# Copy in the release .deb first, then:
+apt update && apt install ./wayexpand_*_amd64.deb
+wayexpand --version
 ```
 
 ### Test Fedora
 ```bash
 # In a container
-docker run -it fedora:39 bash
-# No official Copr exists yet; build locally from the spec/source package.
-rpmbuild -ba wayexpand.spec
-wayexpand-gui
+docker run -it fedora:45 bash
+# Copy in the release .rpm first, then:
+dnf install ./wayexpand-*.x86_64.rpm
+wayexpand --version
 ```
 
 ---

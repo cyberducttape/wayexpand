@@ -137,6 +137,7 @@ impl OutputJob {
                 command_backed: result.command_backed,
                 undoable: result.undoable,
                 folded_suffix_chars: result.folded_suffix_chars,
+                reservation: result.reservation,
             }
         }
 
@@ -1513,6 +1514,7 @@ mod tests {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         }
     }
 

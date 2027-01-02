@@ -99,6 +99,7 @@ fn completions_keep_per_context_slots_until_the_consumer_drains_them() {
             command_backed: true,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         },
     };
 
@@ -136,6 +137,7 @@ fn completions_keep_per_context_slots_until_the_consumer_drains_them() {
             command_backed: true,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         },
     };
     assert!(other_runtime.try_send_command(other_job).is_ok());
@@ -2086,6 +2088,7 @@ fn apply_preflights_backend_capabilities_before_destructive_output() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2119,6 +2122,7 @@ fn non_atomic_replacement_obeys_the_explicit_configured_limit() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2198,6 +2202,7 @@ fn paced_output_without_a_declared_rate_is_still_typed() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = UnknownRatePacedInjector { calls: Vec::new() };
 
@@ -2219,6 +2224,7 @@ fn apply_reports_backend_text_preflight_refusal_as_not_applied() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2249,6 +2255,7 @@ fn apply_preflight_counts_reinserted_delimiter_as_one_character() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2277,6 +2284,7 @@ fn apply_allows_zero_cursor_offset_without_cursor_support() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2301,6 +2309,7 @@ fn apply_rejects_unrepresentable_unicode_before_output() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = CapabilityInjector {
         calls: Vec::new(),
@@ -2330,6 +2339,7 @@ fn apply_erases_before_inserting() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = RecordingInjector { calls: Vec::new() };
     assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
@@ -2383,6 +2393,7 @@ fn failure_injection_result() -> ExpansionResult {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     }
 }
 
@@ -2594,6 +2605,7 @@ fn apply_uses_atomic_backend_operation_when_available() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = AtomicInjector { calls: Vec::new() };
     assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
@@ -2612,6 +2624,7 @@ fn apply_replaces_typed_trigger_and_commits_terminator() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let mut injector = RecordingInjector { calls: Vec::new() };
     assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
@@ -2662,6 +2675,7 @@ fn cursor_failure_is_reported_after_output_acknowledgement() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let outcome = ExpansionEngine::apply(&mut CursorFailingInjector, &result);
     assert!(matches!(
@@ -3108,6 +3122,7 @@ fn unverified_emission_clears_stale_undo_without_creating_new_undo() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     engine.commit_applied_expansion(&previously_applied);
     assert!(engine.prepare_undo(&chord).is_some());
@@ -3122,6 +3137,7 @@ fn unverified_emission_clears_stale_undo_without_creating_new_undo() {
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     engine.commit_emitted_unverified_expansion(&unverified);
 
@@ -3164,6 +3180,7 @@ fn restoring_or_discarding_a_deferred_result_clears_only_its_provisional_undo() 
         command_backed: false,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     engine.commit_applied_expansion(&newer_applied);
     // A stale duplicate for the already restored result has no reservation
@@ -4684,9 +4701,8 @@ fn deferred_rollback_restores_an_absorbed_delimiter_with_the_trigger() {
         .process_deferred(InputEvent::Delimiter(' '))
         .pop()
         .unwrap();
-    let matched = pending.matched_text.clone();
-    assert_eq!(matched, ":sig ");
-    engine.restore_deferred_match(&matched);
+    assert_eq!(pending.matched_text, ":sig ");
+    engine.restore_deferred_match(pending.reservation());
 
     let restored = engine
         .process_deferred(InputEvent::EndOfInput)
@@ -4744,10 +4760,10 @@ fn applying_a_result_with_two_folded_delimiters_releases_its_reservation() {
     result.fold_typed_suffix(' ');
     result.fold_typed_suffix('.');
     engine.commit_applied_expansion(&result);
-    // A leaked reservation would be put back into the matcher buffer before
-    // the next event, reviving an already-applied trigger.
+    assert!(!engine.has_deferred_reservations());
     engine.process_deferred(InputEvent::Text("q".into()));
-    assert_eq!(engine.buffer_len_for_checks(), 1);
+    // The folded delimiters precede the caret, the replaced trigger does not.
+    assert_eq!(engine.buffer.iter().collect::<String>(), " .q");
 }
 
 #[test]
@@ -4799,9 +4815,9 @@ fn deferred_restoration_never_exceeds_the_configured_buffer_bound() {
     assert_eq!(second.len(), 1);
     assert_bounded(&engine);
 
-    engine.restore_deferred_match(":abc");
+    engine.restore_deferred_match(first[0].reservation());
     assert_bounded(&engine);
-    engine.restore_deferred_match(":def");
+    engine.restore_deferred_match(second[0].reservation());
     assert_bounded(&engine);
     assert_eq!(engine.buffer.iter().collect::<String>(), ":def");
     assert!(engine.buffer_truncated);
@@ -4988,8 +5004,10 @@ fn shutdown_cleanup_wipes_engine_owned_sensitive_state() {
     engine.process(InputEvent::Text("typed secret".into()));
     engine.last_expansion = Some(("secret trigger".into(), "secret output".into()));
     engine.deferred_matches.push(DeferredMatchReservation {
+        id: ReservationId::next(),
         matched_text: "reserved secret".into(),
         command_backed: true,
+        buffer_epoch: 0,
     });
     engine.cache_command_output(0, 5_000, "cached secret output".into());
 
@@ -5398,6 +5416,7 @@ fn queued_async_command_that_becomes_stale_is_discarded_before_spawn() {
             command_backed: true,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         assert!(engine
             .async_commands
@@ -5434,6 +5453,7 @@ fn queued_async_command_that_becomes_stale_is_discarded_before_spawn() {
         command_backed: true,
         undoable: true,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     assert!(engine
         .async_commands
@@ -6433,6 +6453,7 @@ fn bounded_usage_event_buffer_reports_evictions() {
         command_backed: false,
         undoable: false,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     for _ in 0..=1024 {
         engine.commit_applied_expansion(&result);
@@ -10380,4 +10401,841 @@ fn a_broker_that_stops_reading_cannot_hold_the_form_gate() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(result.is_err(), "a request the broker never read succeeded");
     drop(environment);
+}
+
+#[test]
+fn recasing_keeps_the_cursor_where_the_marker_was() {
+    for (replacement, typed, expected, cursor) in [
+        ("{{cursor}}straße", ":STR", "STRASSE", 7),
+        ("straße{{cursor}} 1", ":STR", "STRASSE 1", 2),
+        ("a{{cursor}}ﬁn", ":STR", "AFIN", 3),
+        ("{{cursor}}ßa", ":Str", "SSa", 3),
+        ("a{{cursor}}ßa", ":Str", "Aßa", 2),
+        ("{{cursor}}straße", ":str", "straße", 6),
+    ] {
+        let config = format!(
+            "[[expansion]]\ntrigger = ':str'\nreplacement = '{replacement}'\npropagate_case = true"
+        );
+        let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+        let results = engine.process(InputEvent::Text(typed.into()));
+        assert_eq!(results[0].insert, expected, "{replacement}");
+        assert_eq!(results[0].cursor_offset, Some(cursor), "{replacement}");
+
+        let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+        let pending = engine.process_deferred(InputEvent::Text(typed.into()));
+        let Ok(PendingExpansionDispatch::Ready(result)) =
+            engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0)
+        else {
+            panic!("a static snippet is ready at once");
+        };
+        assert_eq!(result.insert, expected, "{replacement}");
+        assert_eq!(result.cursor_offset, Some(cursor), "{replacement}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_form_snippet_follows_the_case_its_trigger_was_typed_in() {
+    let _helper = FakeFormHelper::new(
+        "case",
+        // The preview is told the casing too, so it shows what is inserted,
+        // but not what was typed: other processes can read arguments.
+        r#"case "$2" in *:TK*) exit 1;; *'"case_style":"upper"'*) ;; *) exit 1;; esac
+printf '%s' '{"field:name":"Groß"}'"#,
+    );
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = ':tk'\nreplacement = 'Hi {{cursor}}{{field:name}}'\n\
+         propagate_case = true",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    assert!(engine.enable_async_commands());
+    engine.set_form_replacement_guarantee(crate::ReplacementGuarantee::VerifiedSurroundingText);
+    engine.set_current_window(Some(WindowContext {
+        app_id: Some("org.example.Mail".into()),
+        title: None,
+        instance_id: Some("toplevel-mail-1".into()),
+    }));
+    let pending = engine.process_deferred(InputEvent::Text(":TK".into()));
+    assert_eq!(
+        engine.dispatch_pending_with_policy(pending.into_iter().next().unwrap(), 0),
+        Ok(PendingExpansionDispatch::Queued)
+    );
+    let results = wait_for_completion(&mut engine);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "HI GROSS");
+    assert_eq!(super::CaseStyle::Upper.apply("Hi Groß".into()), "HI GROSS");
+    assert_eq!(results[0].cursor_offset, Some(5));
+}
+
+/// Apply `result` the way output does: erase before the caret, insert, then
+/// move the caret back. Returns the new caret position, in characters.
+fn apply_at_caret(document: &mut Vec<char>, caret: usize, result: &ExpansionResult) -> usize {
+    let tail = usize::from(result.reinsert_after.is_some());
+    let erase = result.matched_text.chars().count() + tail;
+    let insert: Vec<char> = result.insert.chars().chain(result.reinsert_after).collect();
+    let start = caret - erase;
+    let end = start + insert.len();
+    document.splice(start..caret, insert);
+    end - result.cursor_offset.map_or(0, |offset| offset + tail)
+}
+
+/// The character that completes one trigger can be a trigger itself. Two
+/// replacements for one key would have the second erase at the caret the
+/// first moved, or before a command's output arrives.
+#[test]
+fn a_boundary_character_that_is_a_trigger_waits_for_the_next_key() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'ba{{cursor}}ck'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = '~'\nreplacement = 'approx'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    let mut document = Vec::new();
+    let mut caret = 0;
+    for character in "brb~".chars() {
+        document.insert(caret, character);
+        caret += 1;
+        for result in engine.process(InputEvent::TextChar(character)) {
+            caret = apply_at_caret(&mut document, caret, &result);
+        }
+    }
+    assert_eq!(document.iter().collect::<String>(), "back~");
+    assert_eq!(caret, 2);
+
+    // Without a cursor marker the waiting trigger expands on the next key.
+    let config = config.replace("{{cursor}}", "");
+    let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+    let results = engine.process(InputEvent::Text("brb~".into()));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "back");
+    let results = engine.process(InputEvent::TextChar(' '));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].insert, "approx");
+    assert_eq!(results[0].reinsert_after, Some(' '));
+}
+
+#[test]
+fn a_replacement_that_moved_the_caret_leaves_no_delimiter_to_match() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'ba{{cursor}}ck'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = '.x'\nreplacement = 'DOTX'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    assert_eq!(engine.process(InputEvent::Text("brb.".into())).len(), 1);
+    // The caret is now inside "ba|ck.", so "x" does not follow the ".".
+    assert!(engine.process(InputEvent::Text("x".into())).is_empty());
+}
+
+#[test]
+fn a_restored_trigger_goes_back_before_the_delimiter_that_completed_it() {
+    let config = "[[expansion]]\ntrigger = 'brb'\nreplacement = 'back'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = 'b !'\nreplacement = 'SPAN'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    for whole_result in [false, true] {
+        engine.process(InputEvent::Reset);
+        let pending = engine
+            .process_deferred(InputEvent::Text("brb ".into()))
+            .pop()
+            .unwrap();
+        if whole_result {
+            let Ok(PendingExpansionDispatch::Ready(result)) =
+                engine.dispatch_pending_with_policy(pending, 0)
+            else {
+                panic!("a static snippet is ready at once");
+            };
+            engine.restore_deferred_result(&result);
+        } else {
+            engine.restore_deferred_match(pending.reservation());
+        }
+        // The document reads "brb ", so a second delimiter does not complete
+        // "brb" again: erasing "brb." would take the wrong characters.
+        assert!(
+            engine.process(InputEvent::Text(".".into())).is_empty(),
+            "whole_result={whole_result}"
+        );
+    }
+}
+
+/// Type random keys into a model document the way a non-exclusive source
+/// does (the application receives each key first) and apply, refuse or
+/// delay each replacement. Whatever the engine asks to erase must be exactly
+/// what precedes the caret.
+#[test]
+fn random_typing_never_erases_text_that_is_not_the_trigger() {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    const ALPHABET: [char; 11] = [
+        'a',
+        'b',
+        'B',
+        '.',
+        ' ',
+        '~',
+        'e',
+        '\u{301}',
+        '\u{1F468}',
+        '\u{200d}',
+        '\u{1F4BB}',
+    ];
+    const TRIGGERS: [&str; 14] = [
+        "a",
+        "ab",
+        "ab.",
+        ".a",
+        "~",
+        "b~",
+        "b .",
+        "aba",
+        "é",
+        "e\u{301}b",
+        "\u{1F4BB}",
+        "bb",
+        " a",
+        "be",
+    ];
+    const REPLACEMENTS: [&str; 6] = [
+        "",
+        "ab",
+        "a{{cursor}}b",
+        "{{cursor}}e",
+        "b{{cursor}}",
+        "a\u{1F468}\u{200d}\u{1F4BB}{{cursor}}e\u{301}.",
+    ];
+
+    /// The document the application shows, split at its caret.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Document {
+        before: String,
+        after: String,
+    }
+
+    impl Document {
+        fn step_left(&mut self, steps: usize) {
+            let moved: usize = self
+                .before
+                .graphemes(true)
+                .rev()
+                .take(steps)
+                .map(str::len)
+                .sum();
+            let at = self.before.len() - moved;
+            self.after.insert_str(0, &self.before[at..]);
+            self.before.truncate(at);
+        }
+    }
+
+    fn window(id: usize) -> InputEvent {
+        InputEvent::WindowChanged(Some(WindowContext {
+            app_id: Some("app".into()),
+            title: None,
+            instance_id: Some(id.to_string()),
+        }))
+    }
+
+    let mut applied = 0;
+    let mut late = 0;
+    let mut repeated = 0;
+    let mut undone = 0;
+    let undo_chord = KeyChord::parse("Ctrl+Z").unwrap();
+    for seed in 1..=3_000_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % bound
+        };
+        let mut config = format!(
+            "[settings]\nundo_chord = \"Ctrl+Z\"\nusage_stats = true\nmax_buffer_chars = {}\n",
+            3 + random(8)
+        );
+        let mut used = Vec::new();
+        for _ in 0..1 + random(4) {
+            let trigger = TRIGGERS[random(TRIGGERS.len())];
+            if used.contains(&trigger) {
+                continue;
+            }
+            used.push(trigger);
+            config.push_str(&format!(
+                "[[expansion]]\ntrigger = '{trigger}'\nreplacement = '{}'\n\
+                 match_mode = '{}'\npropagate_case = {}\n",
+                REPLACEMENTS[random(REPLACEMENTS.len())],
+                ["immediate", "word-boundary"][random(2)],
+                random(6) == 0,
+            ));
+        }
+        let Ok(parsed) = Config::parse(&config) else {
+            continue;
+        };
+        let Ok(mut engine) = ExpansionEngine::new(parsed) else {
+            continue;
+        };
+        let mut documents = [Document::default(), Document::default()];
+        let mut focused = 0;
+        engine.process_deferred(window(focused));
+        // Results whose outcome arrives later, or more than once.
+        let mut outstanding: Vec<ExpansionResult> = Vec::new();
+        let mut settled: Vec<ExpansionResult> = Vec::new();
+        let mut uses = 0;
+        let mut log = Vec::new();
+        for _ in 0..200 {
+            // An outcome that was already reported arrives again.
+            if !settled.is_empty() && random(4) == 0 {
+                let result = &settled[random(settled.len())];
+                repeated += 1;
+                match random(4) {
+                    0 | 1 => engine.commit_applied_expansion(result),
+                    2 => engine.commit_emitted_unverified_expansion(result),
+                    _ => engine.discard_deferred_result(result),
+                }
+                log.push("repeated outcome".into());
+            }
+            let document = &mut documents[focused];
+            if random(2) == 0 {
+                if let Some(undo) = engine.prepare_undo(&undo_chord) {
+                    log.push("undo".into());
+                    undone += 1;
+                    assert!(
+                        document.before.ends_with(undo.matched_text.as_str()),
+                        "undo erases {:?} in {document:?}; seed {seed}: {log:?}\n{config}",
+                        undo.matched_text
+                    );
+                    let kept = document.before.len() - undo.matched_text.len();
+                    document.before.truncate(kept);
+                    document.before.push_str(&undo.insert);
+                    engine.commit_undo(&undo);
+                    engine.reset_with_unknown_preceding_text();
+                }
+            }
+            let pending = match random(40) {
+                0..=4 => {
+                    let cluster = document
+                        .before
+                        .graphemes(true)
+                        .next_back()
+                        .map_or(0, str::len);
+                    document.before.truncate(document.before.len() - cluster);
+                    log.push("backspace".to_owned());
+                    engine.process_deferred(InputEvent::Backspace)
+                }
+                5 => {
+                    log.push("window".into());
+                    focused = 1 - focused;
+                    engine.process_deferred(window(focused))
+                }
+                6 => {
+                    // The caret moved by mouse or arrow keys.
+                    log.push("reset".into());
+                    document.step_left(random(4));
+                    engine.process_deferred(InputEvent::Reset)
+                }
+                7 => {
+                    log.push("paused typing".into());
+                    engine.process_deferred(InputEvent::PauseChanged(true));
+                    document.before.push('a');
+                    assert!(engine.process_deferred_char('a').is_empty());
+                    engine.process_deferred(InputEvent::PauseChanged(false))
+                }
+                8 => {
+                    log.push("insert".into());
+                    if let Ok(result) = engine.prepare_insert(used[random(used.len())]) {
+                        document.before.push_str(&result.insert);
+                        document.step_left(result.cursor_steps().unwrap_or(0));
+                        engine.commit_emitted_unverified_expansion(&result);
+                        uses += 1;
+                    }
+                    Vec::new()
+                }
+                9 => {
+                    // An old outcome: refused, uncertain, or a duplicate.
+                    if !outstanding.is_empty() {
+                        let result = outstanding.swap_remove(random(outstanding.len()));
+                        log.push("late outcome".into());
+                        late += 1;
+                        if random(2) == 0 {
+                            engine.restore_deferred_result(&result);
+                        } else {
+                            engine.discard_deferred_result(&result);
+                        }
+                        settled.push(result);
+                    }
+                    Vec::new()
+                }
+                choice => {
+                    let count = if choice == 10 { 2 + random(3) } else { 1 };
+                    let text: String = (0..count)
+                        .map(|_| ALPHABET[random(ALPHABET.len())])
+                        .collect();
+                    document.before.push_str(&text);
+                    log.push(format!("{text:?}"));
+                    engine.process_deferred(InputEvent::Text(text))
+                }
+            };
+            let current = pending
+                .iter()
+                .filter(|pending| !pending.is_superseded())
+                .count();
+            assert!(
+                current <= 1,
+                "one replacement per event; seed {seed}: {log:?}"
+            );
+            for pending in pending {
+                if pending.is_superseded() {
+                    log.push("superseded".into());
+                    engine.restore_superseded_match(pending.reservation());
+                    continue;
+                }
+                let fate = random(8);
+                if fate == 0 {
+                    log.push("refused".into());
+                    engine.restore_deferred_match(pending.reservation());
+                    continue;
+                }
+                let Ok(PendingExpansionDispatch::Ready(mut result)) =
+                    engine.dispatch_pending_with_policy(pending, 0)
+                else {
+                    panic!("static snippets are ready at once");
+                };
+                let document = &mut documents[focused];
+                // Keys typed while the host waited are folded in.
+                for _ in 0..random(8).saturating_sub(5) {
+                    let character = ALPHABET[random(ALPHABET.len())];
+                    log.push(format!("fold {character:?}"));
+                    document.before.push(character);
+                    if let Some(first) = result.reinsert_after.take() {
+                        result.fold_typed_suffix(first);
+                    }
+                    result.fold_typed_suffix(character);
+                }
+                let mut erase = result.matched_text.to_string();
+                let mut insert = result.insert.to_string();
+                erase.extend(result.reinsert_after);
+                insert.extend(result.reinsert_after);
+                assert!(
+                    document.before.ends_with(&erase),
+                    "erases {erase:?} in {document:?}; seed {seed}: {log:?}\n{config}"
+                );
+                outstanding.push(result.clone());
+                match fate {
+                    1 => {
+                        log.push("no outcome yet".into());
+                        if result.folded_suffix_chars > 0 {
+                            // The host replays what it could not fold; the
+                            // engine must not assume it saw it.
+                            engine.reset_with_unknown_preceding_text();
+                        }
+                        continue;
+                    }
+                    2 | 3 => {
+                        log.push("not applied".into());
+                        engine.restore_deferred_result(&result);
+                        continue;
+                    }
+                    _ => {}
+                }
+                log.push("applied".into());
+                applied += 1;
+                let kept = document.before.len() - erase.len();
+                document.before.truncate(kept);
+                document.before.push_str(&insert);
+                // The caret lands where the marker stood, unless what was
+                // typed after it joined the cluster there.
+                let marker = result.cursor_offset.map(|offset| {
+                    let tail: usize = result
+                        .insert
+                        .graphemes(true)
+                        .rev()
+                        .take(offset)
+                        .map(str::len)
+                        .sum();
+                    kept + result.insert.len() - tail
+                });
+                document.step_left(result.cursor_steps().unwrap_or(0));
+                if let Some(marker) = marker {
+                    let joined =
+                        document.before.len().max(marker) - document.before.len().min(marker);
+                    assert!(
+                        joined == 0
+                            || document.before.len() > marker
+                                && !format!("{}{}", document.before, document.after)
+                                    .grapheme_indices(true)
+                                    .any(|(at, _)| at == marker),
+                        "caret at {} for a marker at {marker}; seed {seed}: {log:?}",
+                        document.before.len()
+                    );
+                }
+                uses += 1;
+                if random(2) == 0 {
+                    engine.commit_applied_expansion(&result);
+                } else {
+                    engine.commit_emitted_unverified_expansion(&result);
+                }
+                outstanding.pop();
+                settled.push(result);
+            }
+        }
+        assert_eq!(
+            engine.drain_usage_events().len(),
+            uses,
+            "each use counts once; seed {seed}: {log:?}"
+        );
+    }
+    assert!(applied > 5_000, "only {applied} replacements exercised");
+    assert!(late > 2_000, "only {late} late outcomes exercised");
+    assert!(repeated > 5_000, "only {repeated} repeated outcomes");
+    assert!(undone > 300, "only {undone} undone replacements");
+}
+
+/// Dispatch the one static match in `pending`.
+fn ready(
+    engine: &mut ExpansionEngine,
+    mut pending: Vec<PendingExpansionResult>,
+) -> ExpansionResult {
+    assert_eq!(pending.len(), 1);
+    match engine.dispatch_pending_with_policy(pending.pop().unwrap(), 0) {
+        Ok(PendingExpansionDispatch::Ready(result)) => result,
+        other => panic!("a static snippet is ready at once: {other:?}"),
+    }
+}
+
+const SETTLEMENT: &str = "[settings]\nundo_chord = 'Ctrl+Z'\nusage_stats = true\n\
+    [[expansion]]\ntrigger = ':one'\nreplacement = 'first'\n\
+    [[expansion]]\ntrigger = ':two'\nreplacement = 'second'\n\
+    [[expansion]]\ntrigger = ':cur'\nreplacement = 'a{{cursor}}b'\n";
+
+/// Every kind of outcome, repeated as a success after the user typed on.
+#[test]
+fn a_repeated_success_changes_nothing() {
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    type Settle = fn(&mut ExpansionEngine, &ExpansionResult);
+    let firsts: [(&str, Settle, usize); 4] = [
+        ("applied", ExpansionEngine::commit_applied_expansion, 1),
+        (
+            "emitted",
+            ExpansionEngine::commit_emitted_unverified_expansion,
+            1,
+        ),
+        ("not applied", ExpansionEngine::restore_deferred_result, 0),
+        ("uncertain", ExpansionEngine::discard_deferred_result, 0),
+    ];
+    let repeats: [Settle; 2] = [
+        ExpansionEngine::commit_applied_expansion,
+        ExpansionEngine::commit_emitted_unverified_expansion,
+    ];
+    for (name, first, uses) in firsts {
+        for repeat in repeats {
+            for (trigger, folded) in [(":one", false), (":one", true), (":cur", false)] {
+                let label = format!("{name} {trigger} folded={folded}");
+                let mut engine = ExpansionEngine::new(Config::parse(SETTLEMENT).unwrap()).unwrap();
+                let pending = engine.process_deferred(InputEvent::Text(trigger.into()));
+                let mut old = ready(&mut engine, pending);
+                if folded {
+                    old.fold_typed_suffix('x');
+                }
+                first(&mut engine, &old);
+                assert_eq!(engine.drain_usage_events().len(), uses, "{label}");
+
+                // A newer partial trigger survives.
+                engine.process_deferred(InputEvent::Text(" :tw".into()));
+                repeat(&mut engine, &old);
+                let pending = engine.process_deferred(InputEvent::Text("o".into()));
+                let newer = ready(&mut engine, pending);
+                assert_eq!(newer.matched_text, ":two", "{label}");
+                // So does a newer reservation, and then its undo record.
+                repeat(&mut engine, &old);
+                assert!(engine.has_deferred_reservations(), "{label}");
+                engine.commit_applied_expansion(&newer);
+                repeat(&mut engine, &old);
+                let undo = engine.prepare_undo(&chord).expect("newer undo record");
+                assert_eq!(undo.matched_text, "second", "{label}");
+                assert_eq!(engine.drain_usage_events().len(), 1, "{label}");
+            }
+        }
+    }
+}
+
+/// The reservation is gone once later input was processed, but the text did
+/// reach the application: the first success still counts.
+#[test]
+fn a_first_success_after_later_input_counts_once_and_trusts_nothing_older() {
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    for verified in [true, false] {
+        let mut engine = ExpansionEngine::new(Config::parse(SETTLEMENT).unwrap()).unwrap();
+        let pending = engine.process_deferred(InputEvent::Text(":one".into()));
+        let result = ready(&mut engine, pending);
+        engine.process_deferred(InputEvent::Text(" :tw".into()));
+        assert!(!engine.has_deferred_reservations());
+        for _ in 0..2 {
+            if verified {
+                engine.commit_applied_expansion(&result);
+            } else {
+                engine.commit_emitted_unverified_expansion(&result);
+            }
+        }
+        assert_eq!(engine.drain_usage_events().len(), 1);
+        assert!(engine.prepare_undo(&chord).is_none());
+        // Where "first" went relative to " :tw" is unknown.
+        assert!(engine
+            .process_deferred(InputEvent::Text("o".into()))
+            .is_empty());
+    }
+}
+
+#[test]
+fn a_repeated_success_after_a_reload_changes_nothing() {
+    let config = || Config::parse(SETTLEMENT).unwrap();
+    let mut old_engine = ExpansionEngine::new(config()).unwrap();
+    let pending = old_engine.process_deferred(InputEvent::Text(":one".into()));
+    let settled = ready(&mut old_engine, pending);
+    old_engine.commit_applied_expansion(&settled);
+    let pending = old_engine.process_deferred(InputEvent::Text(":two".into()));
+    let in_flight = ready(&mut old_engine, pending);
+
+    let mut engine = ExpansionEngine::new(config()).unwrap();
+    engine.inherit_runtime_state(&old_engine);
+    engine.commit_emitted_unverified_expansion(&in_flight);
+    assert_eq!(engine.drain_usage_events().len(), 1);
+    engine.process_deferred(InputEvent::Text(":tw".into()));
+    for result in [&settled, &in_flight] {
+        engine.commit_applied_expansion(result);
+    }
+    assert!(engine.drain_usage_events().is_empty());
+    assert_eq!(
+        engine.process_deferred(InputEvent::Text("o".into())).len(),
+        1
+    );
+}
+
+#[test]
+fn outcomes_too_old_to_remember_count_as_repeated() {
+    let mut settled = super::state::SettledMatches::default();
+    let ids: Vec<_> = (0..1_000)
+        .map(|_| super::state::ReservationId::next())
+        .collect();
+    // One is still waiting while many newer ones settle.
+    assert!(ids[1..].iter().all(|id| settled.settle(*id)));
+    assert!(ids.iter().all(|id| !settled.settle(*id)));
+    assert!(settled.settle(super::state::ReservationId::next()));
+}
+
+/// The delimiter typed again after the replacement can join the character
+/// before it, so it is not always one more step to the left.
+#[test]
+fn the_route_limit_counts_cursor_steps_as_output_does() {
+    let fixed = crate::InjectorCapabilities {
+        full_unicode: true,
+        cursor_reposition: false,
+        ..Default::default()
+    };
+    for (insert, offset, delimiter, steps) in [
+        ("ab", Some(0), None, 0),
+        ("ab", Some(0), Some(' '), 1),
+        ("ab", Some(1), Some(' '), 2),
+        ("e", Some(0), Some('\u{301}'), 0),
+        ("ae", Some(1), Some('\u{301}'), 1),
+        ("a\r", Some(0), Some('\n'), 0),
+        ("\u{1F468}", Some(0), Some('\u{200d}'), 0),
+        ("\u{1F468}\u{200d}", Some(0), Some('\u{1F4BB}'), 0),
+        ("\u{1F1E9}", Some(0), Some('\u{1F1EA}'), 0),
+        ("\u{1F1E9}\u{1F1EA}", Some(0), Some('\u{1F1EB}'), 1),
+        ("ab", None, Some(' '), 0),
+    ] {
+        let result = ExpansionResult {
+            snippet_id: "".into(),
+            trigger: "t".into(),
+            matched_text: "t".into(),
+            insert: insert.into(),
+            cursor_offset: offset,
+            reinsert_after: delimiter,
+            command_backed: false,
+            undoable: true,
+            folded_suffix_chars: 0,
+            reservation: None,
+        };
+        let label = format!("{insert:?} {offset:?} {delimiter:?}");
+        assert_eq!(result.cursor_steps().unwrap_or(0), steps, "{label}");
+        let limit = crate::route_limit(&fixed, insert, delimiter, offset);
+        assert_eq!(
+            limit,
+            (steps > 0).then_some(crate::RouteLimit::CursorMove),
+            "{label}"
+        );
+        // The same delimiter folded into the replacement instead.
+        if let Some(delimiter) = delimiter.filter(|_| offset.is_some()) {
+            let mut folded = result.clone();
+            folded.reinsert_after = None;
+            folded.fold_typed_suffix(delimiter);
+            assert_eq!(folded.cursor_steps(), Some(steps), "folded {label}");
+        }
+    }
+}
+
+#[test]
+fn an_insert_between_typed_characters_does_not_complete_a_trigger() {
+    let config = "[[expansion]]\ntrigger = ':sig'\nreplacement = 'regards'\n\
+                  [[expansion]]\ntrigger = ':x'\nreplacement = 'inserted'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    engine.process(InputEvent::Text(":si".into()));
+    let result = engine.prepare_insert(":x").unwrap();
+    engine.commit_emitted_unverified_expansion(&result);
+    // The document reads ":siinserted"; "g" does not complete ":sig".
+    assert!(engine.process(InputEvent::Text("g".into())).is_empty());
+    assert_eq!(engine.process(InputEvent::Text(":sig".into())).len(), 1);
+}
+
+/// `ΐ` is two bytes; upper-cased it is six.
+#[test]
+fn the_size_limit_applies_to_the_recased_text() {
+    for (limit, typed, expands) in [
+        (256, ":big", true),
+        (256, ":BIG", false),
+        (768, ":BIG", true),
+        (767, ":BIG", false),
+        (259, ":Big", false),
+        (260, ":Big", true),
+    ] {
+        // 128 letters: 256 bytes, 768 upper-cased, 260 with a capital.
+        let config = format!(
+            "[organization]\nmax_replacement_size = {limit}\n[[expansion]]\ntrigger = ':big'\n\
+             replacement = '{}'\npropagate_case = true",
+            "ΐ".repeat(128)
+        );
+        let engine = || ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+        let typed_event = || InputEvent::Text(typed.into());
+        assert_eq!(
+            engine().process(typed_event()).len(),
+            usize::from(expands),
+            "immediate, {limit} {typed}"
+        );
+        let mut deferred = engine();
+        let pending = deferred.process_deferred(typed_event()).pop().unwrap();
+        assert_eq!(
+            deferred.dispatch_pending_with_policy(pending, 0).is_ok(),
+            expands,
+            "deferred, {limit} {typed}"
+        );
+        // The administrator's separately loaded limit counts the same way.
+        let mut administrator = ExpansionEngine::new(
+            Config::parse(&config.replace(&format!("= {limit}"), "= 0")).unwrap(),
+        )
+        .unwrap();
+        let pending = administrator.process_deferred(typed_event()).pop().unwrap();
+        assert_eq!(
+            administrator
+                .dispatch_pending_with_policy(pending, limit)
+                .is_ok(),
+            expands,
+            "administrator, {limit} {typed}"
+        );
+    }
+}
+
+/// A command result that arrives late belongs to its own match, not to a
+/// newer match of the same trigger.
+#[test]
+fn a_late_completion_leaves_a_newer_match_of_the_same_trigger_alone() {
+    let config = "[[expansion]]\ntrigger = ':x'\nreplacement = ''\n\
+                  [expansion.command]\nprogram = '/bin/sh'\nargs = ['-c', 'sleep 0.2; echo x']\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    for text in [":x", "q", ":x"] {
+        for pending in engine.process_deferred(InputEvent::Text(text.into())) {
+            engine.dispatch_pending_with_policy(pending, 0).unwrap();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // The first job is stale: its failure arrives first.
+    while engine.command_failures.is_empty() {
+        assert!(Instant::now() < deadline);
+        assert!(engine.drain_completed_commands().is_empty());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        engine.has_deferred_reservations(),
+        "the stale completion took the newer match's reservation"
+    );
+    let completed = loop {
+        assert!(Instant::now() < deadline);
+        if let Some(result) = engine.drain_completed_commands().pop() {
+            break result;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(completed.matched_text, ":x");
+    engine.commit_emitted_unverified_expansion(&completed);
+    assert!(!engine.has_deferred_reservations());
+}
+
+/// Keys typed while evdev waits for the trigger's release are folded into
+/// the replacement and never reach the matcher, but the next trigger follows
+/// them in the document.
+#[test]
+fn keys_folded_into_a_replacement_are_context_for_the_next_trigger() {
+    let config = "[[expansion]]\ntrigger = ':x'\nreplacement = 'one'\n\
+                  match_mode = 'word-boundary'\n\
+                  [[expansion]]\ntrigger = ' b'\nreplacement = 'wrong'\n\
+                  [[expansion]]\ntrigger = 'ab'\nreplacement = 'right'\n";
+    let mut engine = ExpansionEngine::new(Config::parse(config).unwrap()).unwrap();
+    let mut results = engine.process_deferred(InputEvent::Text(":x".into()));
+    assert!(results.is_empty());
+    results = engine.process_deferred_char(' ');
+    let Ok(PendingExpansionDispatch::Ready(mut result)) =
+        engine.dispatch_pending_with_policy(results.pop().unwrap(), 0)
+    else {
+        panic!("a static snippet is ready at once");
+    };
+    let delimiter = result.reinsert_after.take().unwrap();
+    result.fold_typed_suffix(delimiter);
+    result.fold_typed_suffix('a');
+    engine.commit_emitted_unverified_expansion(&result);
+    // The document is "one a": " b" is not what precedes the caret.
+    let next = engine.process_deferred_char('b');
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].matched_text, "ab");
+}
+
+/// Command output is cached as the command wrote it; each use is held to the
+/// limit as it is cased, from the worker and from the cache alike.
+#[test]
+fn the_size_limit_applies_to_recased_command_output() {
+    let config = format!(
+        "[organization]\nmax_replacement_size = 256\n[[expansion]]\ntrigger = ':big'\n\
+         replacement = ''\npropagate_case = true\n[expansion.command]\n\
+         program = '/bin/echo'\nargs = ['-n', '{}']\ncache_ms = 60000\n",
+        "ΐ".repeat(128)
+    );
+    let mut engine = ExpansionEngine::new(Config::parse(&config).unwrap()).unwrap();
+    assert!(engine.enable_async_commands());
+    // Upper from the worker, then upper and lower from the cache.
+    for (typed, queued, fits) in [
+        (":BIG", true, false),
+        (":BIG", false, false),
+        (":big", false, true),
+    ] {
+        engine.process(InputEvent::Reset);
+        let pending = engine
+            .process_deferred(InputEvent::Text(typed.into()))
+            .pop()
+            .unwrap();
+        let failures = engine.command_failures.len();
+        match engine.dispatch_pending_with_policy(pending, 0) {
+            Ok(PendingExpansionDispatch::Queued) => {
+                assert!(queued, "{typed} should have come from the cache");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while engine.command_failures.len() == failures {
+                    assert!(Instant::now() < deadline);
+                    assert!(engine.drain_completed_commands().is_empty());
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!fits);
+            }
+            Ok(PendingExpansionDispatch::Ready(result)) => {
+                assert!(fits && !queued, "{typed}");
+                assert_eq!(result.insert.len(), 256);
+            }
+            Err(error) => {
+                assert!(!fits && !queued, "{typed}");
+                assert_eq!(error.kind(), CommandErrorKind::OutputTooLarge);
+            }
+        }
+    }
 }
