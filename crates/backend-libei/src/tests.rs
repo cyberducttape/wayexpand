@@ -860,3 +860,115 @@ fn only_text_properties_are_route_solvable_preflight_refusals() {
         PreflightRefusal::Refuse
     );
 }
+
+/// An EIS server with one keyboard whose keymap has two layouts, which never
+/// reports the active one. Returns the evdev codes the client pressed.
+fn two_layout_eis_server(
+    stream: UnixStream,
+    release: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<Vec<u32>> {
+    use reis::request::{DeviceCapability, EisRequest};
+    use std::{io::Write, os::fd::AsFd};
+    std::thread::spawn(move || {
+        stream.set_nonblocking(true).unwrap();
+        let context = reis::eis::Context::new(stream).unwrap();
+        let mut handshaker = reis::handshake::EisHandshaker::new(&context, 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut converter = None;
+        let mut devices = Vec::new();
+        let mut pressed = Vec::new();
+        let mut finishing = false;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "the client stalled");
+            let _ = context.read();
+            while let Some(request) = context.pending_request() {
+                let reis::PendingRequestResult::Request(request) = request else {
+                    panic!("client sent an unparseable request");
+                };
+                let Some(converter) = converter.as_mut() else {
+                    if let Some(response) = handshaker.handle_request(request).unwrap() {
+                        let connected =
+                            reis::request::EisRequestConverter::new(&context, response, 1);
+                        let _ = connected
+                            .handle()
+                            .add_seat(Some("seat"), DeviceCapability::Keyboard.into());
+                        converter = Some(connected);
+                    }
+                    continue;
+                };
+                converter.handle_request(request).unwrap();
+                while let Some(request) = converter.next_request() {
+                    match request {
+                        EisRequest::Bind(bind) => {
+                            let text = layout_keymap("us,de")
+                                .get_as_string(xkbcommon_rs::KeymapFormat::TextV1)
+                                .unwrap();
+                            let mut file = std::fs::File::from(
+                                rustix::fs::memfd_create(
+                                    "wayexpand-test-keymap",
+                                    rustix::fs::MemfdFlags::CLOEXEC,
+                                )
+                                .unwrap(),
+                            );
+                            file.write_all(text.as_bytes()).unwrap();
+                            file.write_all(&[0]).unwrap();
+                            let device = bind.seat.add_device(
+                                Some("keyboard"),
+                                reis::eis::device::DeviceType::Virtual,
+                                DeviceCapability::Keyboard.into(),
+                                |device| {
+                                    device.interface::<reis::eis::Keyboard>().unwrap().keymap(
+                                        reis::eis::keyboard::KeymapType::Xkb,
+                                        u32::try_from(text.len() + 1).unwrap(),
+                                        file.as_fd(),
+                                    );
+                                },
+                            );
+                            device.resumed();
+                            devices.push(device);
+                        }
+                        EisRequest::KeyboardKey(key)
+                            if key.state == reis::eis::keyboard::KeyState::Press =>
+                        {
+                            pressed.push(key.key);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = context.flush();
+            if finishing {
+                return pressed;
+            }
+            // One more pass after the client is done reads what it sent.
+            finishing = release.try_recv().is_ok();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })
+}
+
+/// Text committed without the keyboard (Fcitx5, clipboard) still gets its
+/// cursor position when the server does not say which layout is active: Left
+/// is a fixed key, like the Backspaces that erased the trigger.
+#[test]
+fn cursor_placement_does_not_need_the_active_layout() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let (release, released) = std::sync::mpsc::channel();
+    let server = two_layout_eis_server(server, released);
+    let mut session =
+        super::LibeiSession::negotiate(client, &super::ConnectCancellation::default()).unwrap();
+
+    let typed = session.insert("a").unwrap_err();
+    assert!(
+        typed.message.contains("multiple keyboard layouts"),
+        "{typed}"
+    );
+    session.erase("x").unwrap();
+    session.move_cursor_left(2).unwrap();
+
+    release.send(()).unwrap();
+    assert_eq!(
+        server.join().unwrap(),
+        [super::KEY_BACKSPACE, super::KEY_LEFT, super::KEY_LEFT]
+    );
+}

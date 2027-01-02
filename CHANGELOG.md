@@ -11,6 +11,16 @@ All notable changes to WayExpand are documented here.
     IBus, the second landed in the wrong place. One key now gives one
     replacement; the second trigger expands on the next key, and stays as
     typed after a replacement that moved the cursor.
+  - With IBus, when a replacement was refused the trigger stayed in the text,
+    but a word-boundary trigger typed straight after it still expanded, in
+    the middle of a word. The same happened after a refused form result, and
+    after Enter and Backspace with `ibus_preedit_without_surrounding`.
+  - On the input-method route, deleting a selection with Backspace right
+    after a trigger could expand the trigger, because the deletion was taken
+    for the end of the word. It now ends the trigger.
+  - On the libei route, `{{cursor}}` was not placed after text inserted
+    through Fcitx5 when several keyboard layouts were configured and the
+    compositor did not report the active one.
   - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
     after the trigger still counted as the text before the cursor, so
     typing on could complete a trigger that was not there.
