@@ -1,6 +1,7 @@
 //! Expansion event processing: policy-checked dispatch, evdev key-release gating, and applying results through the injector.
 
 use crate::*;
+use wayexpand_core::InputSourceError;
 
 pub(crate) fn evdev_release_is_safe<E: std::fmt::Display>(release: Result<(), E>) -> bool {
     match release {
@@ -297,6 +298,45 @@ pub(crate) fn dispatch_pending_results_with_pending_buffer(
     }
 }
 
+/// The physical-input checks the output gate makes on its capture source.
+/// Production uses [`EvdevSource`]; tests script the key order.
+pub(crate) trait PhysicalInput {
+    fn wait_for_key_release(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<(), InputSourceError>;
+    fn wait_for_input_quiet(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<bool, InputSourceError>;
+    fn keys_held(&self) -> bool;
+    fn take_pending_events(&mut self) -> Vec<InputEvent>;
+}
+
+impl PhysicalInput for EvdevSource {
+    fn wait_for_key_release(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<(), InputSourceError> {
+        EvdevSource::wait_for_key_release(self, timeout)
+    }
+
+    fn wait_for_input_quiet(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<bool, InputSourceError> {
+        EvdevSource::wait_for_input_quiet(self, timeout)
+    }
+
+    fn keys_held(&self) -> bool {
+        EvdevSource::keys_held(self)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<InputEvent> {
+        EvdevSource::take_pending_events(self)
+    }
+}
+
 /// Apply evdev safety gating to expansion results before injection.
 /// Ensures physical key-up event is processed and no competing input arrived.
 /// Only applies when evdev source is available and in use.
@@ -306,42 +346,19 @@ pub(crate) struct EvdevGatingOutcome {
     pub(crate) abandoned: Vec<ExpansionResult>,
 }
 
-pub(crate) fn apply_evdev_gating(
+pub(crate) fn apply_evdev_gating<S: PhysicalInput>(
     mut results: Vec<ExpansionResult>,
-    evdev: &mut Option<EvdevSource>,
+    evdev: &mut Option<S>,
     active_backend: &str,
 ) -> EvdevGatingOutcome {
     let mut follow_up = Vec::new();
     if let Some(source) = evdev.as_mut() {
-        // Wait for physical key release before injecting synthetic input.
-        // Injecting while trigger key is held can make synthetic input appear
-        // as auto-repeat or cancel the physical release.
-        if !evdev_release_is_safe(source.wait_for_key_release(KEY_RELEASE_TIMEOUT)) {
-            record_abandoned_expansions(
-                active_backend,
-                results.len(),
-                "key release was not confirmed before output",
-            );
-            follow_up = source.take_pending_events();
-            return EvdevGatingOutcome {
-                results: Vec::new(),
-                follow_up,
-                abandoned: results,
-            };
-        }
-
-        // Check if any input arrived during key release wait.
-        let input_quiet = match source.wait_for_input_quiet(EVDEV_QUIET_TIMEOUT) {
+        let input_quiet = match wait_until_safe_to_output(source) {
             Ok(quiet) => quiet,
-            Err(error) => {
-                warn!(%error, "evdev quiet-period check failed; abandoning expansion");
-                record_abandoned_expansions(
-                    active_backend,
-                    results.len(),
-                    "input quiet check failed",
-                );
-                // Preserve anything captured before the polling error so the
-                // matcher sees the same stream as the focused application.
+            Err(reason) => {
+                record_abandoned_expansions(active_backend, results.len(), reason);
+                // Keep what was captured, so the matcher sees the same stream
+                // as the focused application.
                 follow_up = source.take_pending_events();
                 return EvdevGatingOutcome {
                     results: Vec::new(),
@@ -384,6 +401,36 @@ pub(crate) fn apply_evdev_gating(
     }
 }
 
+/// Wait until no physical key is down and input has settled. Output sent
+/// while a key is held can look like its auto-repeat or cancel its release,
+/// and Shift or Ctrl would change what the output means.
+///
+/// Returns whether no input arrived at all, or why output is not safe. The
+/// quiet check can itself see a new press, so the keys are checked again
+/// after it, within one time limit for the whole wait. Capture is not
+/// exclusive: a key pressed after the last check still reaches the
+/// application, and is handled as an interruption of the output.
+fn wait_until_safe_to_output(
+    source: &mut impl PhysicalInput,
+) -> std::result::Result<bool, &'static str> {
+    let deadline = Instant::now() + KEY_RELEASE_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !evdev_release_is_safe(source.wait_for_key_release(remaining)) {
+            return Err("key release was not confirmed before output");
+        }
+        let quiet = source
+            .wait_for_input_quiet(EVDEV_QUIET_TIMEOUT)
+            .map_err(|error| {
+                warn!(%error, "evdev quiet-period check failed; abandoning expansion");
+                "input quiet check failed"
+            })?;
+        if !source.keys_held() {
+            return Ok(quiet);
+        }
+    }
+}
+
 fn record_abandoned_expansions(backend: &str, count: usize, reason: &'static str) {
     for _ in 0..count {
         failure_trace::record_blocked_expansion(backend, reason);
@@ -401,6 +448,8 @@ pub(crate) const MAX_FOLDED_FOLLOW_UP_CHARS: usize = 8;
 /// the transaction erases trigger plus characters and types replacement plus
 /// characters. Returns false, changing nothing, when any event is not plain
 /// text (navigation, Backspace, shortcuts, focus) or there are too many.
+/// Enter and Tab are not plain text either: the application has acted on
+/// them, so the trigger may be gone from before the cursor.
 pub(crate) fn fold_evdev_follow_up_text(
     results: &mut [ExpansionResult],
     follow_up: &mut Vec<InputEvent>,
@@ -413,16 +462,16 @@ pub(crate) fn fold_evdev_follow_up_text(
         matches!(event, InputEvent::Key(chord)
             if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.super_key)
     };
-    let typed = follow_up
-        .iter()
-        .filter(|event| matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_)))
-        .count();
+    let typed_text = |event: &InputEvent| {
+        matches!(event, InputEvent::TextChar(character) | InputEvent::Delimiter(character)
+            if !wayexpand_core::acts_when_delivered(*character))
+    };
+    let typed = follow_up.iter().filter(|event| typed_text(event)).count();
     if results.is_empty()
         || typed > MAX_FOLDED_FOLLOW_UP_CHARS
-        || !follow_up.iter().all(|event| {
-            matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_))
-                || plain_chord(event)
-        })
+        || !follow_up
+            .iter()
+            .all(|event| typed_text(event) || plain_chord(event))
     {
         return false;
     }
@@ -455,11 +504,11 @@ pub(crate) fn absorb_evdev_delimiter(results: &mut [ExpansionResult], character:
 /// and inject them. Failures are returned, not propagated past the caller,
 /// which must restore its injector before classifying them for recovery.
 #[cfg(test)]
-pub(crate) fn apply_deferred_evdev_event(
+pub(crate) fn apply_deferred_evdev_event<S: PhysicalInput>(
     engine: &mut ExpansionEngine,
     event: InputEvent,
     backend: &mut dyn TextInjector,
-    evdev: &mut Option<EvdevSource>,
+    evdev: &mut Option<S>,
     policy: &wayexpand_core::OrganizationPolicy,
     active_backend: &str,
 ) -> std::result::Result<(), Box<EventError>> {
@@ -480,11 +529,11 @@ pub(crate) fn apply_deferred_evdev_event(
 // The borrowed injector, evdev gate, policy, and the two reusable result
 // buffers are independent runtime inputs to this event boundary.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_deferred_evdev_event_with_pending_buffer(
+pub(crate) fn apply_deferred_evdev_event_with_pending_buffer<S: PhysicalInput>(
     engine: &mut ExpansionEngine,
     event: InputEvent,
     backend: &mut dyn TextInjector,
-    evdev: &mut Option<EvdevSource>,
+    evdev: &mut Option<S>,
     policy: &wayexpand_core::OrganizationPolicy,
     active_backend: &str,
     pending_results: &mut Vec<wayexpand_core::PendingExpansionResult>,
