@@ -1555,7 +1555,7 @@ impl crate::events::PhysicalInput for ScriptedKeys {
 /// the engine, the keys and the output calls.
 fn gate_trigger(polls: &[&[Physical]]) -> (ExpansionEngine, ScriptedKeys, Vec<String>) {
     let config = Config::parse(
-        "[[expansion]]\ntrigger = \":x\"\nreplacement = \"AB\"\n\n\
+        "[settings]\nusage_stats = true\n\n[[expansion]]\ntrigger = \":x\"\nreplacement = \"AB\"\n\n\
          [[expansion]]\ntrigger = \"sig\"\nreplacement = \"Regards\"\n\
          match_mode = \"word-boundary\"\n",
     )
@@ -1602,6 +1602,7 @@ fn evdev_gate_outputs_nothing_after_a_delivered_enter_or_tab() {
             assert!(calls.is_empty(), "{character:?}: {calls:?}");
             assert!(!undo_is_recorded(&engine));
             assert!(!engine.has_deferred_reservations(), "no stuck reservation");
+            assert!(engine.drain_usage_events().is_empty(), "nothing was used");
 
             // The key reached the matcher: what follows starts a new line.
             assert_eq!(
@@ -1655,8 +1656,9 @@ fn evdev_gate_never_outputs_while_a_key_is_down() {
         ),
     ];
     for (polls, expected) in cases {
-        let (_, keys, calls) = gate_trigger(polls);
+        let (mut engine, keys, calls) = gate_trigger(polls);
         assert_eq!(calls, expected);
+        assert_eq!(engine.drain_usage_events().len(), 1);
         // The time limit is for the whole wait, not for each key.
         assert!(keys
             .release_budgets
