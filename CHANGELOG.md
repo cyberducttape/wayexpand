@@ -43,6 +43,9 @@ All notable changes to WayExpand are documented here.
     could still be down when the replacement was typed, which could lose or
     change characters. Output now waits for every key to be up, within the
     same 400 ms limit as before.
+- Fix: in the GUI's matcher preview, deleting an emoji, a flag or an
+  accented letter stored as two characters could make the matcher forget the
+  start of a trigger, or treat the middle of a word as its start.
 - Fix: `max_replacement_size` and the administrator's limit now apply to the
   text that is inserted. With `propagate_case`, upper-casing can lengthen
   some letters, and such text could exceed the limit.

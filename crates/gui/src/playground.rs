@@ -109,17 +109,17 @@ impl Playground {
             .strip_prefix(self.seen.as_str())
             .filter(|_| caret_at_end);
         let Some(appended) = appended else {
-            let removed_at_end = self
-                .seen
-                .strip_prefix(new_text)
-                .filter(|_| caret_at_end)
-                .map(|removed| removed.chars().count());
-            match removed_at_end {
-                Some(count) => {
+            let removed_at_end = caret_at_end && self.seen.starts_with(new_text);
+            match removed_at_end.then(|| clusters_after(&self.seen, new_text.len())) {
+                Some(Some(count)) => {
                     for _ in 0..count {
                         engine.process(InputEvent::Backspace);
                     }
                 }
+                // Part of a character is left (an accent was removed from its
+                // letter). The matcher has no such step, and what is before
+                // the caret is not a start of input.
+                Some(None) => engine.reset_with_unknown_preceding_text(),
                 None => {
                     engine.process(InputEvent::Reset);
                 }
@@ -185,6 +185,16 @@ fn build_engine(config: &Config) -> Option<ExpansionEngine> {
     let mut engine = ExpansionEngine::new(config.clone()).ok()?;
     engine.set_commands_disabled(true);
     Some(engine)
+}
+
+/// How many Backspaces remove everything in `text` from byte `start` on: the
+/// matcher deletes one grapheme cluster per Backspace. `None` if `start` is
+/// inside a cluster.
+fn clusters_after(text: &str, start: usize) -> Option<usize> {
+    let mut clusters = text.grapheme_indices(true).map(|(index, _)| index);
+    clusters
+        .any(|index| index == start)
+        .then(|| clusters.count() + 1)
 }
 
 /// Replace the matched suffix of `text` with the result, returning the new
@@ -389,6 +399,57 @@ mod tests {
         playground.text = "X;si".into();
         type_text(&mut playground, &config, "g");
         assert_eq!(playground.text, "X;sig");
+    }
+
+    /// Apply `text` as one edit at the end of the field.
+    fn edit_to(playground: &mut Playground, config: &Config, text: &str) {
+        playground.text = text.to_owned();
+        if let Some(rewrite) = playground.edit(config, "", "libei", text, true) {
+            playground.text = rewrite.text;
+            assert_eq!(rewrite.caret, None);
+        }
+    }
+
+    #[test]
+    fn deleting_a_cluster_of_several_characters_keeps_the_trigger_before_it() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ';abc'\nreplacement = 'done'\n").unwrap();
+        for cluster in [
+            "\u{1F469}\u{200d}\u{1F4BB}",
+            "e\u{301}",
+            "\u{1F1E9}\u{1F1EA}",
+            "x",
+            "xy\u{301}z",
+        ] {
+            let mut playground = Playground::default();
+            edit_to(&mut playground, &config, ";a");
+            edit_to(&mut playground, &config, &format!(";a{cluster}"));
+            edit_to(&mut playground, &config, ";a");
+            edit_to(&mut playground, &config, ";ab");
+            edit_to(&mut playground, &config, ";abc");
+            assert_eq!(playground.text, "done", "{cluster:?}");
+            assert_eq!(playground.expansions, 1, "{cluster:?}");
+        }
+    }
+
+    /// Removing only part of a cluster is not a Backspace the matcher knows,
+    /// so what is left before the caret is unknown text, never a boundary.
+    #[test]
+    fn deleting_part_of_a_cluster_is_not_a_word_boundary() {
+        let config = config();
+        for (before, after) in [
+            ("e\u{301}", "e"),
+            ("\u{1F469}\u{200d}\u{1F4BB}", "\u{1F469}"),
+        ] {
+            let mut playground = Playground::default();
+            edit_to(&mut playground, &config, before);
+            edit_to(&mut playground, &config, after);
+            type_text(&mut playground, &config, "brb ");
+            assert_eq!(playground.text, format!("{after}brb "));
+            // That space is a boundary again.
+            type_text(&mut playground, &config, "brb ");
+            assert_eq!(playground.text, format!("{after}brb be right back "));
+        }
     }
 
     #[test]
