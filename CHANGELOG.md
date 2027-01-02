@@ -4,6 +4,8 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+## [1.3.9] - 2027-01-02
+
 ### Highlights
 
 - **Fewer wrong edits.** Many cases where an expansion could erase or misplace
@@ -514,7 +516,8 @@ This is the first stable release. WayExpand is now recommended for production us
 - Installer idempotence, workspace tests, Clippy, systemd verification, and
   systemd security analysis remain covered by the release checks.
 
-[Unreleased]: https://github.com/cyberducttape/wayexpand/compare/v1.3.8...HEAD
+[Unreleased]: https://github.com/cyberducttape/wayexpand/compare/v1.3.9...HEAD
+[1.3.9]: https://github.com/cyberducttape/wayexpand/compare/v1.3.8...v1.3.9
 [1.3.8]: https://github.com/cyberducttape/wayexpand/compare/v1.3.7...v1.3.8
 [1.3.7]: https://github.com/cyberducttape/wayexpand/compare/v1.3.6...v1.3.7
 [1.3.6]: https://github.com/cyberducttape/wayexpand/compare/v1.3.5...v1.3.6

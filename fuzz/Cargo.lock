@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-cosmic-window"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "rustix",
  "thiserror 2.0.31",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-gnome-window"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-ibus"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "libc",
  "notify",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-ipc-window"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "libc",
  "serde_json",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-kwin-window"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-toplevel-window"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "rustix",
  "thiserror 2.0.31",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-backend-x11"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "rustix",
  "thiserror 2.0.31",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-broker-client"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-broker-protocol"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "serde",
  "zeroize",
@@ -1937,14 +1937,14 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-build-info"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "wayexpand-core"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "getrandom 0.4.4",
  "jiff",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-process-supervisor"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "libc",
  "serde",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "wayexpand-session"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "async-io",
  "futures-lite",
