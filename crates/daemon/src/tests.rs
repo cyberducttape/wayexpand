@@ -4,6 +4,7 @@ use crate::input_loop::libei_policy_blocks;
 use crate::output_loop::connect_output_backend;
 use std::io::{BufReader, Cursor};
 use std::time::Instant;
+use wayexpand_core::InputSourceError;
 use wayexpand_core::{Config, InjectorError, KeyChord};
 
 #[test]
@@ -528,7 +529,7 @@ fn evdev_retryable_injection_failure_is_returned_for_recovery() {
     let mut engine = ExpansionEngine::new(config).unwrap();
     let policy = wayexpand_core::OrganizationPolicy::default();
     let mut injector = FailingInjector;
-    let mut evdev = None;
+    let mut evdev: Option<EvdevSource> = None;
 
     let error = apply_deferred_evdev_event(
         &mut engine,
@@ -1194,7 +1195,7 @@ fn text_the_route_cannot_type_is_classified_as_unsupported() {
     let mut engine = ExpansionEngine::new(config).unwrap();
     let policy = wayexpand_core::OrganizationPolicy::default();
     let mut injector = AsciiOnlyInjector;
-    let mut evdev = None;
+    let mut evdev: Option<EvdevSource> = None;
 
     let error = apply_deferred_evdev_event(
         &mut engine,
@@ -1449,6 +1450,222 @@ fn evdev_never_folds_delivered_actions() {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Physical {
+    /// A key press that types this character.
+    Press(char),
+    /// A key press that types nothing (Shift).
+    Modifier,
+    /// A key press that moves the cursor.
+    Navigate,
+    Release,
+}
+
+/// Follows `EvdevSource`'s waiting rules over a scripted key order. Each
+/// inner list is what one poll finds; no more polls means the wait times out.
+struct ScriptedKeys {
+    held: usize,
+    pending: Vec<InputEvent>,
+    polls: std::collections::VecDeque<Vec<Physical>>,
+    release_budgets: Vec<Duration>,
+}
+
+impl ScriptedKeys {
+    /// The trigger's last key is down when the gate starts.
+    fn new(polls: &[&[Physical]]) -> Self {
+        Self {
+            held: 1,
+            pending: Vec::new(),
+            polls: polls.iter().map(|poll| poll.to_vec()).collect(),
+            release_budgets: Vec::new(),
+        }
+    }
+
+    /// Returns false when nothing more happens before the deadline.
+    fn poll(&mut self) -> bool {
+        let Some(batch) = self.polls.pop_front() else {
+            return false;
+        };
+        for key in batch {
+            match key {
+                Physical::Release => {
+                    self.held -= 1;
+                    continue;
+                }
+                Physical::Press(character) => {
+                    self.pending.push(evdev_key("KEY", false, false));
+                    self.pending
+                        .push(if character.is_alphanumeric() || character == ':' {
+                            InputEvent::TextChar(character)
+                        } else {
+                            InputEvent::Delimiter(character)
+                        });
+                }
+                Physical::Modifier => {}
+                Physical::Navigate => self.pending.push(InputEvent::Reset),
+            }
+            self.held += 1;
+        }
+        true
+    }
+}
+
+impl crate::events::PhysicalInput for ScriptedKeys {
+    fn wait_for_key_release(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<(), InputSourceError> {
+        self.release_budgets.push(timeout);
+        let refused = |message: &str| InputSourceError {
+            source: "scripted",
+            retryable: false,
+            message: message.into(),
+        };
+        while self.held > 0 {
+            if !self.poll() {
+                return Err(refused("timeout"));
+            }
+            if self.pending.contains(&InputEvent::Reset) {
+                return Err(refused("reset"));
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for_input_quiet(&mut self, _: Duration) -> std::result::Result<bool, InputSourceError> {
+        if !self.pending.is_empty() {
+            return Ok(false);
+        }
+        self.poll();
+        Ok(self.pending.is_empty())
+    }
+
+    fn keys_held(&self) -> bool {
+        self.held > 0
+    }
+
+    fn take_pending_events(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Type `:x` with the trigger key still down, let `polls` happen, and return
+/// the engine, the keys and the output calls.
+fn gate_trigger(polls: &[&[Physical]]) -> (ExpansionEngine, ScriptedKeys, Vec<String>) {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = \":x\"\nreplacement = \"AB\"\n\n\
+         [[expansion]]\ntrigger = \"sig\"\nreplacement = \"Regards\"\n\
+         match_mode = \"word-boundary\"\n",
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    let mut injector = RecordingInjector { calls: Vec::new() };
+    let mut keys = Some(ScriptedKeys::new(polls));
+    apply_deferred_evdev_event(
+        &mut engine,
+        InputEvent::Text(":x".into()),
+        &mut injector,
+        &mut keys,
+        &wayexpand_core::OrganizationPolicy::default(),
+        "evdev",
+    )
+    .unwrap();
+    (engine, keys.unwrap(), injector.calls)
+}
+
+fn undo_is_recorded(engine: &ExpansionEngine) -> bool {
+    engine
+        .prepare_undo(&wayexpand_core::KeyChord {
+            modifiers: wayexpand_core::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            key: "Z".into(),
+            alternate_key: None,
+        })
+        .is_some()
+}
+
+#[test]
+fn evdev_gate_outputs_nothing_after_a_delivered_enter_or_tab() {
+    use Physical::{Press, Release};
+    for character in ['\n', '\r', '\t'] {
+        for polls in [
+            // During the release wait, and during the quiet check.
+            &[&[Press(character), Release, Release][..]][..],
+            &[&[Release][..], &[Press(character), Release][..]][..],
+            &[&[Press('a'), Press(character), Release, Release, Release][..]][..],
+        ] {
+            let (mut engine, _, calls) = gate_trigger(polls);
+            assert!(calls.is_empty(), "{character:?}: {calls:?}");
+            assert!(!undo_is_recorded(&engine));
+            assert!(!engine.has_deferred_reservations(), "no stuck reservation");
+
+            // The key reached the matcher: what follows starts a new line.
+            assert_eq!(
+                engine.process(InputEvent::Text("sig ".into())).len(),
+                1,
+                "{character:?}"
+            );
+            // Backspace over it returns to text that is not known (#576).
+            let (mut engine, _, _) = gate_trigger(polls);
+            engine.process(InputEvent::Backspace);
+            assert!(engine.process(InputEvent::Text("sig ".into())).is_empty());
+        }
+    }
+}
+
+#[test]
+fn evdev_gate_never_outputs_while_a_key_is_down() {
+    use Physical::{Modifier, Navigate, Press, Release};
+    // A key pressed during the quiet check and still down at the deadline.
+    for held in [Press('h'), Modifier] {
+        let (engine, keys, calls) = gate_trigger(&[&[Release], &[held]]);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(keys.pending.is_empty(), "captured input was handed over");
+        assert!(!undo_is_recorded(&engine));
+        assert!(!engine.has_deferred_reservations());
+    }
+    // Released in time: typed text is kept, in order and once.
+    let cases: [(&[&[Physical]], &[&str]); 5] = [
+        (&[&[Release], &[]], &["erase::x", "insert:AB"]),
+        (
+            &[&[Release], &[Press('h')], &[Release]],
+            &["erase::xh", "insert:ABh"],
+        ),
+        (
+            &[&[Release], &[Press('h'), Release]],
+            &["erase::xh", "insert:ABh"],
+        ),
+        // Overlapping fast typing, then a gap.
+        (
+            &[
+                &[Press('h'), Release],
+                &[Release],
+                &[Press('e'), Press('y'), Release],
+                &[Release],
+            ],
+            &["erase::xh", "insert:ABh"],
+        ),
+        (
+            &[&[Release], &[Modifier], &[Press('h'), Release], &[Release]],
+            &["erase::xh", "insert:ABh"],
+        ),
+    ];
+    for (polls, expected) in cases {
+        let (_, keys, calls) = gate_trigger(polls);
+        assert_eq!(calls, expected);
+        // The time limit is for the whole wait, not for each key.
+        assert!(keys
+            .release_budgets
+            .windows(2)
+            .all(|pair| pair[1] <= pair[0]));
+    }
+    // A key that moves the cursor while waiting for the release.
+    let (_, _, calls) = gate_trigger(&[&[Release], &[Press('h')], &[Navigate, Release, Release]]);
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[test]

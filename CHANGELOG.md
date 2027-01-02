@@ -39,6 +39,10 @@ All notable changes to WayExpand are documented here.
     erased and typed again with the replacement, although a terminal had
     already run the line or the focus had moved. The expansion is now
     dropped and the text stays as typed.
+  - A key pressed on the evdev route just as the trigger key was released
+    could still be down when the replacement was typed, which could lose or
+    change characters. Output now waits for every key to be up, within the
+    same 400 ms limit as before.
 - Fix: `max_replacement_size` and the administrator's limit now apply to the
   text that is inserted. With `propagate_case`, upper-casing can lengthen
   some letters, and such text could exceed the limit.
