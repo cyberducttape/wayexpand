@@ -1065,6 +1065,10 @@ All notable changes to WayExpand are documented here.
   boundary character, at most 4,097), and a configuration reload applies
   the new size at once, without waiting for the application to report its
   text again. Each input context also reserves half the memory it did.
+- Fix: pasting a long text into the terminal interface (`wayexpand-ui`)
+  could freeze it: the time grew with the square of the length. Text that
+  would exceed 1 MiB, the most a replacement may hold, is now refused as a
+  whole with a message.
 - Regex triggers no longer match in IBus terminal-preedit fields
   (`ibus_terminal_preedit`). They were meant to be refused there, but the
   check relied on the held text confirming the match, which a
