@@ -392,6 +392,7 @@ systemctl --user is-active wayexpand-input-method.service
 
 | Version | Date | Major Changes |
 |---------|--------------|---------------|
+| 1.3.9 | 2027-01-02 | Safer replacements near other text, IBus terminals and application profiles, pause on every route, hotkeys and Caps Lock fixes, clearer status and setup, D-Bus security updates |
 | 1.3.8 | 2026-12-24 | niri, COSMIC, labwc, Wayfire and experimental X11 support, formatted snippets, snippet recovery, regex triggers and snippet groups |
 | 1.3.7 | 2026-12-03 | Clipboard paste for terminal and browser apps on KDE, clearer IBus diagnostics, and smoother setup and upgrades |
 | 1.3.6 | 2026-11-15 | Scoped first-run insertion verification to the tested app, session, build, and route |
