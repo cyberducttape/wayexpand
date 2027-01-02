@@ -358,6 +358,13 @@ impl ExpansionEngine {
 
     fn on_backspace(&mut self) {
         self.bump_generation();
+        if self.buffer.is_empty() && self.after_delivered_key {
+            // This deletes the Enter or Tab itself, so the cursor is back
+            // behind text that is no longer known. An ordinary empty buffer
+            // stays a start of input: clearing a field often presses
+            // Backspace once too often.
+            self.buffer_truncated = true;
+        }
         // All active input paths forward one Backspace per deleted grapheme
         // cluster (the input-method route derives its byte deletion from
         // surrounding text). Keep matcher state aligned with the document,
@@ -927,8 +934,10 @@ impl ExpansionEngine {
                 // submitted line or another field, so nothing after it may
                 // match across it either, and Backspace cannot bring it
                 // back. A cleared buffer is a known start of input, so a
-                // word-boundary trigger typed next still matches.
+                // word-boundary trigger typed next still matches, unless
+                // Backspace deletes this key first (see `on_backspace`).
                 self.clear_buffer();
+                self.after_delivered_key = true;
                 continue;
             }
             let mut completed = false;
