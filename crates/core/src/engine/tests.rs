@@ -11239,3 +11239,86 @@ fn the_size_limit_applies_to_recased_command_output() {
         }
     }
 }
+
+/// Types `before` a word-boundary trigger and returns how often it expanded.
+fn word_boundary_matches_after(before: &[InputEvent]) -> usize {
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = "sig"
+        replacement = "Regards"
+        match_mode = "word-boundary"
+        "#,
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    for event in before {
+        assert!(engine.process_deferred(event.clone()).is_empty());
+    }
+    engine
+        .process_deferred(InputEvent::Text("sig ".into()))
+        .len()
+}
+
+#[test]
+fn backspace_over_enter_or_tab_rejoins_unknown_text() {
+    use InputEvent::{Backspace, Text};
+    for key in ["\n", "\r", "\t"] {
+        // `con`, Enter, Backspace: the cursor is after `con` again.
+        assert_eq!(
+            word_boundary_matches_after(&[Text("con".into()), Text(key.into()), Backspace]),
+            0,
+            "{key:?}"
+        );
+        // The same after deleting text typed on the new line first.
+        assert_eq!(
+            word_boundary_matches_after(&[
+                Text("con".into()),
+                Text(key.into()),
+                Text("x".into()),
+                Backspace,
+                Backspace,
+            ]),
+            0,
+            "{key:?}"
+        );
+        // A boundary typed after rejoining makes the trigger match again.
+        assert_eq!(
+            word_boundary_matches_after(&[
+                Text("con".into()),
+                Text(key.into()),
+                Backspace,
+                Text(" ".into()),
+            ]),
+            1,
+            "{key:?}"
+        );
+        // Deleting only what was typed on the new line stays on it.
+        assert_eq!(
+            word_boundary_matches_after(&[
+                Text("con".into()),
+                Text(key.into()),
+                Text("x".into()),
+                Backspace,
+            ]),
+            1,
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
+fn backspace_at_an_ordinary_start_of_input_keeps_the_boundary() {
+    use InputEvent::{Backspace, Reset, Text};
+    // Clearing a field often presses Backspace once too often, and a
+    // select-all before it arrives as a reset.
+    assert_eq!(word_boundary_matches_after(&[Backspace]), 1);
+    assert_eq!(
+        word_boundary_matches_after(&[Text("ab".into()), Backspace, Backspace, Backspace]),
+        1
+    );
+    assert_eq!(
+        word_boundary_matches_after(&[Text("con\n".into()), Reset, Backspace]),
+        1
+    );
+}

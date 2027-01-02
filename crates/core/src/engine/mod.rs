@@ -227,6 +227,10 @@ pub struct ExpansionEngine {
     /// character existed but was evicted" -- the two cases an empty
     /// `rev().nth(length)` cannot tell apart on its own.
     buffer_truncated: bool,
+    /// Set when an already delivered Enter or Tab emptied the buffer, until
+    /// it is cleared again. The text before that key is unknown, and a
+    /// Backspace on the empty buffer deletes the key and returns to it.
+    after_delivered_key: bool,
     /// The sanitized engine diagnostics trace text with, built on first use
     /// for the current validated configuration and rebuilt when it changes.
     diagnostic_matcher: std::sync::Mutex<DiagnosticCache>,
@@ -518,6 +522,7 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
+            after_delivered_key: false,
             diagnostic_matcher: std::sync::Mutex::new(DiagnosticCache::Empty),
             #[cfg(test)]
             diagnostic_builds: std::sync::atomic::AtomicUsize::new(0),
@@ -1860,6 +1865,7 @@ impl ExpansionEngine {
         self.restored_reservation_chars = 0;
         self.non_ascii_buffer_chars = 0;
         self.buffer_truncated = false;
+        self.after_delivered_key = false;
         self.grapheme_starts.clear();
         self.regional_indicator_run = Some(0);
         self.clipboard_prefetch_armed = false;

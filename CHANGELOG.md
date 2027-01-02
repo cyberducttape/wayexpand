@@ -32,6 +32,9 @@ All notable changes to WayExpand are documented here.
   - If the success of one replacement was reported twice, the second report
     could clear a newer, partly typed trigger, replace the newer undo record
     and count the use again. Each match is now settled once.
+  - After Enter or Tab and then Backspace, the cursor is behind the earlier
+    text again, but a word-boundary trigger typed there still expanded, even
+    in the middle of a word. It now waits for a space or punctuation first.
 - Fix: `max_replacement_size` and the administrator's limit now apply to the
   text that is inserted. With `propagate_case`, upper-casing can lengthen
   some letters, and such text could exceed the limit.
