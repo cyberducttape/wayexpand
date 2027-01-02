@@ -4,7 +4,7 @@ This document describes password-field and sensitive-field protection capabiliti
 
 ## Overview
 
-Sensitive-field detection allows WayExpand to automatically suspend text matching when you're typing in password fields or other sensitive inputs. This is a security feature that prevents credentials and private data from being accidentally expanded.
+Sensitive-field detection suspends text matching in password fields and other sensitive inputs when the application and the desktop report them as such. A field that is not reported is treated like any other, and some routes cannot report any (see below). This is a security feature that prevents credentials and private data from being accidentally expanded.
 
 **Important:** Not all backends support this. Choose your backend knowing which protections are available.
 

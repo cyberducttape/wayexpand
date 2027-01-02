@@ -23,9 +23,15 @@ None of these routes is certified for production on any desktop. See
 | **What it can observe** | Keys delivered to the focused text field | Every key on the keyboards it may open, in every application |
 | **Committed Unicode** | Supported by the backend; test insertion in each application | Depends on the keyboard layout; test insertion in each application |
 | **Active external preedit (CJK, Fcitx, Rime)** | Not supported: finish the composition before typing a trigger | Not supported |
-| **Trigger check before erasing** | Compares the field's own text with the trigger | Cannot see the text, so typed expansions stay off until you set `compatibility_mode` |
+| **Trigger check before erasing** | Compares the field's own text with the trigger where the field reports it, and otherwise does not expand ¹ | Cannot see the text, so typed expansions stay off until you set `compatibility_mode` |
 | **Applications without input-method support** | No expansion | Can expand, without the checks above |
 | **Permissions** | None beyond the session's own | Keyboard device access: an active-seat rule by default, or the broader `input` group |
+
+¹ Two opt-in IBus settings never erase instead: they hold a possible trigger
+at the cursor as preedit until it is complete. `ibus_terminal_preedit` does
+this in terminals, and `ibus_preedit_without_surrounding` in every normal
+field. See [BACKENDS.md](BACKENDS.md) for what each refuses. Even a confirmed
+comparison does not prove that the application then replaced the text.
 
 Two things are the same on every route:
 
