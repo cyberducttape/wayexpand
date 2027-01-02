@@ -18,6 +18,9 @@ All notable changes to WayExpand are documented here.
   - On the input-method route, deleting a selection with Backspace right
     after a trigger could expand the trigger, because the deletion was taken
     for the end of the word. It now ends the trigger.
+  - On the libei route, `{{cursor}}` was not placed after text inserted
+    through Fcitx5 when several keyboard layouts were configured and the
+    compositor did not report the active one.
   - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
     after the trigger still counted as the text before the cursor, so
     typing on could complete a trigger that was not there.

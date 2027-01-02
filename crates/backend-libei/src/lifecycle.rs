@@ -50,11 +50,23 @@ impl LibeiSession {
             drop(portal);
             return Err(LibeiError::Cancelled);
         }
+        let mut session = Self::negotiate(stream, &cancellation)?;
+        session._portal = portal;
+        session.fcitx5 = fcitx5_direct_commit.then(fcitx5::Client::connect).flatten();
+        session.active_layout_provider = active_layout_provider;
+        Ok(session)
+    }
+
+    /// Handshake on a connected EIS stream and wait for a usable device.
+    pub(super) fn negotiate(
+        stream: UnixStream,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Self, LibeiError> {
         // Handshake and event polling use explicit deadlines. Keep later
         // protocol flushes from blocking indefinitely when an EIS server
         // stops consuming input; WouldBlock is classified as retryable.
         let (connection, mut events) =
-            establish_connection(stream, EIS_HANDSHAKE_TIMEOUT, &cancellation)?;
+            establish_connection(stream, EIS_HANDSHAKE_TIMEOUT, cancellation)?;
 
         let device_deadline = Instant::now() + EIS_HANDSHAKE_TIMEOUT;
         let (device, mode, keyboard) = loop {
@@ -67,7 +79,7 @@ impl LibeiSession {
             }
             let event = match events.next_with_cancellation(
                 remaining.min(Duration::from_millis(50)),
-                Some(&cancellation),
+                Some(cancellation),
             ) {
                 Ok(event) => event,
                 Err(LibeiError::Handshake(reis::Error::Io(error)))
@@ -151,9 +163,9 @@ impl LibeiSession {
             started_at: Instant::now(),
             return_keycode,
             tab_keycode,
-            _portal: portal,
-            fcitx5: fcitx5_direct_commit.then(fcitx5::Client::connect).flatten(),
-            active_layout_provider,
+            _portal: None,
+            fcitx5: None,
+            active_layout_provider: None,
             checkpoint: wayexpand_core::OutputCheckpoint::default(),
         })
     }
