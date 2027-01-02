@@ -1005,7 +1005,10 @@ daemon engine and reset after a successful configuration reload.
 `wayexpand sync [init [--remote URL]|status] [--json] [--allow-executable
 --approved-revision FULL_COMMIT] [config]` synchronizes the library with Git;
 see [LIBRARY_SYNC.md](LIBRARY_SYNC.md). `--json` for a sync prints
-`directory`, `committed`, `pulled`, `pushed`, and `remote`. Failures (invalid
+`directory`, `committed`, `pulled`, `pushed`, `newer_local_commits` (commits
+made while it ran, left for the next sync), `upstream_recorded` (the branch's
+upstream was saved after a push; `false` does not mean the push failed), and
+`remote` (the address published to, without credentials). Failures (invalid
 library, conflict, rejected merge, executable content without approval) use
 the configuration exit code; `--approved-revision` without
 `--allow-executable` is a usage error. **Stability:** 🧪 **Experimental**.

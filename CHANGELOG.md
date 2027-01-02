@@ -1026,6 +1026,29 @@ All notable changes to WayExpand are documented here.
   Backspace after Enter could bring the earlier text back into a trigger.
   Triggers typed right after the key, word-boundary ones included, still
   expand.
+- Security: `wayexpand sync` pushes exactly the commit it checked. It pushed
+  the branch by name and compared with `FETCH_HEAD`, so a commit made, or
+  another Git command run, during a sync could publish history the check had
+  not seen; `git replace` could hide such history too. It also no longer
+  pushes tags when `push.followTags` is set, checks the committed library
+  before the first push, and refuses a library that is not on a branch.
+- Security: `wayexpand sync` fixes the addresses of `origin` at its start and
+  checks history against the repository it publishes to. With a separate
+  `pushurl` or a `pushInsteadOf` rule it compared with the repository it reads
+  from, so history that one already had went out unchecked. It now refuses
+  when the library's branch differs between the two, when `origin` has several
+  push addresses, and when a shallow clone or the remote's branch moving back
+  leaves part of the history unseen; grafts no longer hide any.
+- Fix: `wayexpand sync` could move the wrong branch if another program checked
+  one out just as pulled changes were applied. Git now holds the library's
+  branch while its files change, so such a checkout or commit is either
+  noticed or refused. Everything that can refuse a sync is checked before the
+  library changes.
+- `wayexpand sync` no longer reports failure when the push succeeded but the
+  branch's upstream could not be saved; `--json` has `upstream_recorded`. When
+  the push fails after a pull, the error says that the pull took effect.
+- Fix: `wayexpand sync` failed if the remote lacked the library's branch but
+  had one whose name ended the same way, such as `team/main`.
 - A word-boundary trigger after an apostrophe no longer expands when the
   character before the apostrophe was evicted from the rolling buffer: with
   a small `max_buffer_chars`, `foo'bar` could expand `bar` because only
