@@ -15,6 +15,9 @@ All notable changes to WayExpand are documented here.
     but a word-boundary trigger typed straight after it still expanded, in
     the middle of a word. The same happened after a refused form result, and
     after Enter and Backspace with `ibus_preedit_without_surrounding`.
+  - On the input-method route, deleting a selection with Backspace right
+    after a trigger could expand the trigger, because the deletion was taken
+    for the end of the word. It now ends the trigger.
   - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
     after the trigger still counted as the text before the cursor, so
     typing on could complete a trigger that was not there.
