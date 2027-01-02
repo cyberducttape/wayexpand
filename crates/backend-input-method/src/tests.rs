@@ -1955,6 +1955,27 @@ fn escape_key_produces_unsupported_action() {
     ));
 }
 
+/// XKB gives these keys a control character, but the client acts on the key:
+/// typing that character instead would lose the action.
+#[test]
+fn keys_that_act_are_not_text_even_when_xkb_gives_them_a_character() {
+    for (name, key) in [("Delete", 111), ("Linefeed", 101)] {
+        for shift in [false, true] {
+            let mut state = default_state();
+            if shift {
+                key_action_and_update(&mut state, 42, wl_keyboard::KeyState::Pressed);
+            }
+            assert!(
+                matches!(
+                    key_action_and_update(&mut state, key, wl_keyboard::KeyState::Pressed),
+                    Some(KeyAction::Unsupported)
+                ),
+                "{name}, shift {shift}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ctrl_key_can_combine_with_unsupported_keys() {
     let mut state = default_state();

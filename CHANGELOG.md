@@ -18,6 +18,10 @@ All notable changes to WayExpand are documented here.
   - On the input-method route, deleting a selection with Backspace right
     after a trigger could expand the trigger, because the deletion was taken
     for the end of the word. It now ends the trigger.
+  - The Delete key was read as typed text on the input-method and evdev
+    routes. On the input-method route the application received a control
+    character instead of the key. On evdev, Delete pressed right after a
+    trigger made the replacement erase one character too many.
   - On the libei route, `{{cursor}}` was not placed after text inserted
     through Fcitx5 when several keyboard layouts were configured and the
     compositor did not report the active one.
