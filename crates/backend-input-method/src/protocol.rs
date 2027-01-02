@@ -795,7 +795,10 @@ pub(super) fn handle_grab_key(
             match backspace_delete_lengths(state.surrounding_text.as_ref()) {
                 Some((before, after)) if !behind_pass_through => {
                     output.delete(state, before, after);
-                    state.queue_event(matcher_event_for_deletion(before, after, selected));
+                    let composing = state.composition_active;
+                    state.queue_event(matcher_event_for_deletion(
+                        before, after, selected, composing,
+                    ));
                     arm_key_repeat(state, key);
                 }
                 // Without a trustworthy view of the field, let
@@ -963,7 +966,10 @@ pub(super) fn fire_key_repeat(
                 return true;
             };
             output.delete(state, before, after);
-            state.queue_event(matcher_event_for_deletion(before, after, selected));
+            let composing = state.composition_active;
+            state.queue_event(matcher_event_for_deletion(
+                before, after, selected, composing,
+            ));
         }
         _ => {
             state.key_repeat = None;

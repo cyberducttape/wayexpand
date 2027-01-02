@@ -1174,6 +1174,16 @@ fn backspace_key_becomes_backspace_event() {
     assert_eq!(press(&mut state, 14), Some(InputEvent::Backspace));
 }
 
+/// Delete removes what is after the cursor. Read as typed text it would be
+/// counted into a replacement waiting for the key release, which would then
+/// erase one character too many.
+#[test]
+fn forward_delete_ends_the_trigger_instead_of_typing() {
+    let mut state = test_state();
+    // KEY_DELETE = 111.
+    assert_eq!(press(&mut state, 111), Some(InputEvent::Reset));
+}
+
 #[test]
 fn enter_key_preserves_delimiter_event() {
     let mut state = test_state();

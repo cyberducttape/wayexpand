@@ -819,7 +819,11 @@ impl IbusEngineAdapter {
                 self.note_surrounding_refusal();
                 warn!("IBus surrounding text no longer matches the trigger; replacement discarded");
                 self.engine.restore_deferred_result(&result);
-                self.reset();
+                // As `reset`, but text the matcher does not know is before
+                // the cursor: it must not count as a start of input.
+                self.forget_held();
+                self.forget_surrounding();
+                self.engine.reset_with_unknown_preceding_text();
                 continue;
             }
             self.last_replacement_state = Some(IbusReplacementState::Prepared);
@@ -1519,8 +1523,18 @@ impl IbusEngineAdapter {
         };
         if hold && character.is_control() {
             // Enter and Tab act in a terminal (run a line, complete a word):
-            // release what is held and let the key through.
-            self.engine.process(InputEvent::Reset);
+            // release what is held and let the key through. Elsewhere they
+            // usually insert, and Backspace can return to the text before
+            // them, so the engine is told which key it was; it never
+            // completes a trigger with one.
+            if self.is_terminal_field() {
+                self.engine.process(InputEvent::Reset);
+            } else {
+                let completed = self
+                    .engine
+                    .process_deferred(InputEvent::Delimiter(character));
+                debug_assert!(completed.is_empty());
+            }
             return IbusKeyResult::default();
         }
 
@@ -1688,8 +1702,13 @@ impl IbusEngineAdapter {
             // The trigger characters have already been committed as ordinary
             // IBus text. Do not leave a partial matcher after a blocked
             // replacement; the current key is handled by the normal fallback
-            // below and the next trigger starts from a clean boundary.
-            self.engine.process(InputEvent::Reset);
+            // below. The refused trigger stays before the cursor, so only a
+            // delimiter typed after it is a boundary for the next one.
+            if delimiter {
+                self.engine.process(InputEvent::Reset);
+            } else {
+                self.engine.reset_with_unknown_preceding_text();
+            }
             actions.clear();
         }
 
@@ -2173,9 +2192,11 @@ replacement = "terminal fallback"
         // acknowledgement. Setup keeps the complementary unit disabled.
     }
 
+    /// Types `:incident`, which opens a form, lets a stand-in helper fill it
+    /// in, and returns focus to the same context. `check` then runs with the
+    /// result about to arrive.
     #[cfg(unix)]
-    #[test]
-    fn form_completes_after_the_original_ibus_context_regains_focus() {
+    fn with_completed_form(check: impl FnOnce(&mut IbusEngineAdapter, &mut Client)) {
         use std::os::unix::fs::PermissionsExt;
 
         struct RestoreFormHelperEnv(Option<std::ffi::OsString>);
@@ -2211,6 +2232,11 @@ replacement = "terminal fallback"
             r#"[[expansion]]
 trigger = ":incident"
 replacement = "Incident {{field:hostname}}"
+
+[[expansion]]
+trigger = "sig"
+replacement = "Regards"
+match_mode = "word-boundary"
 "#,
         )
         .unwrap();
@@ -2238,32 +2264,58 @@ replacement = "Incident {{field:hostname}}"
         adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
         adapter.set_content_type(0, 0);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut replacement = Vec::new();
-        while Instant::now() < deadline {
-            adapter.set_surrounding_text(
-                &client.text(),
-                client.cursor as u32,
-                client.cursor as u32,
-            );
-            replacement = adapter.drain_completed_commands_for_test();
-            if !replacement.is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        check(&mut adapter, &mut client);
         drop(adapter);
         let _ = std::fs::remove_file(&helper);
+    }
 
-        assert!(
-            replacement.iter().any(|action| matches!(
-                action,
-                IbusAction::CommitText(text) if text == "Incident node-a"
-            )),
-            "form completion was not delivered: {replacement:?}"
-        );
-        client.apply(&replacement);
-        assert_eq!(client.text(), "Incident node-a");
+    #[cfg(unix)]
+    #[test]
+    fn form_completes_after_the_original_ibus_context_regains_focus() {
+        with_completed_form(|adapter, client| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut replacement = Vec::new();
+            while Instant::now() < deadline {
+                adapter.set_surrounding_text(
+                    &client.text(),
+                    client.cursor as u32,
+                    client.cursor as u32,
+                );
+                replacement = adapter.drain_completed_commands_for_test();
+                if !replacement.is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                replacement.iter().any(|action| matches!(
+                    action,
+                    IbusAction::CommitText(text) if text == "Incident node-a"
+                )),
+                "form completion was not delivered: {replacement:?}"
+            );
+            client.apply(&replacement);
+            assert_eq!(client.text(), "Incident node-a");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_form_result_leaves_unknown_text_before_the_cursor() {
+        with_completed_form(|adapter, client| {
+            // The application replaced its text while the form was open.
+            client.text = "con".chars().collect();
+            client.cursor = 3;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while adapter.last_replacement_state() != Some(IbusReplacementState::Refused) {
+                assert!(Instant::now() < deadline, "the form result never arrived");
+                adapter.set_surrounding_text("con", 3, 3);
+                assert!(adapter.drain_completed_commands_for_test().is_empty());
+                thread::sleep(Duration::from_millis(10));
+            }
+            client.type_text(adapter, "sig ");
+            assert_eq!(client.text(), "consig ");
+        });
     }
 
     /// A minimal IBus client. Like ibus-gtk it reports surrounding text before
@@ -3022,6 +3074,31 @@ replacement = "世界 🌍"
         assert_eq!(client.text(), ":long");
         client.type_text(&mut adapter, " :ok");
         assert_eq!(client.text(), ":long fine");
+    }
+
+    /// A refused trigger stays in the document, so the next word-boundary
+    /// trigger typed straight after it is the end of a longer word.
+    #[test]
+    fn a_refused_replacement_is_not_a_word_boundary() {
+        const CONFIG: &str = "[settings]\nibus_commit_max_chars = 8\n\n\
+             [[expansion]]\ntrigger = 'zz'\nreplacement = 'much too long'\n\n\
+             [[expansion]]\ntrigger = 'long'\nreplacement = 'much too long'\n\
+             match_mode = 'word-boundary'\n\n\
+             [[expansion]]\ntrigger = 'sig'\nreplacement = 'Regards'\n\
+             match_mode = 'word-boundary'\n";
+        for (typed, expected) in [
+            ("zzsig ", "zzsig "),
+            ("zz sig ", "zz Regards "),
+            // The delimiter that completed the refused trigger is a boundary.
+            ("long sig ", "long Regards "),
+        ] {
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(Config::parse(CONFIG).unwrap()).unwrap(),
+            ));
+            let mut client = Client::default();
+            client.type_text(&mut adapter, typed);
+            assert_eq!(client.text(), expected);
+        }
     }
 
     #[test]
@@ -3922,6 +3999,32 @@ replacement = "Thanks for reaching out."
         client.type_text(&mut adapter, ";chat");
         assert_eq!(client.sent, "draft Thanks for reaching out.");
         assert!(client.preedit.is_empty());
+    }
+
+    #[test]
+    fn contextless_preedit_follows_backspace_over_enter() {
+        const CONFIG: &str = "[settings]\nibus_preedit_without_surrounding = true\n\
+             ibus_terminal_preedit = true\n\n\
+             [[expansion]]\ntrigger = \"sig\"\nreplacement = \"Regards\"\n\
+             match_mode = \"word-boundary\"\n";
+        let run = |adapter: &mut IbusEngineAdapter, backspace: bool| {
+            let mut client = Terminal::default();
+            client.type_text(adapter, "con");
+            client.key(adapter, xkeysym::key::Return, 0);
+            if backspace {
+                client.key(adapter, xkeysym::key::BackSpace, 0);
+            }
+            client.type_text(adapter, "sig ");
+            client.sent
+        };
+        // Backspace joins the lines again: the cursor is after "con".
+        let sent = run(&mut contextless_adapter(CONFIG), true);
+        assert_eq!(sent, "con\r\u{7f}sig ");
+        let sent = run(&mut contextless_adapter(CONFIG), false);
+        assert_eq!(sent, "con\rRegards ");
+        // A terminal ran the line, so Backspace cannot return to it.
+        let sent = run(&mut terminal_adapter(CONFIG, 0), true);
+        assert_eq!(sent, "con\r\u{7f}Regards ");
     }
 
     #[test]

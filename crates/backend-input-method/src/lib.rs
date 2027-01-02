@@ -1091,9 +1091,20 @@ fn surrounding_has_selection(surrounding: Option<&SurroundingText>) -> bool {
     surrounding.is_some_and(|text| text.cursor != text.anchor)
 }
 
-fn matcher_event_for_deletion(before: u32, after: u32, selected: bool) -> InputEvent {
+/// What the matcher sees for a Backspace sent as a deletion. Deleting a
+/// selection ends the trigger being typed. That must not be `EndOfInput`,
+/// which completes a trigger still waiting for its boundary, nor `Reset`,
+/// which marks a pass-through key; so composition is reported unchanged.
+fn matcher_event_for_deletion(
+    before: u32,
+    after: u32,
+    selected: bool,
+    composition_active: bool,
+) -> InputEvent {
     if selected || (before == 0 && after == 0) {
-        InputEvent::EndOfInput
+        InputEvent::CompositionChanged {
+            active: composition_active,
+        }
     } else {
         InputEvent::Backspace
     }

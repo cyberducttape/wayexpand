@@ -214,7 +214,10 @@ impl LibeiSession {
         self.checkpoint
             .check()
             .map_err(LibeiError::Interrupted)
-            .and_then(|()| self.sync_server_state())
+            // Left is a fixed keycode, like Backspace in `erase`: text
+            // committed through Fcitx5 must not lose its cursor position
+            // because the server does not report the active layout.
+            .and_then(|()| self.sync_server_events())
             .and_then(|()| self.send_left_arrows(count))
             .map_err(|error| InjectorError {
                 backend: BACKEND_NAME,

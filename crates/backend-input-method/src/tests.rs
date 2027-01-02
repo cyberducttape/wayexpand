@@ -1611,11 +1611,11 @@ fn empty_surrounding_text_does_not_emit_matcher_backspace() {
     assert_eq!(backspace_delete_lengths(Some(&empty)), None);
     assert!(!surrounding_has_selection(Some(&empty)));
     assert_eq!(
-        matcher_event_for_deletion(0, 0, false),
-        InputEvent::EndOfInput
+        matcher_event_for_deletion(0, 0, false, false),
+        InputEvent::CompositionChanged { active: false }
     );
     assert_eq!(
-        matcher_event_for_deletion(2, 0, false),
+        matcher_event_for_deletion(2, 0, false, false),
         InputEvent::Backspace
     );
 }
@@ -1953,6 +1953,27 @@ fn escape_key_produces_unsupported_action() {
         key_action_and_update(&mut state, 1, wl_keyboard::KeyState::Pressed),
         Some(KeyAction::Unsupported)
     ));
+}
+
+/// XKB gives these keys a control character, but the client acts on the key:
+/// typing that character instead would lose the action.
+#[test]
+fn keys_that_act_are_not_text_even_when_xkb_gives_them_a_character() {
+    for (name, key) in [("Delete", 111), ("Linefeed", 101)] {
+        for shift in [false, true] {
+            let mut state = default_state();
+            if shift {
+                key_action_and_update(&mut state, 42, wl_keyboard::KeyState::Pressed);
+            }
+            assert!(
+                matches!(
+                    key_action_and_update(&mut state, key, wl_keyboard::KeyState::Pressed),
+                    Some(KeyAction::Unsupported)
+                ),
+                "{name}, shift {shift}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2409,6 +2430,38 @@ fn releasing_alt_gr_does_not_cancel_the_dead_key_it_selected() {
 
     assert_eq!(field.text(), ";rêve");
     assert_eq!(field.matched, [";rêve"]);
+}
+
+/// Backspace on a selection deletes text; it types nothing, so it must not
+/// complete a trigger that was waiting for its boundary or a longer one.
+#[test]
+fn deleting_a_selection_never_completes_a_waiting_trigger() {
+    for extra in [
+        "match_mode = \"word-boundary\"\n",
+        "[[expansion]]\ntrigger = \"signal\"\nreplacement = \"x\"\n",
+    ] {
+        let mut field = ComposingField::new("us", "");
+        field.engine = wayexpand_core::ExpansionEngine::new(
+            wayexpand_core::Config::parse(&format!(
+                "[[expansion]]\ntrigger = \"sig\"\nreplacement = \"Regards\"\n{extra}"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        field.tap_all(&["s", "i", "g"]);
+        // The user drags over the text after the cursor and deletes it.
+        field.state.surrounding_text = Some(SurroundingText {
+            text: Zeroizing::new("sig rest".to_owned()),
+            cursor: 3,
+            anchor: 8,
+        });
+        field.tap("BackSpace");
+        assert_eq!(field.text(), "sig");
+        assert!(field.matched.is_empty(), "{extra}: {:?}", field.matched);
+        // The trigger has ended: a later boundary does not complete it.
+        field.tap("space");
+        assert!(field.matched.is_empty(), "{extra}: {:?}", field.matched);
+    }
 }
 
 #[test]
