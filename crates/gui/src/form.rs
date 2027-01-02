@@ -24,6 +24,9 @@ pub(crate) struct FormSpec {
     pub(crate) fields: Vec<FormField>,
     #[serde(default)]
     pub(crate) preview_template: Option<String>,
+    /// How the trigger was typed, when that applies to the inserted text.
+    #[serde(default)]
+    pub(crate) case_style: Option<wayexpand_core::CaseStyle>,
     #[serde(default)]
     pub(crate) context_notice: Option<String>,
 }
@@ -305,7 +308,10 @@ impl FormApp {
                             fields: Arc::new(values),
                             ..TemplateContext::default()
                         })
-                        .map(|(rendered, _)| rendered)
+                        .map(|(rendered, _)| match self.spec.case_style {
+                            Some(style) => style.apply(rendered.into()).into_string(),
+                            None => rendered,
+                        })
                         .unwrap_or_else(|_| {
                             "Complete valid fields to show the command preview.".into()
                         });

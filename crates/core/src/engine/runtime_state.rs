@@ -124,6 +124,8 @@ impl ExpansionEngine {
         self.set_clipboard_prefetch(previous.clipboard_prefetch());
         self.set_form_replacement_guarantee(previous.form_replacement_guarantee());
         self.set_terminal_apps_only(previous.terminal_apps_only());
+        // Output can be in flight across a reload.
+        self.settled_matches = previous.settled_matches.clone();
     }
 
     /// Restrict automatic expansion to `settings.terminal_apps`, for a

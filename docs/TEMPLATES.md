@@ -13,7 +13,7 @@ others must be enabled explicitly and can be disabled by organization policy.
 | --- | --- |
 | `{{date}}`, `{{time}}`, `{{datetime}}` | Current UTC date (`YYYY-MM-DD`), time (`HH:MM:SS`), or both (ISO 8601, ending in `Z`) |
 | `{{local_date}}`, `{{local_time}}`, `{{local_datetime}}` | The same in the system time zone; `local_datetime` ends with the UTC offset, for example `2026-10-11T09:30:00-06:00` |
-| `{{date+3d}}`, `{{time-90m}}`, `{{local_datetime+1w}}` | Any of the above with an offset in `m`, `h`, `d`, or `w` |
+| `{{date+3d}}`, `{{time-90m}}`, `{{local_datetime+1w}}` | Any of the above with an offset in `m`, `h`, `d`, or `w`. Days and weeks are calendar days at the same clock time, also across daylight saving changes; hours and minutes are elapsed time |
 | `{{datetime@America/Denver}}`, `{{time+1d@Asia/Tokyo}}` | `date`, `time` or `datetime` in a named time zone (below) |
 | `{{unix_timestamp}}` | Seconds since 1970-01-01 UTC |
 | `{{username}}`, `{{hostname}}` | The login name and the machine's host name |
@@ -46,12 +46,17 @@ trigger = ":ts"
 replacement = "{{local_datetime:%F %H:%M %:z}}"     # 2026-10-09 08:05 -06:00
 ```
 
+When clocks go back, a `d` or `w` offset can land on a clock time that is
+shown twice: it means the first of the two. When they go forward, it can land
+on one that is skipped: it moves on by the skipped time, so 02:30 becomes
+03:30. Use `{{local_datetime+24h}}` for exactly 24 hours from now.
+
 ### Time zones
 
 Add `@` and an IANA time zone name to `date`, `time` or `datetime`, after
 any offset and before any format. Daylight saving time is applied for the
-moment shown, so `{{time+182d@America/New_York}}` uses the offset of that
-day:
+moment shown, so `{{datetime+182d@America/New_York}}` shows the same clock
+time as now with the UTC offset of that day:
 
 ```toml
 [[expansion]]

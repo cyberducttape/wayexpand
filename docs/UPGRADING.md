@@ -4,7 +4,7 @@ This guide covers upgrading from one version of WayExpand to another, including 
 
 ## Quick Summary
 
-**Safe to upgrade:** Your snippets (configuration) are never touched. Configuration format is stable across 1.x releases.
+**Safe to upgrade:** Your snippets are kept, and the configuration format is stable across 1.x releases. An upgrade may add a stable ID to snippets that lack one.
 
 **How to upgrade:**
 
@@ -50,8 +50,8 @@ For a manually launched daemon, stop and relaunch it with the updated binary.
 ### GNOME: upgrades that change the Shell extension
 
 GNOME Shell on Wayland loads an updated extension only at the next login.
-After an upgrade that changed the bundled extension (the next release does,
-for input-source switch protocol 2), `wayexpand upgrade --check` reports
+After an upgrade that changed the bundled extension (1.3.8 does, for
+input-source switch protocol 2), `wayexpand upgrade --check` reports
 `GNOME Shell extension: GNOME Shell still runs the previous build` (JSON:
 `gnome_extension_runtime.state` = `logout_required`), and `wayexpand setup`
 stops with `WX-GNOME-SESSION-RESTART-001` and resumes after login. Expansion
@@ -210,13 +210,14 @@ Restore from backup:
 ```bash
 install -m 600 ~/wayexpand-backup-20260918.toml \
   ~/.config/wayexpand/expansions.toml
-systemctl --user restart wayexpand-input-method.service
+wayexpand service restart --yes
 ```
 
 ### Manual Backup
 
-The supported backup procedure is the command shown above. The GUI does not
-currently provide a File → Export action; do not rely on that menu path.
+`wayexpand backup [config] [destination]` writes a private copy and never
+overwrites an existing file. `wayexpand restore <backup> --check` reviews a
+restore before you apply it. The GUI's Backup / Restore panel does the same.
 
 ---
 
@@ -224,10 +225,11 @@ currently provide a File → Export action; do not rely on that menu path.
 
 ### Daemon won't start after upgrade
 
-Check the journal for errors:
+Find the active service, then check its journal for errors:
 
 ```bash
-journalctl --user -u wayexpand-input-method.service -n 20
+wayexpand service status
+journalctl --user -u <unit> -n 20
 ```
 
 **Common issues:**
@@ -248,10 +250,11 @@ journalctl --user -u wayexpand-input-method.service -n 20
 
 ### Expansions not working after upgrade
 
-1. Check daemon is running: `systemctl --user status wayexpand-input-method.service`
+1. Ask for the likely cause: `wayexpand why`
 2. Check capture readiness: `wayexpand doctor`
-3. Check configuration loaded: `wayexpand list ~/.config/wayexpand/expansions.toml`
-4. Check logs: `journalctl --user -u wayexpand-input-method.service -f`
+3. Check the configuration: `wayexpand list ~/.config/wayexpand/expansions.toml`
+4. Check the active service (`wayexpand service status`) and its log:
+   `journalctl --user -u <unit> -f`
 
 ### GUI shows old settings after upgrade
 
@@ -268,9 +271,10 @@ If an upgrade causes issues, downgrade to the previous version:
 ### From Source
 
 ```bash
-# Stop capture/injection before replacing the active binary.
+# Stop capture/injection before replacing the active binary. This example uses
+# the input-method service; `wayexpand service status` names yours.
 systemctl --user disable --now wayexpand-input-method.service
-git checkout v1.1.1
+git checkout 1.3.7   # the release to go back to
 ./scripts/install-user.sh
 wayexpand validate ~/.config/wayexpand/expansions.toml
 systemctl --user enable --now wayexpand-input-method.service
@@ -280,7 +284,8 @@ systemctl --user is-active wayexpand-input-method.service
 ### From PPA (only if a previous PPA version is installed and still available)
 
 ```bash
-sudo apt install wayexpand=1.1.1-1
+apt list -a wayexpand            # versions still available
+sudo apt install wayexpand=<VERSION>
 sudo apt-mark hold wayexpand  # Prevent auto-upgrade
 ```
 
@@ -294,14 +299,10 @@ To resume auto-updates: `sudo apt-mark unhold wayexpand`
 ### Future AUR publication
 
 ```bash
-# Check available versions
-# Once published, check available versions with:
-# yay -S wayexpand --show
-
-# Downgrade to specific version (requires git history)
+# Until an AUR package exists, build the older release from its tag
 cd /tmp && git clone https://github.com/cyberducttape/wayexpand.git
 cd wayexpand
-git checkout v1.1.1
+git checkout 1.3.7   # the release to go back to
 makepkg -si
 ```
 
@@ -382,7 +383,7 @@ systemctl --user is-active wayexpand-input-method.service
 
 - Check [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) for known issues
 - Run `wayexpand doctor` for diagnostic information
-- Check logs: `journalctl --user -u wayexpand-input-method.service`
+- Check the active service's log: `journalctl --user -u <unit>`
 - Open an issue on GitHub with your version and error logs
 
 ---

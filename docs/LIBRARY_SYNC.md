@@ -21,7 +21,7 @@ Sync always acts on that directory's repository. It removes the variables
 that would point git elsewhere (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
 and the rest of `git rev-parse --local-env-vars`), which git sets while it
 runs hooks. Your Git configuration still applies, including credential
-helpers, `core.sshCommand`, and hooks.
+helpers and `core.sshCommand`, but sync runs no Git hooks.
 
 When `wayexpand sync` is given a custom configuration path, that file's
 filename is tracked as the library's primary configuration instead of
@@ -44,9 +44,21 @@ Each sync:
 1. refuses to commit a library that does not validate;
 2. commits local changes;
 3. rebases onto the remote;
-4. validates the merged library, rolling back to your local version if the
-   merge would make it invalid (for example a duplicate trigger);
-5. pushes, and asks a running daemon to reload.
+4. validates the merged library and the history to be published in a private
+   copy, and leaves your library as it is if either is refused (for example
+   for a duplicate trigger);
+5. pushes exactly the commit it checked, without force, and asks a running
+   daemon to reload. Commits made meanwhile wait for the next sync.
+
+If the push fails after step 4, the remote's changes are already in your
+library; the error says so, and the next sync publishes yours.
+
+Sync reads from and publishes to `origin`, whose addresses it looks up once at
+the start. A separate push address (`remote.origin.pushurl` or a
+`pushInsteadOf` rule) works if the library's branch is the same at both, such as
+one repository over HTTPS and SSH; several push addresses are refused. In a
+shallow clone, run `git fetch --unshallow` if sync asks for it. Git 2.31 or
+newer is required.
 
 A synced library is static text by default: sync refuses a library that
 contains command snippets or hotkeys, so write access to the repository cannot

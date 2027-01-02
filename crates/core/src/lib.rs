@@ -111,6 +111,7 @@ pub use engine::{
     SensitiveText, TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
 };
+pub use engine::{CaseStyle, ReservationId};
 pub use espanso_hub::{
     convert_espanso_hub_package, espanso_hub_pack_id, find_espanso_hub_package, is_espanso_hub,
     is_valid_espanso_hub_name, list_espanso_hub, EspansoHubConversion, EspansoHubError,

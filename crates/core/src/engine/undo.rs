@@ -25,6 +25,7 @@ impl ExpansionEngine {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         })
     }
 

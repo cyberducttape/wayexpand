@@ -404,7 +404,7 @@ fn evdev_delayed_boundary_replacement_preserves_delimiters_in_text() {
 }
 
 #[test]
-fn process_event_applies_all_matches_in_order() {
+fn only_a_match_that_ends_the_event_is_replaced() {
     let config = Config::parse(
         r#"
             [[expansion]]
@@ -428,10 +428,19 @@ fn process_event_applies_all_matches_in_order() {
         "libei",
     )
     .unwrap();
-    assert_eq!(
-        injector.calls,
-        ["erase::a", "insert:alpha", "erase::b", "insert:beta"]
-    );
+    // The application already holds ":a:b": erasing ":a" from its end would
+    // take ":b" instead, so only the match at the end is replaced.
+    assert_eq!(injector.calls, ["erase::b", "insert:beta"]);
+    injector.calls.clear();
+    process_event(
+        &mut engine,
+        InputEvent::Text(":a!".into()),
+        Some(&mut injector),
+        &policy,
+        "libei",
+    )
+    .unwrap();
+    assert!(injector.calls.is_empty());
 }
 
 #[test]
@@ -488,6 +497,7 @@ fn evdev_delimiter_is_absorbed_only_by_the_final_result() {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         },
         ExpansionResult {
             snippet_id: String::new().into(),
@@ -499,6 +509,7 @@ fn evdev_delimiter_is_absorbed_only_by_the_final_result() {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         },
     ];
 
@@ -548,6 +559,7 @@ fn evdev_absorbed_delimiters_keep_the_cursor_marker_position() {
         command_backed: false,
         undoable: false,
         folded_suffix_chars: 0,
+        reservation: None,
     }];
 
     absorb_evdev_delimiter(&mut results, '.');
@@ -1227,6 +1239,7 @@ fn only_partial_failures_offer_trigger_recovery() {
         command_backed: false,
         undoable: false,
         folded_suffix_chars: 0,
+        reservation: None,
     };
     let source = || InjectorError {
         backend: "test",
@@ -1260,6 +1273,7 @@ fn applied_cursor_failure_is_committed_and_not_misclassified_as_a_retry() {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         },
         source: wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure {
             source: InjectorError {
@@ -1320,6 +1334,7 @@ fn folded_follow_up_result() -> ExpansionResult {
         command_backed: false,
         undoable: false,
         folded_suffix_chars: 0,
+        reservation: None,
     }
 }
 

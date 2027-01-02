@@ -10,33 +10,21 @@ This guide covers deploying, managing, and supporting WayExpand in team and ente
 
 ### Individual User (Self-Service)
 
-**Publication status audited 2026-11-07:** the latest GitHub release (`1.3.4`)
-has no downloadable assets. The Ubuntu PPA has current experimental daily
-`1.3.3` packages for Ubuntu 26.04 and 26.10 amd64; Ubuntu 24.04 and 22.04 PPA
-packages are stale at `0.2.0`. No Fedora Copr project is published. These daily
-packages are not desktop certification or managed-fleet releases. See
-[PACKAGING.md](PACKAGING.md) for the audited package matrix and installation
-instructions.
+Install a package where one fits: the `.deb`, `.rpm` or release archive from the
+[latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest),
+or the daily Ubuntu PPA. [PACKAGING.md](PACKAGING.md) has the audited status of
+each channel. None of them is certified for a desktop yet.
 
-For local evaluation, users can build from source with Rust 1.92+:
+To build from source instead (Rust 1.92+):
 
 ```bash
-# Arch packaging preview (not yet submitted to AUR)
-git clone https://github.com/cyberducttape/wayexpand.git
-cd wayexpand && makepkg -si
-
-# Other distributions: build/install from source
 git clone https://github.com/cyberducttape/wayexpand.git
 cd wayexpand
-./scripts/install-user.sh --enable --service=wayexpand-input-method.service
+./scripts/install-user.sh     # on Arch: makepkg -si
 ```
 
-**Packaging Status:**
-- 🧪 Ubuntu 26.04: experimental daily PPA package published for amd64; not compositor-certified
-- ⚠️ Ubuntu 24.04: PPA package is stale; package build/install coverage exists in CI, but no current published package
-- ⚠️ Fedora 45: RPM recipe and CI install coverage exist; no published RPM or Copr repository
-- 📦 Arch: PKGBUILD prepared (not yet official AUR submission)
-- 🔧 Others: local source builds are available with Rust 1.92+
+Then let each user run `wayexpand setup`, which picks the route for their
+desktop.
 
 **Admin overhead:** Minimal. Users manage their own configs.
 
@@ -46,13 +34,13 @@ cd wayexpand
 
 For teams with shared machines or controlled environments:
 
-**Approach 1: Package distribution** (once artifacts are published)
-- Verify actual release/PPA availability and successful certification before deployment.
-- **Ubuntu:** an experimental daily package is published for Resolute amd64; no compositor-certified release package is available.
-- **Debian/Fedora:** No release packages are currently published; build and validate an internal package if needed.
-- **Arch:** Packaging prepared but not yet submitted to AUR.
-- Users self-install from organizational repo
-- Admin manages package version, not individual instances
+**Approach 1: Package distribution**
+- Mirror a release `.deb` or `.rpm`, with its checksum, in your own repository.
+  No official APT or Copr repository for releases exists yet.
+- Pilot it on the desktops you support before a wide rollout; no package is
+  certified for a desktop.
+- Users install from the organizational repository
+- Admin manages the package version, not individual instances
 
 **Approach 2: Centralized binary distribution**
 - Build wayexpand once in CI
@@ -68,7 +56,7 @@ For teams with shared machines or controlled environments:
 
 ## Installation at Scale
 
-### Ansible Playbook Example (for a future internal package repository)
+### Ansible Playbook Example (with an internal package repository)
 
 ```yaml
 ---
@@ -95,6 +83,9 @@ For teams with shared machines or controlled environments:
         owner: "{{ ansible_user_id }}"
         mode: "0600"
 
+    # input-method-v2 desktops (Sway, Hyprland, niri, labwc, Wayfire, COSMIC).
+    # On KDE Plasma, GNOME and X11 setup uses IBus instead: have each user run
+    # `wayexpand setup` in their session.
     - name: Enable systemd user service
       ansible.builtin.systemd:
         name: wayexpand-input-method.service
@@ -227,17 +218,17 @@ category = "Security"
 ```toml
 [[expansion]]
 trigger = ".logrotate"
-replacement = """/var/log/wayexpand/*.log {
+replacement = """/var/log/myapp/*.log {
     daily
     missingok
     rotate 14
     compress
     delaycompress
     notifempty
-    create 0640 wayexpand wayexpand
+    create 0640 myapp myapp
     sharedscripts
 }"""
-description = "Logrotate configuration for daemon logs"
+description = "Logrotate configuration for an application's logs"
 tags = ["logging", "maintenance"]
 category = "System"
 ```
@@ -256,8 +247,8 @@ category = "System"
 ```toml
 [[expansion]]
 trigger = ".tail"
-replacement = "sudo tail -f /var/log/wayexpand/daemon.log"
-description = "Stream daemon log output (Ctrl+C to exit)"
+replacement = "journalctl --user -u wayexpand-input-method.service -f"
+description = "Stream the WayExpand service log (Ctrl+C to exit)"
 tags = ["logging", "monitoring"]
 category = "System"
 ```
@@ -278,7 +269,7 @@ category = "Maintenance"
 ```toml
 [[expansion]]
 trigger = ".db-backup"
-replacement = "sudo pg_dump -U postgres wayexpand_db | gzip > /backup/wayexpand_db_$(date +%Y%m%d_%H%M%S).sql.gz"
+replacement = "sudo pg_dump -U postgres my_database | gzip > /backup/my_database_$(date +%Y%m%d_%H%M%S).sql.gz"
 description = "Backup PostgreSQL database with timestamp"
 tags = ["database", "backup"]
 category = "Database"
@@ -374,7 +365,7 @@ category = "Containers"
 ```toml
 [[expansion]]
 trigger = ".docker-restart"
-replacement = "docker-compose -f /etc/wayexpand/docker-compose.yml down && docker-compose -f /etc/wayexpand/docker-compose.yml up -d"
+replacement = "docker compose -f /srv/myapp/compose.yaml down && docker compose -f /srv/myapp/compose.yaml up -d"
 description = "Restart Docker Compose services"
 tags = ["docker", "deployment"]
 category = "Containers"
@@ -418,8 +409,8 @@ category = "Development"
 ```toml
 [[expansion]]
 trigger = ".usergroup"
-replacement = "sudo usermod -aG wayexpand $USER && echo 'Added $USER to wayexpand group. Log out and back in for changes to take effect.'"
-description = "Add current user to wayexpand group"
+replacement = "sudo usermod -aG docker $USER && echo 'Added to the docker group. Log out and back in for the change to take effect.'"
+description = "Add the current user to a group (docker here, which grants root-equivalent access)"
 tags = ["users", "permissions"]
 category = "Security"
 ```
@@ -450,8 +441,8 @@ category = "System"
 ```toml
 [[expansion]]
 trigger = ".netstat"
-replacement = "sudo ss -tlnp | grep wayexpand"
-description = "Show listening sockets for WayExpand daemon"
+replacement = "sudo ss -tlnp"
+description = "Show listening TCP sockets and their processes"
 tags = ["network", "diagnostics"]
 category = "Network"
 ```
@@ -541,10 +532,9 @@ echo "=== WayExpand Health Check ==="
 # Version
 echo "Version: $(wayexpand --version)"
 
-# Daemon status
-systemctl --user is-active wayexpand-input-method.service && \
-  echo "✓ Service: running" || \
-  echo "✗ Service: NOT running"
+# Services and readiness (exit code 0 means operationally ready)
+wayexpand service status || true
+wayexpand health || echo "✗ Not ready (exit code $?)"
 
 # Configuration validation
 wayexpand validate ~/.config/wayexpand/expansions.toml && \
@@ -571,14 +561,15 @@ ansible all -m script -a wayexpand-health-check.sh
 
 **Daemon not starting:**
 ```bash
-journalctl --user -u wayexpand-input-method.service -n 50
-wayexpand doctor
+wayexpand why
+wayexpand service status      # names the active unit
+journalctl --user -u <unit> -n 50
 ```
 
 **Service stuck reconnecting:**
 - Compositor restarted or crashed
 - Wayland protocol issue
-- `systemctl --user restart wayexpand-input-method.service`
+- `wayexpand service restart --yes`
 
 **Configuration won't reload:**
 ```bash
@@ -662,15 +653,17 @@ journalctl --user -u wayexpand-input-method.service -o json \
 
 Alert on:
 - `state=error` (configuration error, won't recover without admin action)
-- Repeated restarts (check `/var/log/apt/`, recent changes)
+- Repeated restarts (check recent package and configuration changes)
 - `config_state=error` (malformed config)
 
 ### Capacity Planning
 
 Per-machine resources:
-- **Memory:** ~50 MB baseline + 1–5 MB per 1,000 snippets
-- **Disk:** ~100 KB per 100 snippets in config file
-- **CPU:** Negligible (<0.1% idle, <1% during typing)
+- **Memory:** the 10,000-snippet benchmark process peaked at about 122 MiB;
+  `wayexpand status --json` reports the running daemon's own use
+  (`memory_rss_kib`). See [BENCHMARKS.md](BENCHMARKS.md).
+- **Disk:** the size of your configuration files
+- **CPU:** matching takes about 3 µs per key event at 10,000 snippets
 - **Network:** None (all local)
 
 No central server required.
@@ -680,9 +673,9 @@ No central server required.
 | Purpose | Path | Owner | Mode |
 |---------|------|-------|------|
 | Config | `~/.config/wayexpand/expansions.toml` | User | 0600 |
-| State | `$XDG_RUNTIME_DIR/wayexpand.sock` | User | 0600 |
-| Systemd unit | `~/.config/systemd/user/wayexpand-*.service` | User | 0644 |
-| Example config | `/etc/wayexpand/expansions.toml.example` | Root | 0644 |
+| Control socket | `$XDG_RUNTIME_DIR/wayexpand.sock` | User | 0600 |
+| Systemd unit | `/usr/lib/systemd/user/wayexpand-*.service` (distribution packages) or `~/.config/systemd/user/wayexpand-*.service` (user installer) | Package/user | 0644 |
+| Example config (distribution packages) | `/etc/wayexpand/expansions.toml.example` | Root | 0644 |
 | Man page | `/usr/share/man/man1/wayexpand.1` (distribution packages) or `~/.local/share/man/man1/wayexpand.1` (user installer) | Package/user | 0644 |
 
 ## Production Considerations
@@ -723,5 +716,4 @@ audit system for compliance or credential-release workflows.
 
 ---
 
-**Last updated:** 2026-10-30
 **Scope:** WayExpand 1.x; snippets are examples and must be reviewed for the target environment before use

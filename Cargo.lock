@@ -4773,6 +4773,7 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
+ "unicode-segmentation",
  "wayexpand-backend-cosmic-window",
  "wayexpand-backend-gnome-window",
  "wayexpand-backend-ibus",

@@ -1,5 +1,9 @@
 # Production Readiness Progress
 
+> **Historical record, last updated 2026-10-31.** Current open work is in
+> [docs/ROADMAP.md](docs/ROADMAP.md) and current release evidence in
+> [docs/CERTIFICATION_MATRIX.md](docs/CERTIFICATION_MATRIX.md).
+
 Updated: 2026-10-31 (America/Denver; latest evidence collected through 2026-10-31 UTC)
 
 ## Post-hardening audit and repairs: 2026-10-31
