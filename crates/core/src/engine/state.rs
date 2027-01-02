@@ -2,6 +2,7 @@
 
 use crate::{ClipboardContentClass, CommandConfig, KeyChord};
 use std::{fmt, ops::Deref, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Owned transient text that is overwritten when its last owner is dropped.
@@ -324,6 +325,83 @@ pub(super) struct NormalizedWindowContext {
     pub(super) instance_id: Option<String>,
 }
 
+/// Identifies one deferred match, so that its outcome can only ever settle
+/// that match. Never reused within a process, also not by another engine: a
+/// result from before a reload means nothing to the new engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReservationId(u64);
+
+impl ReservationId {
+    pub(super) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The deferred matches whose outcome is known, so that a second report about
+/// one changes nothing. Later input can release a match's reservation before
+/// its first outcome arrives, so a missing reservation alone does not say that.
+///
+/// Bounded: once an ID is dropped, it and every older one count as settled.
+/// Ignoring a very late report costs a statistic; acting on a repeated one
+/// could erase the user's text.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SettledMatches {
+    recent: std::collections::VecDeque<ReservationId>,
+    all_up_to: Option<ReservationId>,
+}
+
+impl SettledMatches {
+    const REMEMBERED: usize = 256;
+
+    /// Record an outcome for `id`; false if it already had one.
+    pub(super) fn settle(&mut self, id: ReservationId) -> bool {
+        if self.all_up_to.is_some_and(|last| id <= last) || self.recent.contains(&id) {
+            return false;
+        }
+        if self.recent.len() == Self::REMEMBERED {
+            self.all_up_to = self.all_up_to.max(self.recent.pop_front());
+        }
+        self.recent.push_back(id);
+        true
+    }
+}
+
+/// How many steps left the cursor goes from the end of `insert` and the
+/// reinserted delimiter to where `cursor_offset` (grapheme clusters from the
+/// end of `insert`) points. The delimiter is not simply one more step: it can
+/// join the cluster before it.
+pub(super) fn cursor_steps(
+    insert: &str,
+    reinsert_after: Option<char>,
+    cursor_offset: Option<usize>,
+) -> Option<usize> {
+    let position = cluster_position(insert, cursor_offset?);
+    Some(match reinsert_after {
+        None => clusters_from(insert, position),
+        Some(character) => {
+            let mut text = SensitiveText::from(insert.to_owned());
+            text.push(character);
+            clusters_from(&text, position)
+        }
+    })
+}
+
+/// Byte position `offset` grapheme clusters before the end of `text`.
+fn cluster_position(text: &str, offset: usize) -> usize {
+    let after: usize = text.graphemes(true).rev().take(offset).map(str::len).sum();
+    text.len() - after
+}
+
+/// How many grapheme clusters of `text` begin at or after byte `position`:
+/// the cursor steps from the end of the text back to there.
+fn clusters_from(text: &str, position: usize) -> usize {
+    text.grapheme_indices(true)
+        .rev()
+        .take_while(|(start, _)| *start >= position)
+        .count()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpansionResult {
     pub snippet_id: Arc<str>,
@@ -336,9 +414,10 @@ pub struct ExpansionResult {
     pub undoable: bool,
     /// Characters a host appended to `matched_text` and `insert` after the
     /// engine produced this result (see [`ExpansionResult::fold_typed_suffix`]).
-    /// Lets the engine find this result's deferred reservation without
-    /// depending on the edited display text.
     pub folded_suffix_chars: usize,
+    /// The deferred match this settles; `None` for immediate matches,
+    /// inserts and undo.
+    pub reservation: Option<ReservationId>,
 }
 
 impl ExpansionResult {
@@ -357,22 +436,46 @@ impl ExpansionResult {
         &insert[..end]
     }
 
+    /// Put the finished output in, keeping the placeholder's clipboard class.
+    pub(super) fn set_output(&mut self, mut output: SensitiveText) {
+        output.set_clipboard_content_class(self.insert.clipboard_content_class());
+        self.insert = output;
+    }
+
+    /// Whether applying this leaves the caret before the end of what it typed.
+    pub(super) fn moves_caret(&self) -> bool {
+        self.cursor_steps().is_some_and(|steps| steps > 0)
+    }
+
+    /// Byte position in `insert` that `cursor_offset` names.
+    fn cursor_position(&self) -> Option<usize> {
+        self.cursor_offset
+            .map(|offset| cluster_position(&self.insert, offset))
+    }
+
+    /// How many steps left the cursor goes once `insert` and the reinserted
+    /// delimiter are typed, in grapheme clusters.
+    pub fn cursor_steps(&self) -> Option<usize> {
+        cursor_steps(&self.insert, self.reinsert_after, self.cursor_offset)
+    }
+
     /// Fold a character the user already typed into the target after the
     /// trigger into this transaction: it is erased with the trigger and typed
     /// again after the replacement. A requested cursor position stays at the
     /// same place inside the replacement.
     pub fn fold_typed_suffix(&mut self, character: char) {
+        let position = self.cursor_position();
         self.matched_text.push(character);
         self.insert.push(character);
         self.folded_suffix_chars += 1;
-        if let Some(offset) = self.cursor_offset.as_mut() {
-            *offset += 1;
-        }
+        // Not simply one more: a combining mark joins the cluster before it.
+        self.cursor_offset = position.map(|position| clusters_from(&self.insert, position));
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingExpansionResult {
+    pub(super) reservation: ReservationId,
     pub(super) snippet_id: Arc<str>,
     pub trigger: Arc<str>,
     pub matched_text: SensitiveText,
@@ -395,6 +498,19 @@ pub struct PendingExpansionResult {
 }
 
 impl PendingExpansionResult {
+    /// The match this result settles; see
+    /// [`ExpansionEngine::restore_deferred_match`](super::ExpansionEngine::restore_deferred_match).
+    pub fn reservation(&self) -> ReservationId {
+        self.reservation
+    }
+
+    /// Whether more text followed this match within the same event. A host
+    /// whose application already has the whole event must not replace it:
+    /// the match is no longer what precedes the caret.
+    pub fn is_superseded(&self) -> bool {
+        !self.undoable
+    }
+
     /// Whether this result opens a snippet form, whose values arrive after
     /// the key that completed the trigger.
     pub fn opens_form(&self) -> bool {

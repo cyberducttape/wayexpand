@@ -4,6 +4,52 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix: several ways an expansion could erase or misplace nearby text:
+  - When the character that completed one trigger was a trigger itself
+    (`brb` followed by `~`), both were replaced on the same key. If the
+    first moved the cursor with `{{cursor}}`, ran a command or went through
+    IBus, the second landed in the wrong place. One key now gives one
+    replacement; the second trigger expands on the next key, and stays as
+    typed after a replacement that moved the cursor.
+  - After a word-boundary snippet with `{{cursor}}`, the delimiter typed
+    after the trigger still counted as the text before the cursor, so
+    typing on could complete a trigger that was not there.
+  - When an expansion was refused or its command did not finish, the trigger
+    was put back after its delimiter. The next delimiter could then match it
+    again and erase one character too few, and another word-boundary trigger
+    typed right after it did not expand.
+  - Inserting a snippet with the picker or `wayexpand insert` in the middle
+    of a typed trigger did not break the trigger, so finishing it erased the
+    end of the inserted text.
+  - Keys typed while a replacement waited for the trigger key's release were
+    not remembered as the text before the cursor, so the next trigger could
+    match without them and erase the wrong characters.
+  - When one key typed several characters (a Compose sequence), a trigger in
+    the middle of them was replaced although it no longer ended the text.
+    Only a trigger at the end is replaced now.
+  - A command that finished after its trigger had been typed again settled
+    the new trigger instead of its own.
+  - If the success of one replacement was reported twice, the second report
+    could clear a newer, partly typed trigger, replace the newer undo record
+    and count the use again. Each match is now settled once.
+- Fix: `max_replacement_size` and the administrator's limit now apply to the
+  text that is inserted. With `propagate_case`, upper-casing can lengthen
+  some letters, and such text could exceed the limit.
+- Fix: with `propagate_case`, `{{cursor}}` ended up one place off when
+  upper-casing changed the length of the text (`ß` becomes `SS`), and
+  snippets that open a form ignored the setting. The form's preview now
+  shows the casing that is inserted.
+- Fix: `d` and `w` offsets in local and named time zones (`{{local_date+1d}}`,
+  `{{date+90d@Europe/Berlin}}`) were 24-hour steps, so around midnight a
+  date across a daylight saving change could be one day off. They are now
+  calendar days at the same clock time; `h` and `m` stay elapsed time. A
+  clock time that is shown twice as clocks go back means the first, and one
+  that is skipped as they go forward moves on by what was skipped.
+- Fix: a snippet ending in `{{cursor}}` was refused on routes that cannot move
+  the cursor even if the character typed after the trigger joined the one
+  before the cursor, so that no move was needed.
+- Fix: the GUI's matcher preview placed the cursor inside emoji made of
+  several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile
   recover`, or another library owned the profiles directory, the GUI still
   offered Switch, Create and the app assignments, which then failed, and
@@ -41,6 +87,12 @@ All notable changes to WayExpand are documented here.
 - Fix: `wayexpand backup`, `restore` and `import --add` failed with "Too many
   levels of symbolic links" when `expansions.toml` is a symlink, as dotfile
   managers make it. They now copy the file it points to.
+- Fix: a profile, library or snippet layer whose permissions were repaired
+  (`chmod 600`) right after they were broken could stay refused until its next
+  edit, on systems whose filesystem clock is coarse. The change was noticed
+  only through the file's change time, which the two steps then share. The
+  mode and owner are now compared too. The test for this also failed on
+  Launchpad's builders, which stopped the daily Ubuntu packages.
 - Fix: an AutoKey phrase that presses keys (`user<tab>pass<enter>`) was
   reported as imported but typed those names as text. Such phrases are now
   left out with the reason. Phrases AutoKey pastes keep such text. The import
@@ -1013,6 +1065,10 @@ All notable changes to WayExpand are documented here.
   boundary character, at most 4,097), and a configuration reload applies
   the new size at once, without waiting for the application to report its
   text again. Each input context also reserves half the memory it did.
+- Fix: pasting a long text into the terminal interface (`wayexpand-ui`)
+  could freeze it: the time grew with the square of the length. Text that
+  would exceed 1 MiB, the most a replacement may hold, is now refused as a
+  whole with a message.
 - Regex triggers no longer match in IBus terminal-preedit fields
   (`ibus_terminal_preedit`). They were meant to be refused there, but the
   check relied on the held text confirming the match, which a
@@ -1026,6 +1082,29 @@ All notable changes to WayExpand are documented here.
   Backspace after Enter could bring the earlier text back into a trigger.
   Triggers typed right after the key, word-boundary ones included, still
   expand.
+- Security: `wayexpand sync` pushes exactly the commit it checked. It pushed
+  the branch by name and compared with `FETCH_HEAD`, so a commit made, or
+  another Git command run, during a sync could publish history the check had
+  not seen; `git replace` could hide such history too. It also no longer
+  pushes tags when `push.followTags` is set, checks the committed library
+  before the first push, and refuses a library that is not on a branch.
+- Security: `wayexpand sync` fixes the addresses of `origin` at its start and
+  checks history against the repository it publishes to. With a separate
+  `pushurl` or a `pushInsteadOf` rule it compared with the repository it reads
+  from, so history that one already had went out unchecked. It now refuses
+  when the library's branch differs between the two, when `origin` has several
+  push addresses, and when a shallow clone or the remote's branch moving back
+  leaves part of the history unseen; grafts no longer hide any.
+- Fix: `wayexpand sync` could move the wrong branch if another program checked
+  one out just as pulled changes were applied. Git now holds the library's
+  branch while its files change, so such a checkout or commit is either
+  noticed or refused. Everything that can refuse a sync is checked before the
+  library changes.
+- `wayexpand sync` no longer reports failure when the push succeeded but the
+  branch's upstream could not be saved; `--json` has `upstream_recorded`. When
+  the push fails after a pull, the error says that the pull took effect.
+- Fix: `wayexpand sync` failed if the remote lacked the library's branch but
+  had one whose name ended the same way, such as `team/main`.
 - A word-boundary trigger after an apostrophe no longer expands when the
   character before the apostrophe was evicted from the rolling buffer: with
   a small `max_buffer_chars`, `foo'bar` could expand `bar` because only

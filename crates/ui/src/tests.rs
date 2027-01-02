@@ -584,3 +584,73 @@ fn the_line_break_an_editor_adds_is_not_saved() {
     assert_eq!(edit("old", "new\n\n"), "new\n");
     assert_eq!(edit("old\n", "new\n"), "new\n");
 }
+
+/// Each pasted character used to search the text for the caret again: a
+/// paste this size would have taken hours.
+#[test]
+fn a_large_paste_goes_in_at_once_and_an_oversized_one_not_at_all() {
+    let (mut app, path) = test_app();
+    update(&mut app, key(KeyCode::Char('e'))).unwrap();
+    app.input = "aéb".into();
+    app.cursor = 2;
+    let half = "é".repeat(MAX_INPUT_BYTES / 4);
+    app.paste(&format!("{half}\u{1b}"));
+    assert_eq!(app.input, format!("aé{half}b"));
+    assert_eq!(app.cursor, 2 + MAX_INPUT_BYTES / 4);
+
+    // Exactly full, then one byte more.
+    app.paste(&"x".repeat(MAX_INPUT_BYTES - app.input.len()));
+    assert_eq!(app.input.len(), MAX_INPUT_BYTES);
+    let (input, cursor) = (app.input.clone(), app.cursor);
+    app.paste("x");
+    assert!(app.input == input && app.cursor == cursor);
+    assert!(app.message.contains("1 MiB"));
+    update(&mut app, key(KeyCode::Esc)).unwrap();
+
+    update(&mut app, key(KeyCode::Char('/'))).unwrap();
+    app.paste(&"x".repeat(MAX_INPUT_BYTES + 1));
+    assert_eq!(app.query, "");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_paste_is_measured_after_control_characters_are_dropped() {
+    for (pasted, multiline, text) in [
+        ("plain", true, "plain"),
+        ("a\r\nb\rc\nd", true, "a\nb\nc\nd"),
+        ("a\r\nb\rc\nd", false, "a b c d"),
+        ("\r\r\n\n", true, "\n\n\n"),
+        ("a\tb", false, "a\tb"),
+        ("\u{1b}[31mé\u{7}\u{9b}\u{0}👨‍👩‍👧", false, "[31mé👨‍👩‍👧"),
+        ("", true, ""),
+    ] {
+        let fits = pasted_text(pasted, multiline, text.len());
+        assert_eq!(fits.as_deref(), Some(text), "{pasted:?}");
+        if !text.is_empty() {
+            assert_eq!(pasted_text(pasted, multiline, text.len() - 1), None);
+        }
+    }
+    // Mostly control characters: what is left decides, not what was sent.
+    let noise = "\u{1b}".repeat(MAX_INPUT_BYTES + 1);
+    assert_eq!(pasted_text(&noise, true, 0).as_deref(), Some(""));
+    assert_eq!(
+        pasted_text(&format!("{noise}é"), true, 2).as_deref(),
+        Some("é")
+    );
+    assert_eq!(pasted_text(&format!("{noise}é"), true, 1), None);
+}
+
+#[test]
+fn a_paste_without_an_input_changes_nothing() {
+    let (mut app, path) = test_app();
+    for text in ["dd", &"x".repeat(MAX_INPUT_BYTES + 1)] {
+        app.paste(text);
+        assert!(
+            app.message.contains("press n or e first"),
+            "{}",
+            app.message
+        );
+        assert!(app.input.is_empty() && app.query.is_empty());
+    }
+    fs::remove_file(path).unwrap();
+}

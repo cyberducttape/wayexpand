@@ -200,6 +200,9 @@ trait MatchProcessor {
         terminator: Option<char>,
     ) -> Option<Self::Output>;
     fn output_bytes(output: &Self::Output) -> usize;
+    /// Whether the output is final and leaves the caret inside what it
+    /// typed. Deferred output is judged when its host commits it.
+    fn moves_caret(output: &Self::Output) -> bool;
     fn invalidate_outputs(engine: &mut ExpansionEngine, outputs: &mut [Self::Output]);
     fn finish_end_of_input(engine: &ExpansionEngine, output: Self::Output) -> Self::Output;
 }
@@ -225,6 +228,10 @@ impl MatchProcessor for ImmediateProcessor {
 
     fn output_bytes(output: &Self::Output) -> usize {
         output.trigger.len().saturating_add(output.insert.len())
+    }
+
+    fn moves_caret(output: &Self::Output) -> bool {
+        output.moves_caret()
     }
 
     fn invalidate_outputs(engine: &mut ExpansionEngine, _: &mut [Self::Output]) {
@@ -261,6 +268,10 @@ impl MatchProcessor for DeferredProcessor {
             .trigger
             .len()
             .saturating_add(output.template_text.len())
+    }
+
+    fn moves_caret(_: &Self::Output) -> bool {
+        false
     }
 
     fn invalidate_outputs(_: &mut ExpansionEngine, outputs: &mut [Self::Output]) {
@@ -920,8 +931,15 @@ impl ExpansionEngine {
                 self.clear_buffer();
                 continue;
             }
+            let mut completed = false;
+            let mut caret_moved = false;
             if let Some((config_index, length)) = self.match_completed_by(character) {
-                if let Some(output) = P::take(self, config_index, length, Some(character)) {
+                let taken = P::take(self, config_index, length, Some(character));
+                // Taking a match empties the buffer, also when its output
+                // comes later (a queued command).
+                completed = self.buffer.is_empty();
+                if let Some(output) = taken {
+                    caret_moved = P::moves_caret(&output);
                     let bytes = P::output_bytes(&output);
                     if results.len() >= MAX_RESULTS_PER_EVENT
                         || result_bytes.saturating_add(bytes) > MAX_RESULT_BYTES_PER_EVENT
@@ -937,7 +955,20 @@ impl ExpansionEngine {
                 self.discard_after_result_limit();
                 break;
             }
+            if caret_moved {
+                // The character now follows the caret instead.
+                continue;
+            }
             self.push_buffered(character);
+            if completed {
+                // One key, one replacement. This character may be a trigger
+                // itself, but a second replacement would erase at a caret
+                // the first may have moved, or before a command's output
+                // arrived. It stays in the buffer, so the next key can
+                // still complete it.
+                self.maybe_prefetch_clipboard();
+                continue;
+            }
             match self.settled_match() {
                 SettledMatch::Continue => self.maybe_prefetch_clipboard(),
                 SettledMatch::Stale => {
@@ -952,6 +983,7 @@ impl ExpansionEngine {
                     // The replacement has rendered; captured text must not
                     // outlive it.
                     self.regex_captures = Default::default();
+                    let refused = taken.is_none();
                     if let Some(output) = taken {
                         let bytes = P::output_bytes(&output);
                         if result_bytes.saturating_add(bytes) > MAX_RESULT_BYTES_PER_EVENT {
@@ -963,7 +995,11 @@ impl ExpansionEngine {
                     }
                     // Do not allow a replacement to combine with following
                     // input and accidentally trigger again.
-                    self.consume_matched_text();
+                    // Taking it did so already; clearing again would count
+                    // as a change of context.
+                    if refused {
+                        self.consume_matched_text();
+                    }
                 }
             }
         }

@@ -15,7 +15,7 @@ The important limits are:
 | Expansions | — | 10,000 | Prevents unbounded config/matcher growth |
 | Replacement text | — | 1 MiB | Bounds injection and command output handling |
 | Config file | — | 16 MiB | Prevents oversized reloads |
-| Fleet source file | — | 16 MiB per source; 16 MiB aggregate pack ceiling | Bounds integrity scans and fleet parsing |
+| Fleet sources | — | 16 MiB per source; 64 MiB for all sources together | Bounds integrity scans and fleet parsing |
 
 The matcher limit is measured in characters, not kilobytes. A 128-character
 default is usually enough for short triggers; it is not a 1 KB replacement

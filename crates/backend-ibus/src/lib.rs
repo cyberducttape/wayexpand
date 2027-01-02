@@ -799,7 +799,7 @@ impl IbusEngineAdapter {
         let mut emitted = 0;
         for result in self.engine.drain_completed_commands() {
             if !self.enabled || self.capability_block.is_some() || !self.output_admitted(&result) {
-                self.engine.restore_deferred_match(&result.matched_text);
+                self.engine.restore_deferred_result(&result);
                 continue;
             }
             let violation = self.policy.expansion_policy_violation(
@@ -808,7 +808,7 @@ impl IbusEngineAdapter {
                 IBUS_BACKEND_NAME,
             );
             if policy::blocks(&self.policy, violation, "completed expansion") {
-                self.engine.restore_deferred_match(&result.matched_text);
+                self.engine.restore_deferred_result(&result);
                 continue;
             }
             // The key that queued the command was committed at queue time,
@@ -818,7 +818,7 @@ impl IbusEngineAdapter {
                 self.last_replacement_state = Some(IbusReplacementState::Refused);
                 self.note_surrounding_refusal();
                 warn!("IBus surrounding text no longer matches the trigger; replacement discarded");
-                self.engine.restore_deferred_match(&result.matched_text);
+                self.engine.restore_deferred_result(&result);
                 self.reset();
                 continue;
             }
@@ -1548,7 +1548,7 @@ impl IbusEngineAdapter {
                     telemetry.refusal(field, IbusRefusal::PreeditUnsupported)
                 });
                 self.engine
-                    .restore_deferred_match(&pending_result.matched_text);
+                    .restore_deferred_match(pending_result.reservation());
                 policy_blocked = true;
                 continue;
             }
@@ -1563,7 +1563,7 @@ impl IbusEngineAdapter {
                     telemetry.refusal(field, IbusRefusal::PreeditUnsupported)
                 });
                 self.engine
-                    .restore_deferred_match(&pending_result.matched_text);
+                    .restore_deferred_match(pending_result.reservation());
                 policy_blocked = true;
                 continue;
             }
@@ -1577,7 +1577,7 @@ impl IbusEngineAdapter {
                     )
                 {
                     self.engine
-                        .restore_deferred_match(&pending_result.matched_text);
+                        .restore_deferred_match(pending_result.reservation());
                     policy_blocked = true;
                     continue;
                 }
@@ -1592,7 +1592,7 @@ impl IbusEngineAdapter {
             if policy::blocks(&self.policy, violation, "expansion (pre-execution)") {
                 self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
                 self.engine
-                    .restore_deferred_match(&pending_result.matched_text);
+                    .restore_deferred_match(pending_result.reservation());
                 policy_blocked = true;
                 continue;
             }
@@ -1635,7 +1635,7 @@ impl IbusEngineAdapter {
                         // own Policy refusal here, so the user is never told
                         // to weaken a safeguard that would not help.
                         if !self.output_admitted(&result) {
-                            self.engine.restore_deferred_match(&result.matched_text);
+                            self.engine.restore_deferred_result(&result);
                             policy_blocked = true;
                             continue;
                         }
@@ -1646,7 +1646,7 @@ impl IbusEngineAdapter {
                         warn!(
                             "IBus replacement has line breaks or tabs and terminal_paste_allow_multiline_typing is off; replacement refused"
                         );
-                        self.engine.restore_deferred_match(&result.matched_text);
+                        self.engine.restore_deferred_result(&result);
                         policy_blocked = true;
                         continue;
                     }
@@ -1656,12 +1656,12 @@ impl IbusEngineAdapter {
                         warn!(
                             "IBus surrounding text does not confirm the trigger; replacement refused"
                         );
-                        self.engine.restore_deferred_match(&result.matched_text);
+                        self.engine.restore_deferred_result(&result);
                         policy_blocked = true;
                         continue;
                     }
                     if !self.output_admitted(&result) {
-                        self.engine.restore_deferred_match(&result.matched_text);
+                        self.engine.restore_deferred_result(&result);
                         policy_blocked = true;
                         continue;
                     }
@@ -2616,6 +2616,41 @@ replacement = "sigtext"
         focused(
             IbusEngineAdapter::with_policy(ExpansionEngine::new(config).unwrap(), policy).unwrap(),
         )
+    }
+
+    /// The character that completes a word-boundary trigger can be a trigger
+    /// itself; each key still types one replacement.
+    #[test]
+    fn a_boundary_character_that_is_a_trigger_does_not_type_past_itself() {
+        let config = Config::parse(
+            "[[expansion]]\ntrigger = 'brb'\nreplacement = 'back'\n\
+             match_mode = 'word-boundary'\n\
+             [[expansion]]\ntrigger = '~'\nreplacement = 'approx'\n",
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut document = String::new();
+        for character in "brb~ ".chars() {
+            let result = adapter.process_key_event(character as u32, 0, 0);
+            adapter.output_succeeded();
+            for action in &result.actions {
+                match action {
+                    IbusAction::DeleteSurroundingText { nchars } => {
+                        for _ in 0..*nchars {
+                            document.pop();
+                        }
+                    }
+                    IbusAction::CommitText(text) => document.push_str(text),
+                    IbusAction::UpdatePreedit(_) => unreachable!(),
+                }
+            }
+            if !result.handled {
+                document.push(character);
+            }
+        }
+        assert_eq!(document, "backapprox ");
     }
 
     #[test]

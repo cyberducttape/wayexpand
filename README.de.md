@@ -25,7 +25,7 @@ produktiven Einsatz `wayexpand doctor` und die
   prüft sie nicht; dafür gibt es `wayexpand doctor`.
 - **Schnelleinfügen.** Strg+Alt+Leertaste öffnet den Schnellwähler
   (eingerichtet vom Einrichtungsassistenten oder mit `wayexpand shortcut set`
-  unter KDE Plasma und GNOME): ein paar Buchstaben tippen, Enter drücken.
+  unter KDE Plasma, GNOME, Sway, Hyprland und niri): ein paar Buchstaben tippen, Enter drücken.
   Direkt in die vorherige App getippt wird nur auf einem Eingabeweg, der atomar
   ersetzt und genau dieses Fenster erkennt; keiner der heutigen Standardwege
   vereint beides. Meist kopiert Enter das Snippet daher zum Einfügen, auch bei
@@ -79,8 +79,8 @@ zeigt fehlende Schritte an und bittet Sie, eine harmlose Ersetzung in einer
 echten Anwendung zu bestätigen. Ohne bestätigte automatische Ersetzung kann
 der Schnellwähler Snippets zum manuellen Einfügen kopieren.
 
-Unter Ubuntu 26.04 (Resolute) gibt es außerdem ein experimentelles tägliches
-Paket im [WayExpand-PPA](https://launchpad.net/~cyberducttape/+archive/ubuntu/ppa):
+Unter Ubuntu 26.04 (Resolute) und 26.10 (Stonking) gibt es außerdem ein
+experimentelles tägliches Paket im [WayExpand-PPA](https://launchpad.net/~cyberducttape/+archive/ubuntu/ppa):
 
 ```bash
 sudo add-apt-repository ppa:cyberducttape/ppa
@@ -88,8 +88,9 @@ sudo apt update
 sudo apt install wayexpand
 ```
 
-Es ist nicht für einen Compositor zertifiziert; den aktuellen Paketstand
-zeigt die PPA-Seite.
+Es ist nicht für einen Compositor zertifiziert und kann hinter dem aktuellen
+Stand zurückliegen, wenn neue Builds fehlschlagen. Den geprüften Paketstand
+nennt die [Packaging-Seite](docs/PACKAGING.md).
 
 Auf Tastenanschlag-Wegen (evdev) bleiben getippte Erweiterungen aus, bis Sie
 sie mit `compatibility_mode` erlauben; `wayexpand doctor` erklärt, was der

@@ -210,8 +210,6 @@ profiles.
 
 ---
 
-## Configuration
-
 ## Installation
 
 From a checkout, run:
@@ -243,6 +241,8 @@ The installer also creates the private `$XDG_STATE_HOME/wayexpand` directory
 and a broker service drop-in granting that resolved directory write access for
 the optional audit log. This keeps custom `XDG_STATE_HOME` deployments aligned
 with the systemd sandbox.
+
+## Configuration
 
 The normal configuration path is:
 

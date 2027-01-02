@@ -308,9 +308,8 @@ pub fn route_limit(
     }
     // Mirror apply(): an offset that resolves to zero never moves the
     // cursor, so it must not be rejected on backends without that support.
-    let cursor_move = cursor_offset
-        .map(|offset| offset.saturating_add(trailing_chars))
-        .is_some_and(|offset| offset > 0);
+    let cursor_move = super::state::cursor_steps(insert, reinsert_after, cursor_offset)
+        .is_some_and(|steps| steps > 0);
     if cursor_move && !capabilities.cursor_reposition {
         return Some(RouteLimit::CursorMove);
     }
@@ -500,11 +499,7 @@ impl ExpansionEngine {
             }
         }
         let delivery = injector.replacement_delivery();
-        let trailing_offset = usize::from(result.reinsert_after.is_some());
-        let cursor_offset = result
-            .cursor_offset
-            .map(|offset| offset.saturating_add(trailing_offset))
-            .filter(|offset| *offset > 0);
+        let cursor_offset = result.cursor_steps().filter(|steps| *steps > 0);
         if delivery == crate::ReplacementDelivery::ClipboardTransferObserved
             && cursor_offset.is_some()
         {

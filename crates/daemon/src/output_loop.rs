@@ -156,9 +156,7 @@ fn transaction_keystrokes(result: &ExpansionResult) -> usize {
     let delimiter = usize::from(result.reinsert_after.is_some());
     let erase = result.matched_text.chars().count() + delimiter;
     let insert = result.insert.chars().count() + delimiter;
-    let cursor = result
-        .cursor_offset
-        .map_or(0, |offset| offset.saturating_add(delimiter));
+    let cursor = result.cursor_steps().unwrap_or(0);
     erase.saturating_add(insert).saturating_add(cursor)
 }
 
@@ -1428,6 +1426,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         }
     }
 
@@ -1781,6 +1780,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let transaction = submitter.submit(result).unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -1825,6 +1825,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let transaction = submitter.submit(result).unwrap();
         thread::sleep(Duration::from_millis(25));
@@ -1892,6 +1893,7 @@ mod tests {
             command_backed: false,
             undoable: false,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         let second = ExpansionResult {
             insert: "done".into(),
@@ -2183,6 +2185,7 @@ mod tests {
             command_backed: false,
             undoable: true,
             folded_suffix_chars: 0,
+            reservation: None,
         };
         // Four Backspaces and five characters (counted as scalars, not bytes).
         assert_eq!(transaction_keystrokes(&result), 9);
@@ -2193,6 +2196,9 @@ mod tests {
         // A zero offset with a delimiter still moves back over the delimiter.
         result.cursor_offset = Some(0);
         assert_eq!(transaction_keystrokes(&result), 5 + 6 + 1);
+        // Unless the delimiter joins the character before the cursor.
+        result.reinsert_after = Some('\u{301}');
+        assert_eq!(transaction_keystrokes(&result), 5 + 6);
     }
 
     /// A backend that shows progress is waited for while it does, given up

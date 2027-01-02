@@ -260,13 +260,13 @@ require runtime route verification.
 Triggers likely to fire by accident or to shadow each other are reported;
 --deny-risks makes them a configuration error.
 .TP
-.B profile list|create NAME|switch NAME|remove NAME [CONFIG]
+.B profile list [--json]|create NAME|switch NAME|remove NAME [CONFIG]
 Manage named, validated configuration profiles stored in the configuration
 directory's \fBprofiles/\fR directory. Switching saves edits to the outgoing
 profile, validates the selected one, replaces the active configuration
 atomically, and asks the daemon to reload.
 .TP
-.B profile assign-app APP-ID PROFILE [CONFIG] | profile unassign-app APP-ID [CONFIG]
+.B profile assign-app APP-ID PROFILE [CONFIG] | profile unassign-app APP-ID [CONFIG] | profile reset-assignments [--yes] [CONFIG]
 Use a profile automatically while an application with this exact normalized
 app ID is focused. Matching pauses while the profile loads, and stays off if
 it does not validate. Requires a window tracker: KWin scripting on KDE

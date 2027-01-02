@@ -249,11 +249,11 @@ The older `insertion_assurance` field remains as a coarse compatibility value.
   own surrounding text before erasing, and their edit is bound to that field
   by the protocol. This assurance does not claim that erase and insert are a
   single atomic transaction; IBus is not atomic.
-- **Keystroke routes** (evdev capture with libei or wlroots output) erase with
+- **Keystroke routes** (evdev capture with libei, wlroots or XTest output) erase with
   Backspace without seeing the field's text. They never erase unless the user
   sets `compatibility_mode` (in the primary config, the user layer, or the
   organization layer; curated packs cannot set it):
-  - `tracked-focus` erases only while the window tracker (KDE) reports the
+  - `tracked-focus` erases only while the window tracker reports the
     same exact window, checked immediately before the first keystroke;
   - `untracked-focus` also erases when no tracker can confirm focus, and is
     labeled as such everywhere the route is shown.

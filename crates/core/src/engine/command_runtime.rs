@@ -928,13 +928,17 @@ pub(super) fn run_form_helper(
     fields: &[crate::FormField],
     shutdown: &AtomicBool,
 ) -> Result<crate::FormValues, CommandError> {
-    run_form_helper_with_preview(title, fields, None, None, shutdown)
+    run_form_helper_with_preview(title, fields, None, None, None, shutdown)
 }
 
 pub(super) fn run_form_helper_with_preview(
     title: &str,
     fields: &[crate::FormField],
     preview_template: Option<&str>,
+    // For the preview. Only the style: arguments are visible to other
+    // processes, so they do not carry what was typed. A helper from an older
+    // release ignores it and previews the text without the casing.
+    case_style: Option<super::CaseStyle>,
     context_notice: Option<&str>,
     shutdown: &AtomicBool,
 ) -> Result<crate::FormValues, CommandError> {
@@ -942,6 +946,7 @@ pub(super) fn run_form_helper_with_preview(
         "title": title,
         "fields": fields,
         "preview_template": preview_template,
+        "case_style": case_style,
         "context_notice": context_notice,
     })
     .to_string();
