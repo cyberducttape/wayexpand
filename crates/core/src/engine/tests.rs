@@ -11017,6 +11017,58 @@ fn outcomes_too_old_to_remember_count_as_repeated() {
     assert!(settled.settle(super::state::ReservationId::next()));
 }
 
+/// The delimiter typed again after the replacement can join the character
+/// before it, so it is not always one more step to the left.
+#[test]
+fn the_route_limit_counts_cursor_steps_as_output_does() {
+    let fixed = crate::InjectorCapabilities {
+        full_unicode: true,
+        cursor_reposition: false,
+        ..Default::default()
+    };
+    for (insert, offset, delimiter, steps) in [
+        ("ab", Some(0), None, 0),
+        ("ab", Some(0), Some(' '), 1),
+        ("ab", Some(1), Some(' '), 2),
+        ("e", Some(0), Some('\u{301}'), 0),
+        ("ae", Some(1), Some('\u{301}'), 1),
+        ("a\r", Some(0), Some('\n'), 0),
+        ("\u{1F468}", Some(0), Some('\u{200d}'), 0),
+        ("\u{1F468}\u{200d}", Some(0), Some('\u{1F4BB}'), 0),
+        ("\u{1F1E9}", Some(0), Some('\u{1F1EA}'), 0),
+        ("\u{1F1E9}\u{1F1EA}", Some(0), Some('\u{1F1EB}'), 1),
+        ("ab", None, Some(' '), 0),
+    ] {
+        let result = ExpansionResult {
+            snippet_id: "".into(),
+            trigger: "t".into(),
+            matched_text: "t".into(),
+            insert: insert.into(),
+            cursor_offset: offset,
+            reinsert_after: delimiter,
+            command_backed: false,
+            undoable: true,
+            folded_suffix_chars: 0,
+            reservation: None,
+        };
+        let label = format!("{insert:?} {offset:?} {delimiter:?}");
+        assert_eq!(result.cursor_steps().unwrap_or(0), steps, "{label}");
+        let limit = crate::route_limit(&fixed, insert, delimiter, offset);
+        assert_eq!(
+            limit,
+            (steps > 0).then_some(crate::RouteLimit::CursorMove),
+            "{label}"
+        );
+        // The same delimiter folded into the replacement instead.
+        if let Some(delimiter) = delimiter.filter(|_| offset.is_some()) {
+            let mut folded = result.clone();
+            folded.reinsert_after = None;
+            folded.fold_typed_suffix(delimiter);
+            assert_eq!(folded.cursor_steps(), Some(steps), "folded {label}");
+        }
+    }
+}
+
 #[test]
 fn an_insert_between_typed_characters_does_not_complete_a_trigger() {
     let config = "[[expansion]]\ntrigger = ':sig'\nreplacement = 'regards'\n\

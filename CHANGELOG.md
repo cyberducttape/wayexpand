@@ -45,6 +45,9 @@ All notable changes to WayExpand are documented here.
   calendar days at the same clock time; `h` and `m` stay elapsed time. A
   clock time that is shown twice as clocks go back means the first, and one
   that is skipped as they go forward moves on by what was skipped.
+- Fix: a snippet ending in `{{cursor}}` was refused on routes that cannot move
+  the cursor even if the character typed after the trigger joined the one
+  before the cursor, so that no move was needed.
 - Fix: the GUI's matcher preview placed the cursor inside emoji made of
   several characters, and after the delimiter when `{{cursor}}` was last.
 - Fix: while an interrupted profile switch needed `wayexpand profile

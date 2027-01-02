@@ -156,9 +156,7 @@ fn transaction_keystrokes(result: &ExpansionResult) -> usize {
     let delimiter = usize::from(result.reinsert_after.is_some());
     let erase = result.matched_text.chars().count() + delimiter;
     let insert = result.insert.chars().count() + delimiter;
-    let cursor = result
-        .cursor_offset
-        .map_or(0, |offset| offset.saturating_add(delimiter));
+    let cursor = result.cursor_steps().unwrap_or(0);
     erase.saturating_add(insert).saturating_add(cursor)
 }
 
@@ -2198,6 +2196,9 @@ mod tests {
         // A zero offset with a delimiter still moves back over the delimiter.
         result.cursor_offset = Some(0);
         assert_eq!(transaction_keystrokes(&result), 5 + 6 + 1);
+        // Unless the delimiter joins the character before the cursor.
+        result.reinsert_after = Some('\u{301}');
+        assert_eq!(transaction_keystrokes(&result), 5 + 6);
     }
 
     /// A backend that shows progress is waited for while it does, given up
