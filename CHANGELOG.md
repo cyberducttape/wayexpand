@@ -1039,6 +1039,11 @@ All notable changes to WayExpand are documented here.
   when the library's branch differs between the two, when `origin` has several
   push addresses, and when a shallow clone or the remote's branch moving back
   leaves part of the history unseen; grafts no longer hide any.
+- Fix: `wayexpand sync` could move the wrong branch if another program checked
+  one out just as pulled changes were applied. Git now holds the library's
+  branch while its files change, so such a checkout or commit is either
+  noticed or refused. Everything that can refuse a sync is checked before the
+  library changes.
 - `wayexpand sync` no longer reports failure when the push succeeded but the
   branch's upstream could not be saved; `--json` has `upstream_recorded`. When
   the push fails after a pull, the error says that the pull took effect.

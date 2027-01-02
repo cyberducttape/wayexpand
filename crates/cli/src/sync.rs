@@ -1375,6 +1375,12 @@ fn refuse_shallow_history(directory: &Path, base: Option<&str>, candidate: &str)
 /// Points a test can act at, as another program would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncStep {
+    /// The library is about to move; its branch was just checked.
+    BeforeAdvance,
+    /// Git holds the branch and HEAD; no file has changed yet.
+    BranchHeld,
+    /// The files are updated; the branch has not moved yet.
+    FilesUpdated,
     BeforePush,
 }
 
@@ -1602,21 +1608,23 @@ fn sync_with_layer_check(
         }
     }
     drop(staging);
-    if let Some(fetched) = &fetched {
-        if !is_ancestor(&directory, fetched, &candidate)? {
-            bail!("the combined library does not build on the remote one; nothing was pushed");
-        }
-        advance_library(&directory, &branch, &before, &candidate)?;
-        // Only commits this library did not already have were pulled.
-        report.pulled = !is_ancestor(&directory, fetched, &before)?;
-        restrict_library_permissions(&directory, primary);
-    }
+    // Everything that can refuse the result comes before the live library
+    // moves to it.
     verify_outgoing_paths(&directory, fetched.as_deref(), &candidate, primary)?;
     refuse_shallow_history(&directory, fetched.as_deref(), &candidate)?;
     // The path history check prevents unrelated commits from being published;
     // inspect the actual outgoing tip too, so symlinks and special Git modes
     // cannot hide behind an otherwise allowlisted filename.
     verify_library_tree(&directory, &candidate, primary)?;
+    if let Some(fetched) = &fetched {
+        if !is_ancestor(&directory, fetched, &candidate)? {
+            bail!("the combined library does not build on the remote one; nothing was pushed");
+        }
+        advance_library(&directory, &branch, &before, &candidate, at)?;
+        // Only commits this library did not already have were pulled.
+        report.pulled = !is_ancestor(&directory, fetched, &before)?;
+        restrict_library_permissions(&directory, primary);
+    }
     at(SyncStep::BeforePush);
     // The checked commit itself, never the branch by name. The lease makes the
     // remote refuse it unless its branch is still exactly where the history
@@ -1664,8 +1672,104 @@ fn sync_with_layer_check(
     Ok(report)
 }
 
+/// A move of one branch, held open by a `git update-ref` process.
+///
+/// Once prepared, Git has confirmed that the branch is where it should be and
+/// holds the locks on it and, while it is checked out, on HEAD. A commit or
+/// checkout by another program fails until the move ends. If this process dies
+/// Git sees its input close, gives up the move and removes the locks.
+struct BranchMove {
+    supervisor: ChildSupervisor,
+    stdin: Option<ChildStdin>,
+    replies: std::sync::mpsc::Receiver<String>,
+}
+
+impl BranchMove {
+    fn prepare(directory: &Path, branch: &str, from: &str, to: &str) -> Result<Self> {
+        let mut command = git_command(
+            directory,
+            &["update-ref", "-m", "wayexpand sync", "--stdin"],
+        );
+        configure_library_git(&mut command, &[]);
+        configure_process_group(&mut command);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not run git; is it installed?")?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut this = Self {
+            supervisor: ChildSupervisor::new(child),
+            stdin,
+            replies: {
+                let (send, replies) = std::sync::mpsc::channel();
+                let stdout = stdout.context("git stdout was not captured")?;
+                // Ends with git, which `drop` makes sure of.
+                thread::spawn(move || {
+                    for line in io::BufRead::lines(io::BufReader::new(stdout)) {
+                        let Ok(line) = line else { return };
+                        if send.send(line).is_err() {
+                            return;
+                        }
+                    }
+                });
+                replies
+            },
+        };
+        this.send(&format!("start\nupdate {branch} {to} {from}\nprepare\n"))?;
+        this.expect("start: ok")?;
+        this.expect("prepare: ok")?;
+        Ok(this)
+    }
+
+    fn send(&mut self, text: &str) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("git input is closed")?;
+        io::Write::write_all(stdin, text.as_bytes()).context("git stopped early")
+    }
+
+    fn expect(&self, reply: &str) -> Result<()> {
+        match self.replies.recv_timeout(GIT_TIMEOUT) {
+            Ok(line) if line == reply => Ok(()),
+            _ => bail!("git could not move the library's branch"),
+        }
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.send("commit\n")?;
+        self.expect("commit: ok")
+    }
+}
+
+impl Drop for BranchMove {
+    fn drop(&mut self) {
+        // Closing the input ends git, which undoes an unfinished move. Killing
+        // it at once would leave its lock files behind.
+        self.stdin = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && matches!(self.supervisor.has_exited(), Ok(false)) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.supervisor.kill_group();
+        let _ = self.supervisor.reap();
+    }
+}
+
 /// Move the checked-out library from `before` to the validated `candidate`.
-fn advance_library(directory: &Path, branch: &str, before: &str, candidate: &str) -> Result<()> {
+///
+/// `git reset` and `git merge` act on whichever branch is checked out when
+/// they get to it, which another program may have changed since the check.
+/// Here Git holds the branch first, then the files change, then the branch
+/// moves, so a concurrent commit, checkout or reset either happened before
+/// (and this stops) or is refused by Git.
+fn advance_library(
+    directory: &Path,
+    branch: &str,
+    before: &str,
+    candidate: &str,
+    at: &dyn Fn(SyncStep),
+) -> Result<()> {
     const CHANGED: &str = "the local library changed while syncing; nothing was pulled and your \
                            edits are unchanged. Run the sync again";
     if current_branch(directory)? != branch || commit_id(directory, branch)? != before {
@@ -1674,22 +1778,41 @@ fn advance_library(directory: &Path, branch: &str, before: &str, candidate: &str
     if candidate == before {
         return Ok(());
     }
-    // `reset --keep` moves the branch to the validated commit (local commits
-    // rebased onto the remote) and updates only paths that differ; it aborts
-    // without touching anything if one of those has an uncommitted edit,
-    // unlike `reset --hard`.
-    if !git(directory, &["reset", "--quiet", "--keep", candidate])?
-        .status
-        .success()
-    {
+    at(SyncStep::BeforeAdvance);
+    let Ok(branch_move) = BranchMove::prepare(directory, branch, before, candidate) else {
+        bail!(CHANGED);
+    };
+    // The branch may be held while another one is checked out.
+    if current_branch(directory).ok().as_deref() != Some(branch) {
         bail!(CHANGED);
     }
-    // Git has no "only if still at" for this, but records where it was: put
-    // back a commit made since the check above.
-    let replaced = commit_id(directory, "ORIG_HEAD")?;
-    if replaced != before {
-        git_ok(directory, &["reset", "--quiet", "--keep", &replaced])?;
+    at(SyncStep::BranchHeld);
+    // Updates only the files that differ, and nothing at all if one of them
+    // has an uncommitted edit. It compares file times, so refresh those first:
+    // changing permissions moves them.
+    let move_files = |from: &str, to: &str| -> Result<bool> {
+        let _ = git(directory, &["update-index", "-q", "--refresh"])?;
+        Ok(git(directory, &["read-tree", "-m", "-u", from, to])?
+            .status
+            .success())
+    };
+    if !move_files(before, candidate)? {
         bail!(CHANGED);
+    }
+    at(SyncStep::FilesUpdated);
+    if branch_move.commit().is_err() {
+        // Not expected, as Git held the branch. Nothing is overwritten: an
+        // edit made meanwhile makes this refuse as well.
+        if commit_id(directory, branch)? != candidate {
+            if move_files(candidate, before)? {
+                bail!(CHANGED);
+            }
+            bail!(
+                "the library's files were updated but its branch could not be moved; check \
+                 `git status` in {}",
+                directory.display()
+            );
+        }
     }
     Ok(())
 }
@@ -3055,7 +3178,9 @@ mod tests {
         .unwrap();
         let validated = std::cell::RefCell::new(String::new());
         let commit_meanwhile = |step: SyncStep| {
-            let SyncStep::BeforePush = step;
+            if step != SyncStep::BeforePush {
+                return;
+            }
             *validated.borrow_mut() = git_ok(&directory, &["rev-parse", "HEAD"]).unwrap();
             commit_private_file(&directory);
         };
@@ -3083,7 +3208,9 @@ mod tests {
         let theirs = std::cell::RefCell::new(String::new());
         let layer = "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n";
         let push_meanwhile = |step: SyncStep| {
-            let SyncStep::BeforePush = step;
+            if step != SyncStep::BeforePush {
+                return;
+            }
             push_from_another_clone(
                 &remote_directory.display().to_string(),
                 &[("snippets.d/team.toml", layer, false)],
@@ -3302,7 +3429,7 @@ mod tests {
         let published = tip(&other);
         std::fs::write(&config_path, EDITED).unwrap();
         let redirect = |step| {
-            if matches!(step, SyncStep::BeforePush) {
+            if step == SyncStep::BeforePush {
                 let url = other.display().to_string();
                 git_ok(&directory, &["remote", "set-url", "origin", &url]).unwrap();
             }
@@ -3324,7 +3451,7 @@ mod tests {
         sync(&config_path).unwrap();
         std::fs::write(&config_path, EDITED.replace("mine", "more")).unwrap();
         let rewind = |step| {
-            if matches!(step, SyncStep::BeforePush) {
+            if step == SyncStep::BeforePush {
                 git_ok(&remote_directory, &["update-ref", "HEAD", &first]).unwrap();
             }
         };
@@ -3391,12 +3518,150 @@ mod tests {
     }
 
     #[test]
+    fn refused_outgoing_history_leaves_the_live_library_alone() {
+        let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+        let published = tip(&remote_directory);
+        commit_and_remove_private_file(&directory);
+        let before = tip(&directory);
+        let error = sync(&config_path).expect_err("private history is refused");
+        assert!(format!("{error:#}").contains("private.txt"), "{error:#}");
+        assert_eq!(tip(&directory), before);
+        assert!(!directory.join("snippets.d/team.toml").exists());
+        assert_eq!(tip(&remote_directory), published);
+        remove([&directory, &remote_directory]);
+    }
+
+    /// Runs `act` just before the library moves and expects the sync to stop
+    /// without publishing or pulling anything.
+    fn stopped_by(act: &dyn Fn(&Path, &Path)) -> (PathBuf, PathBuf, PathBuf) {
+        let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+        let published = tip(&remote_directory);
+        let interfere = |step| {
+            if step == SyncStep::BeforeAdvance {
+                act(&directory, &config_path);
+            }
+        };
+        let error = sync_at(&config_path, &interfere).expect_err("the library changed");
+        assert!(
+            format!("{error:#}").contains("changed while syncing"),
+            "{error:#}"
+        );
+        assert_eq!(tip(&remote_directory), published);
+        assert!(!directory.join("snippets.d/team.toml").exists());
+        (directory, config_path, remote_directory)
+    }
+
+    /// The other branch is at the same commit, so only its name tells that the
+    /// wrong one would move.
+    #[test]
+    fn a_checkout_just_before_the_library_moves_is_left_alone() {
+        let (directory, _, remote_directory) = stopped_by(&|directory, _| {
+            git_ok(directory, &["checkout", "--quiet", "-b", "other"]).unwrap();
+        });
+        assert_eq!(current_branch(&directory).unwrap(), "refs/heads/other");
+        let tips = git_ok(
+            &directory,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+        )
+        .unwrap();
+        let tips: std::collections::HashSet<&str> = tips.lines().collect();
+        assert_eq!(tips.len(), 1, "neither branch moved");
+        assert_eq!(git_ok(&directory, &["status", "--porcelain"]).unwrap(), "");
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn a_commit_just_before_the_library_moves_is_kept() {
+        let (directory, _, remote_directory) = stopped_by(&|directory, _| {
+            commit_private_file(directory);
+        });
+        assert!(directory.join("private.txt").exists());
+        assert_eq!(
+            git_ok(&directory, &["log", "-1", "--format=%s"]).unwrap(),
+            "private"
+        );
+        remove([&directory, &remote_directory]);
+    }
+
+    #[test]
+    fn a_reset_just_before_the_library_moves_is_kept() {
+        let chosen = std::cell::RefCell::new(String::new());
+        let (directory, _, remote_directory) = stopped_by(&|directory, _| {
+            let other = git_ok(directory, &["commit-tree", "-m", "other", "HEAD^{tree}"]).unwrap();
+            git_ok(directory, &["reset", "--quiet", "--hard", &other]).unwrap();
+            *chosen.borrow_mut() = other;
+        });
+        assert_eq!(tip(&directory), *chosen.borrow());
+        remove([&directory, &remote_directory]);
+    }
+
+    /// A file the pull would add, saved by the user first.
+    #[test]
+    fn a_file_saved_just_before_the_library_moves_is_not_overwritten() {
+        for staged in [false, true] {
+            let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+            let before = tip(&directory);
+            let own = directory.join("snippets.d/team.toml");
+            let save = |step| {
+                if step == SyncStep::BranchHeld {
+                    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+                    std::fs::write(&own, EDITED).unwrap();
+                    if staged {
+                        git_ok(&directory, &["add", "snippets.d/team.toml"]).unwrap();
+                    }
+                }
+            };
+            sync_at(&config_path, &save).expect_err("the file is in the way");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), EDITED);
+            assert_eq!(tip(&directory), before);
+            remove([&directory, &remote_directory]);
+        }
+    }
+
+    /// While the library moves, other programs' changes to its branch fail
+    /// instead of being mixed into it; files they save stay.
+    #[test]
+    fn git_refuses_other_changes_while_the_library_moves() {
+        let (directory, config_path, remote_directory) = library_with_a_pending_pull();
+        git_ok(&directory, &["branch", "other"]).unwrap();
+        let before = tip(&directory);
+        let linked = test_directory();
+        let path = linked.display().to_string();
+        git_ok(&directory, &["worktree", "add", "--quiet", &path, "other"]).unwrap();
+        let interfere = |step| {
+            if matches!(step, SyncStep::BranchHeld | SyncStep::FilesUpdated) {
+                git_ok(&directory, &["symbolic-ref", "HEAD", "refs/heads/x"]).unwrap_err();
+                git_ok(&directory, &["checkout", "--quiet", "-b", "y"]).unwrap_err();
+                git_ok(
+                    &directory,
+                    &["commit", "--quiet", "--allow-empty", "-m", "mine"],
+                )
+                .unwrap_err();
+                git_ok(&directory, &["reset", "--quiet", "--soft", &before]).unwrap_err();
+            }
+            if step == SyncStep::FilesUpdated {
+                std::fs::write(&config_path, EDITED).unwrap();
+            }
+        };
+        let report = sync_at(&config_path, &interfere).expect("sync");
+        assert!(report.pulled && report.pushed && !report.newer_local_commits);
+        assert_eq!(tip(&directory), tip(&remote_directory));
+        assert_eq!(tip(&linked), before, "an unrelated worktree did not move");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), EDITED);
+        assert!(directory.join("snippets.d/team.toml").exists());
+        // No lock is left behind, and the edit goes out with the next sync.
+        assert!(sync(&config_path).expect("sync again").committed);
+        remove([&directory, &remote_directory]);
+        remove([&linked, &linked]);
+    }
+
+    #[test]
     fn a_push_that_succeeded_is_reported_even_if_the_upstream_is_not_recorded() {
         let (directory, config_path, remote_directory) = synced_library();
         std::fs::write(&config_path, EDITED).unwrap();
         let lock = directory.join(".git/config.lock");
         let hold = |step| {
-            if matches!(step, SyncStep::BeforePush) {
+            if step == SyncStep::BeforePush {
                 std::fs::write(&lock, "").unwrap();
             }
         };
@@ -3411,7 +3676,7 @@ mod tests {
         let (directory, config_path, remote_directory) = library_with_a_pending_pull();
         std::fs::write(&config_path, EDITED).unwrap();
         let gone = |step| {
-            if matches!(step, SyncStep::BeforePush) {
+            if step == SyncStep::BeforePush {
                 std::fs::remove_dir_all(&remote_directory).unwrap();
             }
         };
