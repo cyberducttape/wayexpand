@@ -125,6 +125,17 @@ struct DeferredMatchReservation {
     buffer_epoch: u64,
 }
 
+/// What an outcome reported for a deferred match applies to.
+enum Settlement {
+    /// The match is still reserved.
+    Reserved(DeferredMatchReservation),
+    /// The first outcome, but later input (or a reload) already released the
+    /// reservation: where the output landed relative to the buffer is unknown.
+    Released,
+    /// The match already had an outcome.
+    Repeated,
+}
+
 /// Maximum accepted size for opaque backend-provided toplevel identities.
 pub const MAX_WINDOW_INSTANCE_ID_BYTES: usize = 192;
 
@@ -264,6 +275,8 @@ pub struct ExpansionEngine {
     /// reservation is released only after successful injection; otherwise it
     /// is restored before subsequent input is matched.
     deferred_matches: Vec<DeferredMatchReservation>,
+    /// Matches whose outcome was already reported.
+    settled_matches: state::SettledMatches,
     /// Counts how often the buffer was cleared.
     buffer_epoch: u64,
     /// How many trailing buffer characters were restored from deferred
@@ -525,6 +538,7 @@ impl ExpansionEngine {
             normalized_window: None,
             last_expansion: None,
             deferred_matches: Vec::new(),
+            settled_matches: state::SettledMatches::default(),
             buffer_epoch: 0,
             restored_reservation_chars: 0,
             command_failures: VecDeque::with_capacity(COMMAND_FAILURE_HISTORY_LIMIT),
@@ -1245,10 +1259,19 @@ impl ExpansionEngine {
     /// application's input stream. Does nothing for a match that is already
     /// settled.
     pub fn restore_deferred_match(&mut self, reservation: ReservationId) {
-        if let Some(reserved) = self.take_deferred_reservation(reservation) {
+        if let Settlement::Reserved(reserved) = self.settle(reservation) {
             self.restore_reserved(&reserved.matched_text, reserved.buffer_epoch);
         }
         debug_assert!(self.buffer.len() <= self.max_buffer_chars);
+    }
+
+    /// Take in an outcome for a deferred match. Only the first one counts.
+    fn settle(&mut self, id: ReservationId) -> Settlement {
+        let reserved = self.take_deferred_reservation(id);
+        if !self.settled_matches.settle(id) {
+            return Settlement::Repeated;
+        }
+        reserved.map_or(Settlement::Released, Settlement::Reserved)
     }
 
     fn take_deferred_reservation(&mut self, id: ReservationId) -> Option<DeferredMatchReservation> {
@@ -1262,9 +1285,7 @@ impl ExpansionEngine {
     /// Restore a deferred result that will not be injected, including any
     /// characters a host folded into it: they are already in the target.
     pub fn restore_deferred_result(&mut self, result: &ExpansionResult) {
-        let Some(reserved) = result
-            .reservation
-            .and_then(|id| self.take_deferred_reservation(id))
+        let Some(Settlement::Reserved(reserved)) = result.reservation.map(|id| self.settle(id))
         else {
             return;
         };
@@ -1374,7 +1395,7 @@ impl ExpansionEngine {
 
     /// Restore a discarded command completion's trigger as context only.
     fn restore_failed_command_match(&mut self, reservation: Option<ReservationId>) {
-        if let Some(reserved) = reservation.and_then(|id| self.take_deferred_reservation(id)) {
+        if let Some(Settlement::Reserved(reserved)) = reservation.map(|id| self.settle(id)) {
             self.restore_reserved_as_context(&reserved.matched_text, reserved.buffer_epoch);
         }
     }

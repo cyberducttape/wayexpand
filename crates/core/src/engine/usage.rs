@@ -1,3 +1,12 @@
+//! Settling applied output.
+//!
+//! A host may report the outcome of a deferred result more than once, or after
+//! later input. The first report settles it; further ones change nothing: by
+//! then the matcher buffer, the undo record and the statistics describe newer
+//! text. Results without a reservation (synchronous matches, explicit inserts
+//! and undo) carry no identity. Their host applies them at once and commits
+//! each exactly once, before it feeds the engine any further input.
+
 use super::*;
 
 impl ExpansionEngine {
@@ -9,11 +18,15 @@ impl ExpansionEngine {
     /// a later undo must not erase unrelated target text. This does not
     /// record usage or create undo state.
     pub fn discard_deferred_result(&mut self, result: &ExpansionResult) {
-        let Some(reserved) = result
-            .reservation
-            .and_then(|id| self.take_deferred_reservation(id))
-        else {
-            return;
+        let reserved = match result.reservation.map(|id| self.settle(id)) {
+            Some(Settlement::Reserved(reserved)) => reserved,
+            // Anything may have been typed, and nothing says where.
+            Some(Settlement::Released) => {
+                self.discard_undo();
+                self.consume_matched_text();
+                return;
+            }
+            Some(Settlement::Repeated) | None => return,
         };
         self.discard_undo();
         // Whether the folded keys or the caret are where they would be after
@@ -30,9 +43,14 @@ impl ExpansionEngine {
     /// callers that only know output was emitted must use
     /// [`Self::commit_emitted_unverified_expansion`].
     pub fn commit_applied_expansion(&mut self, result: &ExpansionResult) {
-        self.settle_context(result);
+        let Some(placed) = self.settle_context(result) else {
+            return;
+        };
         self.record_usage(result);
-        if result.undoable && result.cursor_offset.is_none() && self.validated.undo_chord.is_some()
+        if placed
+            && result.undoable
+            && result.cursor_offset.is_none()
+            && self.validated.undo_chord.is_some()
         {
             self.clear_undo_state();
             self.last_expansion = Some(transaction::transaction_texts(
@@ -56,12 +74,16 @@ impl ExpansionEngine {
     /// the text that record describes. Never create undo state from an
     /// unverified application result.
     pub fn commit_emitted_unverified_expansion(&mut self, result: &ExpansionResult) {
-        self.settle_context(result);
+        if self.settle_context(result).is_none() {
+            return;
+        }
         self.record_usage(result);
         self.discard_undo();
     }
 
     /// Release the match and bring the buffer in line with the document.
+    /// `None` if the match already had an outcome; otherwise whether the
+    /// output is known to stand where the match was.
     ///
     /// `{{cursor}}` put the caret inside the replacement: a delimiter typed
     /// after the trigger no longer precedes it, and must not become part of
@@ -69,10 +91,16 @@ impl ExpansionEngine {
     /// `wayexpand insert`) replaces nothing, so it stands between what was
     /// typed before it and what is typed next. Keys a host folded into the
     /// result never reached the matcher, but they now precede the caret.
-    fn settle_context(&mut self, result: &ExpansionResult) {
-        let reserved = result
-            .reservation
-            .and_then(|id| self.take_deferred_reservation(id));
+    fn settle_context(&mut self, result: &ExpansionResult) -> Option<bool> {
+        let reserved = match result.reservation.map(|id| self.settle(id)) {
+            None => None,
+            Some(Settlement::Reserved(reserved)) => Some(reserved),
+            Some(Settlement::Released) => {
+                self.consume_matched_text();
+                return Some(false);
+            }
+            Some(Settlement::Repeated) => return None,
+        };
         if result.moves_caret() || result.matched_text.is_empty() {
             self.consume_matched_text();
         } else if result.folded_suffix_chars > 0
@@ -87,6 +115,7 @@ impl ExpansionEngine {
             self.consume_matched_text();
             self.restore_buffered(&result.matched_text[start..]);
         }
+        Some(true)
     }
 
     /// Collect applied-expansion events for local usage statistics. Hosts

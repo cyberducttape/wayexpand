@@ -10633,6 +10633,9 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
 
     let mut applied = 0;
     let mut late = 0;
+    let mut repeated = 0;
+    let mut undone = 0;
+    let undo_chord = KeyChord::parse("Ctrl+Z").unwrap();
     for seed in 1..=3_000_u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut random = move |bound: usize| {
@@ -10641,7 +10644,10 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
             state ^= state << 17;
             (state >> 16) as usize % bound
         };
-        let mut config = format!("[settings]\nmax_buffer_chars = {}\n", 3 + random(8));
+        let mut config = format!(
+            "[settings]\nundo_chord = \"Ctrl+Z\"\nusage_stats = true\nmax_buffer_chars = {}\n",
+            3 + random(8)
+        );
         let mut used = Vec::new();
         for _ in 0..1 + random(4) {
             let trigger = TRIGGERS[random(TRIGGERS.len())];
@@ -10668,9 +10674,38 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
         engine.process_deferred(window(focused));
         // Results whose outcome arrives later, or more than once.
         let mut outstanding: Vec<ExpansionResult> = Vec::new();
+        let mut settled: Vec<ExpansionResult> = Vec::new();
+        let mut uses = 0;
         let mut log = Vec::new();
         for _ in 0..200 {
+            // An outcome that was already reported arrives again.
+            if !settled.is_empty() && random(4) == 0 {
+                let result = &settled[random(settled.len())];
+                repeated += 1;
+                match random(4) {
+                    0 | 1 => engine.commit_applied_expansion(result),
+                    2 => engine.commit_emitted_unverified_expansion(result),
+                    _ => engine.discard_deferred_result(result),
+                }
+                log.push("repeated outcome".into());
+            }
             let document = &mut documents[focused];
+            if random(2) == 0 {
+                if let Some(undo) = engine.prepare_undo(&undo_chord) {
+                    log.push("undo".into());
+                    undone += 1;
+                    assert!(
+                        document.before.ends_with(undo.matched_text.as_str()),
+                        "undo erases {:?} in {document:?}; seed {seed}: {log:?}\n{config}",
+                        undo.matched_text
+                    );
+                    let kept = document.before.len() - undo.matched_text.len();
+                    document.before.truncate(kept);
+                    document.before.push_str(&undo.insert);
+                    engine.commit_undo(&undo);
+                    engine.reset_with_unknown_preceding_text();
+                }
+            }
             let pending = match random(40) {
                 0..=4 => {
                     let cluster = document
@@ -10706,6 +10741,7 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
                         document.before.push_str(&result.insert);
                         document.step_left(result.cursor_steps().unwrap_or(0));
                         engine.commit_emitted_unverified_expansion(&result);
+                        uses += 1;
                     }
                     Vec::new()
                 }
@@ -10720,6 +10756,7 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
                         } else {
                             engine.discard_deferred_result(&result);
                         }
+                        settled.push(result);
                     }
                     Vec::new()
                 }
@@ -10826,12 +10863,158 @@ fn random_typing_never_erases_text_that_is_not_the_trigger() {
                         document.before.len()
                     );
                 }
-                engine.commit_emitted_unverified_expansion(&result);
+                uses += 1;
+                if random(2) == 0 {
+                    engine.commit_applied_expansion(&result);
+                } else {
+                    engine.commit_emitted_unverified_expansion(&result);
+                }
+                outstanding.pop();
+                settled.push(result);
             }
         }
+        assert_eq!(
+            engine.drain_usage_events().len(),
+            uses,
+            "each use counts once; seed {seed}: {log:?}"
+        );
     }
     assert!(applied > 5_000, "only {applied} replacements exercised");
     assert!(late > 2_000, "only {late} late outcomes exercised");
+    assert!(repeated > 5_000, "only {repeated} repeated outcomes");
+    assert!(undone > 300, "only {undone} undone replacements");
+}
+
+/// Dispatch the one static match in `pending`.
+fn ready(
+    engine: &mut ExpansionEngine,
+    mut pending: Vec<PendingExpansionResult>,
+) -> ExpansionResult {
+    assert_eq!(pending.len(), 1);
+    match engine.dispatch_pending_with_policy(pending.pop().unwrap(), 0) {
+        Ok(PendingExpansionDispatch::Ready(result)) => result,
+        other => panic!("a static snippet is ready at once: {other:?}"),
+    }
+}
+
+const SETTLEMENT: &str = "[settings]\nundo_chord = 'Ctrl+Z'\nusage_stats = true\n\
+    [[expansion]]\ntrigger = ':one'\nreplacement = 'first'\n\
+    [[expansion]]\ntrigger = ':two'\nreplacement = 'second'\n\
+    [[expansion]]\ntrigger = ':cur'\nreplacement = 'a{{cursor}}b'\n";
+
+/// Every kind of outcome, repeated as a success after the user typed on.
+#[test]
+fn a_repeated_success_changes_nothing() {
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    type Settle = fn(&mut ExpansionEngine, &ExpansionResult);
+    let firsts: [(&str, Settle, usize); 4] = [
+        ("applied", ExpansionEngine::commit_applied_expansion, 1),
+        (
+            "emitted",
+            ExpansionEngine::commit_emitted_unverified_expansion,
+            1,
+        ),
+        ("not applied", ExpansionEngine::restore_deferred_result, 0),
+        ("uncertain", ExpansionEngine::discard_deferred_result, 0),
+    ];
+    let repeats: [Settle; 2] = [
+        ExpansionEngine::commit_applied_expansion,
+        ExpansionEngine::commit_emitted_unverified_expansion,
+    ];
+    for (name, first, uses) in firsts {
+        for repeat in repeats {
+            for (trigger, folded) in [(":one", false), (":one", true), (":cur", false)] {
+                let label = format!("{name} {trigger} folded={folded}");
+                let mut engine = ExpansionEngine::new(Config::parse(SETTLEMENT).unwrap()).unwrap();
+                let pending = engine.process_deferred(InputEvent::Text(trigger.into()));
+                let mut old = ready(&mut engine, pending);
+                if folded {
+                    old.fold_typed_suffix('x');
+                }
+                first(&mut engine, &old);
+                assert_eq!(engine.drain_usage_events().len(), uses, "{label}");
+
+                // A newer partial trigger survives.
+                engine.process_deferred(InputEvent::Text(" :tw".into()));
+                repeat(&mut engine, &old);
+                let pending = engine.process_deferred(InputEvent::Text("o".into()));
+                let newer = ready(&mut engine, pending);
+                assert_eq!(newer.matched_text, ":two", "{label}");
+                // So does a newer reservation, and then its undo record.
+                repeat(&mut engine, &old);
+                assert!(engine.has_deferred_reservations(), "{label}");
+                engine.commit_applied_expansion(&newer);
+                repeat(&mut engine, &old);
+                let undo = engine.prepare_undo(&chord).expect("newer undo record");
+                assert_eq!(undo.matched_text, "second", "{label}");
+                assert_eq!(engine.drain_usage_events().len(), 1, "{label}");
+            }
+        }
+    }
+}
+
+/// The reservation is gone once later input was processed, but the text did
+/// reach the application: the first success still counts.
+#[test]
+fn a_first_success_after_later_input_counts_once_and_trusts_nothing_older() {
+    let chord = KeyChord::parse("Ctrl+Z").unwrap();
+    for verified in [true, false] {
+        let mut engine = ExpansionEngine::new(Config::parse(SETTLEMENT).unwrap()).unwrap();
+        let pending = engine.process_deferred(InputEvent::Text(":one".into()));
+        let result = ready(&mut engine, pending);
+        engine.process_deferred(InputEvent::Text(" :tw".into()));
+        assert!(!engine.has_deferred_reservations());
+        for _ in 0..2 {
+            if verified {
+                engine.commit_applied_expansion(&result);
+            } else {
+                engine.commit_emitted_unverified_expansion(&result);
+            }
+        }
+        assert_eq!(engine.drain_usage_events().len(), 1);
+        assert!(engine.prepare_undo(&chord).is_none());
+        // Where "first" went relative to " :tw" is unknown.
+        assert!(engine
+            .process_deferred(InputEvent::Text("o".into()))
+            .is_empty());
+    }
+}
+
+#[test]
+fn a_repeated_success_after_a_reload_changes_nothing() {
+    let config = || Config::parse(SETTLEMENT).unwrap();
+    let mut old_engine = ExpansionEngine::new(config()).unwrap();
+    let pending = old_engine.process_deferred(InputEvent::Text(":one".into()));
+    let settled = ready(&mut old_engine, pending);
+    old_engine.commit_applied_expansion(&settled);
+    let pending = old_engine.process_deferred(InputEvent::Text(":two".into()));
+    let in_flight = ready(&mut old_engine, pending);
+
+    let mut engine = ExpansionEngine::new(config()).unwrap();
+    engine.inherit_runtime_state(&old_engine);
+    engine.commit_emitted_unverified_expansion(&in_flight);
+    assert_eq!(engine.drain_usage_events().len(), 1);
+    engine.process_deferred(InputEvent::Text(":tw".into()));
+    for result in [&settled, &in_flight] {
+        engine.commit_applied_expansion(result);
+    }
+    assert!(engine.drain_usage_events().is_empty());
+    assert_eq!(
+        engine.process_deferred(InputEvent::Text("o".into())).len(),
+        1
+    );
+}
+
+#[test]
+fn outcomes_too_old_to_remember_count_as_repeated() {
+    let mut settled = super::state::SettledMatches::default();
+    let ids: Vec<_> = (0..1_000)
+        .map(|_| super::state::ReservationId::next())
+        .collect();
+    // One is still waiting while many newer ones settle.
+    assert!(ids[1..].iter().all(|id| settled.settle(*id)));
+    assert!(ids.iter().all(|id| !settled.settle(*id)));
+    assert!(settled.settle(super::state::ReservationId::next()));
 }
 
 #[test]

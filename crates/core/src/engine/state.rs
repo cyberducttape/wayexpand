@@ -328,7 +328,7 @@ pub(super) struct NormalizedWindowContext {
 /// Identifies one deferred match, so that its outcome can only ever settle
 /// that match. Never reused within a process, also not by another engine: a
 /// result from before a reload means nothing to the new engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReservationId(u64);
 
 impl ReservationId {
@@ -336,6 +336,61 @@ impl ReservationId {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
+}
+
+/// The deferred matches whose outcome is known, so that a second report about
+/// one changes nothing. Later input can release a match's reservation before
+/// its first outcome arrives, so a missing reservation alone does not say that.
+///
+/// Bounded: once an ID is dropped, it and every older one count as settled.
+/// Ignoring a very late report costs a statistic; acting on a repeated one
+/// could erase the user's text.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SettledMatches {
+    recent: std::collections::VecDeque<ReservationId>,
+    all_up_to: Option<ReservationId>,
+}
+
+impl SettledMatches {
+    const REMEMBERED: usize = 256;
+
+    /// Record an outcome for `id`; false if it already had one.
+    pub(super) fn settle(&mut self, id: ReservationId) -> bool {
+        if self.all_up_to.is_some_and(|last| id <= last) || self.recent.contains(&id) {
+            return false;
+        }
+        if self.recent.len() == Self::REMEMBERED {
+            self.all_up_to = self.all_up_to.max(self.recent.pop_front());
+        }
+        self.recent.push_back(id);
+        true
+    }
+}
+
+/// How many steps left the cursor goes from the end of `insert` and the
+/// reinserted delimiter to where `cursor_offset` (grapheme clusters from the
+/// end of `insert`) points. The delimiter is not simply one more step: it can
+/// join the cluster before it.
+pub(super) fn cursor_steps(
+    insert: &str,
+    reinsert_after: Option<char>,
+    cursor_offset: Option<usize>,
+) -> Option<usize> {
+    let position = cluster_position(insert, cursor_offset?);
+    Some(match reinsert_after {
+        None => clusters_from(insert, position),
+        Some(character) => {
+            let mut text = SensitiveText::from(insert.to_owned());
+            text.push(character);
+            clusters_from(&text, position)
+        }
+    })
+}
+
+/// Byte position `offset` grapheme clusters before the end of `text`.
+fn cluster_position(text: &str, offset: usize) -> usize {
+    let after: usize = text.graphemes(true).rev().take(offset).map(str::len).sum();
+    text.len() - after
 }
 
 /// How many grapheme clusters of `text` begin at or after byte `position`:
@@ -394,30 +449,14 @@ impl ExpansionResult {
 
     /// Byte position in `insert` that `cursor_offset` names.
     fn cursor_position(&self) -> Option<usize> {
-        self.cursor_offset.map(|offset| {
-            let after: usize = self
-                .insert
-                .graphemes(true)
-                .rev()
-                .take(offset)
-                .map(str::len)
-                .sum();
-            self.insert.len() - after
-        })
+        self.cursor_offset
+            .map(|offset| cluster_position(&self.insert, offset))
     }
 
     /// How many steps left the cursor goes once `insert` and the reinserted
     /// delimiter are typed, in grapheme clusters.
     pub fn cursor_steps(&self) -> Option<usize> {
-        let position = self.cursor_position()?;
-        Some(match self.reinsert_after {
-            None => clusters_from(&self.insert, position),
-            Some(character) => {
-                let mut text = self.insert.clone();
-                text.push(character);
-                clusters_from(&text, position)
-            }
-        })
+        cursor_steps(&self.insert, self.reinsert_after, self.cursor_offset)
     }
 
     /// Fold a character the user already typed into the target after the
