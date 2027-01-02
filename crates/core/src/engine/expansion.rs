@@ -1027,7 +1027,7 @@ impl ExpansionEngine {
 /// Keys that do something in the application beyond inserting text (Enter
 /// runs or sends, Tab completes or moves focus). When the source has already
 /// delivered such a key, it must not complete a trigger.
-pub(super) fn acts_when_delivered(character: char) -> bool {
+pub fn acts_when_delivered(character: char) -> bool {
     matches!(character, '\n' | '\r' | '\t')
 }
 

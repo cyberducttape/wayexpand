@@ -47,6 +47,32 @@ wayexpand_is_ibus_engine() {
     ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null
 }
 
+# The --xim daemon the address file names, as "PID START", if it is a running
+# ibus-daemon no older than XWayland.
+named_xim_daemon() {
+    daemon_pid=$(ibus_address_pid)
+    [ -n "$daemon_pid" ] || return 1
+    named_daemon=$(ibus_daemon_processes | live_ibus_daemons |
+        awk -v pid="$daemon_pid" '$1 == pid')
+    [ -n "$named_daemon" ] || return 1
+    [ "${named_daemon#* }" -ge "$xwayland_start" ] || return 1
+    daemon_runs_with_xim "$daemon_pid" || return 1
+    printf '%s\n' "$named_daemon"
+}
+
+# Whether that daemon serves WayExpand. `ibus engine` can be answered by a
+# daemon that exits or is replaced meanwhile, so the same process must still
+# be named after it; otherwise `xim_changed` is set. Other ibus-daemons do
+# not matter here: the startup daemon may still be exiting.
+xim_daemon_serves() {
+    xim_changed=
+    xim_before=$(named_xim_daemon) || return 1
+    wayexpand_is_ibus_engine || return 1
+    [ "$(named_xim_daemon)" != "$xim_before" ] || return 0
+    xim_changed=1
+    return 1
+}
+
 # Whether GNOME kept the startup daemon and it still serves WayExpand: the
 # address file names the one ibus-daemon that runs, before and after asking it
 # for its engine. Otherwise `ibus_state` says what is wrong.
@@ -72,7 +98,11 @@ startup_daemon_still_serves() {
         return 1
     fi
     if daemon_runs_with_xim "$daemon_pid"; then
-        ibus_state="the --xim daemon $daemon_pid runs, but WayExpand is not its engine"
+        if [ -n "$xim_changed" ]; then
+            ibus_state="the --xim daemon changed while it was checked; the address file names $daemon_pid"
+        else
+            ibus_state="the --xim daemon $daemon_pid runs, but WayExpand is not its engine"
+        fi
         return 1
     fi
     if ! wayexpand_is_ibus_engine; then
@@ -107,14 +137,7 @@ wait_for_ibus_after_xwayland() {
     xwayland_start=$(process_start_ticks "$xwayland_pid") || return 1
     settle_tries=${E2E_IBUS_SETTLE_TRIES:-100}
     while [ "$settle_tries" -gt 0 ]; do
-        daemon_pid=$(ibus_address_pid)
-        if [ -n "$daemon_pid" ] \
-            && daemon_start=$(process_start_ticks "$daemon_pid") \
-            && [ "$daemon_start" -ge "$xwayland_start" ] \
-            && daemon_runs_with_xim "$daemon_pid" \
-            && wayexpand_is_ibus_engine; then
-            return 0
-        fi
+        if xim_daemon_serves; then return 0; fi
         settle_tries=$((settle_tries - 1))
         sleep 0.1
     done
